@@ -30,12 +30,249 @@ export function unwrap<T>(value: T | WatchableSignal<T>): T {
 const ATTR_ALIASES: Record<string, string> = {
   autoFocus: "autofocus",
   htmlFor: "for",
+  className: "class",
 }
 
 /** 规范化 prop 名：别名表命中则替换，否则原样返回。 */
 export function normalizeAttrKey(key: string): string {
   return ATTR_ALIASES[key] ?? key
 }
+
+/**
+ * HTML IDL 属性的属性名全小写（`tabIndex` → `tabindex`、`maxLength` →
+ * `maxlength`）。客户端在浏览器里走 `key in el` 的属性赋值，服务端没有元素
+ * 实例，只能查这张表；表外的 camelCase 按 kebab-case 处理，与客户端未知
+ * 属性的 fallback 一致。
+ */
+const HTML_LOWERCASE_ATTRS = new Set(
+  [
+    "acceptCharset",
+    "accessKey",
+    "allowFullScreen",
+    "allowTransparency",
+    "autoCapitalize",
+    "autoComplete",
+    "autoCorrect",
+    "autoFocus",
+    "autoPlay",
+    "cellPadding",
+    "cellSpacing",
+    "charSet",
+    "colSpan",
+    "contentEditable",
+    "crossOrigin",
+    "dateTime",
+    "dirName",
+    "encType",
+    "enterKeyHint",
+    "fetchPriority",
+    "formAction",
+    "formEncType",
+    "formMethod",
+    "formNoValidate",
+    "formTarget",
+    "frameBorder",
+    "hrefLang",
+    "inputMode",
+    "itemID",
+    "itemProp",
+    "itemRef",
+    "itemScope",
+    "itemType",
+    "marginHeight",
+    "marginWidth",
+    "maxLength",
+    "minLength",
+    "noModule",
+    "noValidate",
+    "playsInline",
+    "readOnly",
+    "referrerPolicy",
+    "rowSpan",
+    "spellCheck",
+    "srcDoc",
+    "srcLang",
+    "srcSet",
+    "tabIndex",
+    "useMap",
+  ].map(name => name.toLowerCase()),
+)
+
+/**
+ * SVG 中大小写敏感的属性名。JSX 里写成 camelCase，但序列化/设置时必须保留
+ * 规范拼写（`viewBox`、`gradientUnits`）；`strokeWidth` 这类 presentation
+ * attribute 不在表内，按 kebab-case 输出 `stroke-width`。
+ */
+const SVG_CASE_ATTRS = new Set([
+  "attributeName",
+  "attributeType",
+  "baseFrequency",
+  "baseProfile",
+  "calcMode",
+  "clipPathUnits",
+  "contentScriptType",
+  "contentStyleType",
+  "diffuseConstant",
+  "edgeMode",
+  "externalResourcesRequired",
+  "filterRes",
+  "filterUnits",
+  "glyphRef",
+  "gradientTransform",
+  "gradientUnits",
+  "kernelMatrix",
+  "kernelUnitLength",
+  "keySplines",
+  "keyTimes",
+  "lengthAdjust",
+  "limitingConeAngle",
+  "markerHeight",
+  "markerUnits",
+  "markerWidth",
+  "maskContentUnits",
+  "maskUnits",
+  "numOctaves",
+  "pathLength",
+  "patternContentUnits",
+  "patternTransform",
+  "patternUnits",
+  "pointsAtX",
+  "pointsAtY",
+  "pointsAtZ",
+  "preserveAspectRatio",
+  "primitiveUnits",
+  "refX",
+  "refY",
+  "repeatCount",
+  "repeatDur",
+  "requiredExtensions",
+  "requiredFeatures",
+  "specularConstant",
+  "specularExponent",
+  "spreadMethod",
+  "startOffset",
+  "stdDeviation",
+  "surfaceScale",
+  "systemLanguage",
+  "tableValues",
+  "targetX",
+  "targetY",
+  "textLength",
+  "viewBox",
+  "viewTarget",
+  "xChannelSelector",
+  "yChannelSelector",
+  "zoomAndPan",
+])
+
+const XLINK_ATTRS = new Set([
+  "xlinkActuate",
+  "xlinkArcrole",
+  "xlinkHref",
+  "xlinkRole",
+  "xlinkShow",
+  "xlinkTitle",
+  "xlinkType",
+])
+
+const XML_ATTRS = new Set(["xmlBase", "xmlLang", "xmlSpace"])
+
+function kebabCase(key: string): string {
+  return /[A-Z]/.test(key) ? key.replace(/[A-Z]/g, m => "-" + m.toLowerCase()) : key
+}
+
+function namespacedAttrName(key: string): string | null {
+  if (key === "xmlnsXlink") return "xmlns:xlink"
+  if (XLINK_ATTRS.has(key)) return "xlink:" + key.slice(5).toLowerCase()
+  if (XML_ATTRS.has(key)) return "xml:" + key.slice(3).toLowerCase()
+  return null
+}
+
+export type AttrNamespace = "html" | "svg"
+
+/**
+ * prop 名 → 实际 DOM 属性名。客户端 `applyProp` 与 SSR `serializeAttr` 共用，
+ * 保证 `<div className>` 在两端都输出 `class`，`ariaLabel` 都输出
+ * `aria-label`，SVG 的 `gradientUnits` 不会被错误地 kebab 化。
+ *
+ * `namespace` 由元素决定（客户端看 `namespaceURI`，SSR 看 tag 是否在
+ * `SVG_TAGS` 中）；HTML 走 IDL 小写表，SVG 走大小写保留表 + kebab fallback。
+ */
+export function attrNameFor(key: string, namespace: AttrNamespace = "html"): string {
+  key = normalizeAttrKey(key)
+  if (/^aria[A-Z]/.test(key)) return "aria-" + key.slice(4).toLowerCase()
+  const namespaced = namespacedAttrName(key)
+  if (namespaced !== null) return namespaced
+  if (namespace === "svg") {
+    return SVG_CASE_ATTRS.has(key) ? key : kebabCase(key)
+  }
+  if (HTML_LOWERCASE_ATTRS.has(key.toLowerCase())) return key.toLowerCase()
+  return kebabCase(key)
+}
+
+/**
+ * SVG-only tag names (no HTML collision). Ambiguous ones (a, script, style, title)
+ * default to HTML namespace; opt into SVG via a parent <svg> at the DOM level.
+ * Shared by the client element factory and SSR attribute-name mapping.
+ */
+export const SVG_TAGS = new Set([
+  "svg",
+  "path",
+  "circle",
+  "ellipse",
+  "rect",
+  "g",
+  "defs",
+  "use",
+  "symbol",
+  "linearGradient",
+  "radialGradient",
+  "stop",
+  "text",
+  "tspan",
+  "polygon",
+  "polyline",
+  "line",
+  "image",
+  "clipPath",
+  "mask",
+  "pattern",
+  "marker",
+  "filter",
+  "feGaussianBlur",
+  "feOffset",
+  "feMerge",
+  "feMergeNode",
+  "feColorMatrix",
+  "feFlood",
+  "feComposite",
+  "feTile",
+  "feTurbulence",
+  "feDisplacementMap",
+  "feFuncR",
+  "feFuncG",
+  "feFuncB",
+  "feFuncA",
+  "feComponentTransfer",
+  "feConvolveMatrix",
+  "feDiffuseLighting",
+  "feSpecularLighting",
+  "feDistantLight",
+  "fePointLight",
+  "feSpotLight",
+  "animate",
+  "animateTransform",
+  "animateMotion",
+  "set",
+  "foreignObject",
+  "desc",
+  "metadata",
+  "switch",
+  "view",
+  "hatch",
+  "hatchpath",
+  "solidcolor",
+])
 
 /**
  * For 无 getKey 时的默认 key:item 本身(Map 按 SameValueZero——对象/函数

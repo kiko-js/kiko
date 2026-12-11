@@ -10,7 +10,7 @@ import {
   adoptSheet,
   unadoptSheet,
 } from "./style"
-import { extractCssText, isPromiseLike, normalizeAttrKey } from "./shared"
+import { attrNameFor, extractCssText, isPromiseLike, normalizeAttrKey, SVG_TAGS } from "./shared"
 import { SCOPE_ANCHOR_PREFIX, STYLE_ANCHOR_TEXT } from "./markers"
 import { getSSRRuntime } from "./ssr-mode"
 import {
@@ -533,67 +533,8 @@ function appendChild(parent: Node, child: unknown): void {
 }
 
 const SVG_NS = "http://www.w3.org/2000/svg"
-
-// SVG-only tag names (no HTML collision). Ambiguous ones (a, script, style, title)
-// default to HTML namespace; opt into SVG via a parent <svg> at the DOM level.
-const SVG_TAGS = new Set([
-  "svg",
-  "path",
-  "circle",
-  "ellipse",
-  "rect",
-  "g",
-  "defs",
-  "use",
-  "symbol",
-  "linearGradient",
-  "radialGradient",
-  "stop",
-  "text",
-  "tspan",
-  "polygon",
-  "polyline",
-  "line",
-  "image",
-  "clipPath",
-  "mask",
-  "pattern",
-  "marker",
-  "filter",
-  "feGaussianBlur",
-  "feOffset",
-  "feMerge",
-  "feMergeNode",
-  "feColorMatrix",
-  "feFlood",
-  "feComposite",
-  "feTile",
-  "feTurbulence",
-  "feDisplacementMap",
-  "feFuncR",
-  "feFuncG",
-  "feFuncB",
-  "feFuncA",
-  "feComponentTransfer",
-  "feConvolveMatrix",
-  "feDiffuseLighting",
-  "feSpecularLighting",
-  "feDistantLight",
-  "fePointLight",
-  "feSpotLight",
-  "animate",
-  "animateTransform",
-  "animateMotion",
-  "set",
-  "foreignObject",
-  "desc",
-  "metadata",
-  "switch",
-  "view",
-  "hatch",
-  "hatchpath",
-  "solidcolor",
-])
+const XLINK_NS = "http://www.w3.org/1999/xlink"
+const XML_NS = "http://www.w3.org/XML/1998/namespace"
 
 // Attributes rendered as presence/absence (empty string) rather than their value.
 const BOOLEAN_ATTRS = new Set([
@@ -685,8 +626,12 @@ function applyProp(el: StyledElement, key: string, value: unknown): void {
       el.setAttribute(key, String(value))
     }
   } else {
-    const name = /[A-Z]/.test(key) ? key.replace(/[A-Z]/g, m => "-" + m.toLowerCase()) : key
-    el.setAttribute(name, value == null ? "" : String(value))
+    // 与 SSR 共用同一份映射（className / aria* / IDL 小写 / SVG 大小写）。
+    const name = attrNameFor(key, el.namespaceURI === SVG_NS ? "svg" : "html")
+    const text = value == null ? "" : String(value)
+    if (name.startsWith("xlink:")) el.setAttributeNS(XLINK_NS, name, text)
+    else if (name.startsWith("xml:")) el.setAttributeNS(XML_NS, name, text)
+    else el.setAttribute(name, text)
   }
 }
 

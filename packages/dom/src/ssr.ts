@@ -2,7 +2,7 @@ import { SCOPE_MARKER_PREFIX, SCOPE_MARKER_SUFFIX } from "./markers"
 import { isSignal } from "./signal"
 import type { WatchableSignal } from "./signal"
 import { createScopeAttr, rewriteScopedCss } from "./style"
-import { extractCssText, isPromiseLike, normalizeAttrKey } from "./shared"
+import { attrNameFor, extractCssText, isPromiseLike, SVG_TAGS } from "./shared"
 import {
   SSRElement,
   camelToKebab,
@@ -158,8 +158,8 @@ export function guardRawText(text: string, tag: string): string {
  * 覆盖 data-* / aria-* / xlink:href / xml:lang 等；非法名丢弃并告警。 */
 const ATTR_NAME_PATTERN = /^[a-zA-Z_:@][a-zA-Z0-9_:.-]*$/
 
-function serializeAttr(key: string, value: unknown): string {
-  key = normalizeAttrKey(key)
+function serializeAttr(key: string, value: unknown, namespace: "html" | "svg"): string {
+  key = attrNameFor(key, namespace)
   if (value == null || value === false) return ""
   if (!ATTR_NAME_PATTERN.test(key)) {
     console.warn(`[kiko ssr] dropped invalid attribute name ${JSON.stringify(key)}`)
@@ -177,17 +177,18 @@ function serializeAttr(key: string, value: unknown): string {
 }
 
 /** @internal exported for ssr-stream */
-export function serializeAttrs(props: Record<string, unknown>): string {
+export function serializeAttrs(props: Record<string, unknown>, tag?: string): string {
+  const namespace = tag !== undefined && SVG_TAGS.has(tag) ? "svg" : "html"
   let out = ""
   for (const key of Object.keys(props)) {
     if (key === "children" || key === "key" || key === "ref") continue
     if (key.startsWith("on")) continue // 事件处理器无法序列化，丢弃
     const attrValue = props[key]
     if (isSignal(attrValue)) {
-      out += serializeAttr(key, (attrValue as WatchableSignal<unknown>).get())
+      out += serializeAttr(key, (attrValue as WatchableSignal<unknown>).get(), namespace)
       continue
     }
-    out += serializeAttr(key, attrValue)
+    out += serializeAttr(key, attrValue, namespace)
   }
   return out
 }
@@ -207,7 +208,7 @@ export function ssrJsx(
   if (tag === "style") return ssrStyle(p as StyleProps)
 
   if (VOID_ELEMENTS.has(tag)) {
-    return new SSRElement(`<${tag}${serializeAttrs(p)}>`)
+    return new SSRElement(`<${tag}${serializeAttrs(p, tag)}>`)
   }
 
   // RAW TEXT 元素：内容不转义（见 toRawText），只防结束标签注入。
@@ -217,11 +218,13 @@ export function ssrJsx(
     if (isPromiseLike(content)) {
       return Promise.resolve(content).then(
         c =>
-          new SSRElement(`<${tag}${serializeAttrs(p)}>${guardRawText(c as string, tag)}${close}`),
+          new SSRElement(
+            `<${tag}${serializeAttrs(p, tag)}>${guardRawText(c as string, tag)}${close}`,
+          ),
       )
     }
     return new SSRElement(
-      `<${tag}${serializeAttrs(p)}>${guardRawText(content as string, tag)}${close}`,
+      `<${tag}${serializeAttrs(p, tag)}>${guardRawText(content as string, tag)}${close}`,
     )
   }
 
@@ -232,12 +235,12 @@ export function ssrJsx(
     return children.then(c => {
       const { cleaned, attrs } = extractScopeMarkers(raw(c))
       const scopeAttrs = attrs.length > 0 ? ` ${attrs.join(" ")}` : ""
-      return new SSRElement(`<${tag}${serializeAttrs(p)}${scopeAttrs}>${cleaned}${close}`)
+      return new SSRElement(`<${tag}${serializeAttrs(p, tag)}${scopeAttrs}>${cleaned}${close}`)
     })
   }
   const { cleaned, attrs } = extractScopeMarkers(raw(children))
   const scopeAttrs = attrs.length > 0 ? ` ${attrs.join(" ")}` : ""
-  return new SSRElement(`<${tag}${serializeAttrs(p)}${scopeAttrs}>${cleaned}${close}`)
+  return new SSRElement(`<${tag}${serializeAttrs(p, tag)}${scopeAttrs}>${cleaned}${close}`)
 }
 
 // ---------------------------------------------------------------------------

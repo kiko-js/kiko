@@ -47,7 +47,7 @@ function streamJsx(
   if (tag === "style") return streamStyle(p as StyleProps)
 
   if (VOID_ELEMENTS.has(tag)) {
-    return sync(`<${tag}${serializeAttrs(p)}>`)
+    return sync(`<${tag}${serializeAttrs(p, tag)}>`)
   }
 
   if (RAW_TEXT_ELEMENTS.has(tag)) {
@@ -56,16 +56,16 @@ function streamJsx(
       return {
         kind: "async",
         promise: Promise.resolve(content).then(c => [
-          sync(`<${tag}${serializeAttrs(p)}>${guardRawText(c as string, tag)}</${tag}>`),
+          sync(`<${tag}${serializeAttrs(p, tag)}>${guardRawText(c as string, tag)}</${tag}>`),
         ]),
       }
     }
-    return sync(`<${tag}${serializeAttrs(p)}>${guardRawText(content as string, tag)}</${tag}>`)
+    return sync(`<${tag}${serializeAttrs(p, tag)}>${guardRawText(content as string, tag)}</${tag}>`)
   }
 
   return {
     kind: "sequence",
-    chunks: [sync(`<${tag}${serializeAttrs(p)}>`), streamValue(p.children), sync(`</${tag}>`)],
+    chunks: [sync(`<${tag}${serializeAttrs(p, tag)}>`), streamValue(p.children), sync(`</${tag}>`)],
   }
 }
 

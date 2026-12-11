@@ -188,4 +188,28 @@ describe("router hydration", () => {
     expect(clientRouter.location.get().path).toBe("/about")
     stop()
   })
+
+  it("keeps the Outlet alive when the first hydrated route renders empty", async () => {
+    const Empty = (): Node => null as unknown as Node
+    const routes = [
+      { path: "/empty", component: Empty },
+      { path: "/home", component: Home },
+    ]
+    const serverRouter = createRouter({ history: createMemoryHistory("/empty"), routes })
+    setSSRRuntime(ssrRuntime)
+    const html = await renderToFragment(() => <Outlet router={serverRouter} />)
+    setSSRRuntime(null)
+    expect(html).toBe("")
+
+    const container = mount(html)
+    const clientRouter = createRouter({ history: createMemoryHistory("/empty"), routes })
+    const stop = hydrate(() => <Outlet router={clientRouter} />, container)
+    await drainMicrotasks()
+
+    await clientRouter.navigate("/home")
+    await drainMicrotasks()
+    expect(clientRouter.location.get().path).toBe("/home")
+    expect(container.querySelector("h1")?.textContent).toBe("Home")
+    stop()
+  })
 })

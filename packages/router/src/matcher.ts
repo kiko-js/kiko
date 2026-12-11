@@ -9,6 +9,8 @@ interface CompiledRoute {
   exactRegex: RegExp
   prefixRegex: RegExp | null
   paramNames: string[]
+  /** 逐段特异性（静态 4 / 可选 2 / 参数 1 / 通配 0），用于稳定排序 */
+  rank: number[]
   /** 预编译的子路由（matchAll 逐层下钻时无需重新编译） */
   children: CompiledRoute[]
 }
@@ -27,6 +29,30 @@ function escapeRegex(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 }
 
+/**
+ * 单段特异性：静态 > 可选参数 > 必选参数 > 通配。
+ * 比较时「路由已结束」用 3（介于静态与可选之间）：静态段越多越优先，但
+ * 仅靠可选段延伸出来的路由不能压过同前缀的精确路由（`/u` 胜过 `/u/:id?`）。
+ */
+function segmentRank(segment: string): number {
+  if (segment === "*") return 0
+  if (segment.startsWith(":")) return /^:[^?]+\?/.test(segment) ? 2 : 1
+  return 4
+}
+
+const MISSING_RANK = 3
+
+/** 逐段字典序比较，缺段视为 3；越具体越靠前 */
+function compareRank(a: number[], b: number[]): number {
+  const length = Math.max(a.length, b.length)
+  for (let i = 0; i < length; i++) {
+    const av = a[i] ?? MISSING_RANK
+    const bv = b[i] ?? MISSING_RANK
+    if (av !== bv) return bv - av
+  }
+  return a.length - b.length
+}
+
 /** 将路径模式编译为正则 */
 function compileRoute(route: RouteRecord): CompiledRoute {
   const paramNames: string[] = []
@@ -35,24 +61,25 @@ function compileRoute(route: RouteRecord): CompiledRoute {
   const segments = normalized === "" ? [] : normalized.split("/")
 
   for (const segment of segments) {
-    pattern += "/"
     if (segment === "*") {
       paramNames.push("__wild")
-      pattern += "(.*)"
+      pattern += "/(.*)"
     } else if (segment.startsWith(":")) {
       const match = /^:(\w+)(\?)?(?:\(([^)]+)\))?$/.exec(segment)
       if (!match) {
-        pattern += escapeRegex(segment)
+        pattern += "/" + escapeRegex(segment)
       } else {
         const name = match[1]!
         const optional = match[2] === "?"
         const custom = match[3]
         paramNames.push(name)
         const inner = custom ? custom.replace(/\\\//g, "/") : "[^/]+"
-        pattern += optional ? `(?:(${inner}))?` : `(${inner})`
+        // 可选段把前导斜杠纳入可选组：`/u/:id?` 必须同时匹配 `/u`、`/u/`
+        // 与 `/u/1`，而不是只匹配带斜杠的形态。
+        pattern += optional ? `(?:/(${inner}))?` : `/(${inner})`
       }
     } else {
-      pattern += escapeRegex(segment)
+      pattern += "/" + escapeRegex(segment)
     }
   }
 
@@ -65,13 +92,18 @@ function compileRoute(route: RouteRecord): CompiledRoute {
     exactRegex,
     prefixRegex,
     paramNames,
+    rank: segments.map(segmentRank),
     children: compileRoutes(route.children ?? []),
   }
 }
 
-/** 递归编译整个路由树（顶层与每层 children），创建时一次完成 */
+/**
+ * 递归编译整个路由树（顶层与每层 children），创建时一次完成。
+ * 同一层内按特异性稳定排序：`/about` 优先于 `/:slug`，`*` 永远最后；
+ * 特异性相同时保留声明顺序。
+ */
 function compileRoutes(routes: readonly RouteRecord[]): CompiledRoute[] {
-  return routes.map(compileRoute)
+  return routes.map(compileRoute).sort((a, b) => compareRank(a.rank, b.rank))
 }
 
 function extractParams(item: CompiledRoute, match: RegExpExecArray): RouteParams {

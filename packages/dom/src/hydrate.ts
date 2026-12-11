@@ -59,6 +59,9 @@ function endHydrate(): void {
 // 消费游标。需要并发时,每次 hydrate() 调用整体串行化,或等待文档级拆分。
 let cursor: Node[] = []
 let cursorPos = 0
+// 当前采纳中的元素栈（根容器在最底）。空分支需要插入锚点时，游标已经耗尽
+// 或指向兄弟节点，只有这层栈能给出正确的父元素。
+const cursorParents: Node[] = []
 
 function take(): Node | undefined {
   return cursor[cursorPos++]
@@ -114,6 +117,23 @@ export function onHydrateCleanup(fn: () => void): void {
  */
 export function hydratePendingGroup(resolve: () => Node[]): Node {
   return new PendingNode("group", resolve) as unknown as Node
+}
+
+/**
+ * 在当前水合位置插入一个注释锚点。用于「SSR 输出为空、但后续需要换入内容」
+ * 的控制流（目前是首屏无匹配组件的 Outlet）：没有现有节点可挂 cleanup，
+ * 也没有可复用的锚点，只能新建一个。
+ *
+ * 锚点插入在游标当前节点之前；游标本身是 `childNodes` 的快照，不包含新锚点，
+ * 因此不会影响后续兄弟节点的采纳。
+ */
+export function createHydrateAnchor(text: string): Comment | null {
+  const ref = cursor[cursorPos]
+  const parent = ref?.parentNode ?? cursorParents[cursorParents.length - 1]
+  if (!parent) return null
+  const marker = document.createComment(text)
+  parent.insertBefore(marker, ref ?? null)
+  return marker
 }
 
 /**
@@ -214,6 +234,7 @@ function hydrateElement(el: Node, tag: string, props: Props): void {
   const savedPos = cursorPos
   cursor = Array.from(el.childNodes)
   cursorPos = 0
+  cursorParents.push(el)
   adoptPath.push(tag)
   try {
     hydrateValue(props.children)
@@ -222,6 +243,7 @@ function hydrateElement(el: Node, tag: string, props: Props): void {
     }
   } finally {
     adoptPath.pop()
+    cursorParents.pop()
     cursor = savedCursor
     cursorPos = savedPos
   }
@@ -764,11 +786,13 @@ export function hydrate(
     try {
       cursor = Array.from(container.childNodes)
       cursorPos = 0
+      cursorParents.push(container)
       hydrateValue(root())
       if (cursorPos < cursor.length) {
         warn(`unmatched nodes remain in container (${cursor.length - cursorPos})`)
       }
     } finally {
+      cursorParents.pop()
       // 求值抛错也要恢复游标:游标是模块级单实例,半消费状态会污染
       // 后续的 hydrate() 调用
       cursor = savedCursor

@@ -108,6 +108,77 @@ describe("renderToFragment — 元素与属性", () => {
       console.warn = orig
     }
   })
+
+  it("normalizes prop names to the same attributes as the client", async () => {
+    const cases: {
+      tag: string
+      props: Record<string, unknown>
+      attrs: string[]
+      html: string
+      inSvg?: boolean
+    }[] = [
+      {
+        tag: "input",
+        props: {
+          className: "field",
+          ariaLabel: "label",
+          tabIndex: 2,
+          maxLength: 3,
+          autoComplete: "off",
+          readOnly: true,
+        },
+        attrs: ["class", "aria-label", "tabindex", "maxlength", "autocomplete", "readonly"],
+        html: `<input class="field" aria-label="label" tabindex="2" maxlength="3" autocomplete="off" readonly>`,
+      },
+      {
+        tag: "svg",
+        props: { viewBox: "0 0 10 10", className: "icon" },
+        attrs: ["viewBox", "class"],
+        html: `<svg viewBox="0 0 10 10" class="icon"></svg>`,
+      },
+      {
+        tag: "linearGradient",
+        props: { gradientUnits: "userSpaceOnUse" },
+        attrs: ["gradientUnits"],
+        html: `<linearGradient gradientUnits="userSpaceOnUse"></linearGradient>`,
+        inSvg: true,
+      },
+      {
+        tag: "path",
+        props: { d: "M0 0", strokeWidth: 2, strokeLinecap: "round" },
+        attrs: ["d", "stroke-width", "stroke-linecap"],
+        html: `<path d="M0 0" stroke-width="2" stroke-linecap="round"></path>`,
+        inSvg: true,
+      },
+      {
+        tag: "use",
+        props: { xlinkHref: "#icon" },
+        attrs: ["xlink:href"],
+        html: `<use xlink:href="#icon"></use>`,
+        inSvg: true,
+      },
+    ]
+
+    for (const item of cases) {
+      setSSRRuntime(null)
+      const client = jsx(item.tag, item.props) as Element
+      const clientAttrs = [...client.attributes].map(attr => attr.name).sort()
+
+      setSSRRuntime(ssrRuntime)
+      const html = await renderToFragment(() => jsx(item.tag, item.props))
+      expect(html).toBe(item.html)
+
+      const host = document.createElement("div")
+      // 独立的 <linearGradient>/<path>/<use> 只有放进 <svg> 才会被解析为
+      // SVG 命名空间（否则 HTML 解析器会小写化属性名）。
+      host.innerHTML = item.inSvg ? `<svg>${html}</svg>` : html
+      const server = (item.inSvg ? host.querySelector(item.tag) : host.firstElementChild) as Element
+      expect([...server.attributes].map(attr => attr.name).sort()).toEqual(
+        item.attrs.slice().sort(),
+      )
+      expect(clientAttrs).toEqual(item.attrs.slice().sort())
+    }
+  })
 })
 
 describe("renderToFragment — 控制流", () => {

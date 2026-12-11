@@ -2,6 +2,7 @@
 import { computed, createWatcher, effect, untrack } from "@kikojs/signal"
 import { getSSRRuntime, isHydrating, jsx } from "@kikojs/dom"
 import {
+  createHydrateAnchor,
   hydrateFragment,
   hydratePendingElement,
   hydratePendingGroup,
@@ -309,12 +310,20 @@ export function Outlet(props: OutletProps): Node {
       } finally {
         popFrame()
       }
-      if (adopted.length === 0) return []
-      const marker = document.createComment("outlet")
-      const parent = adopted[0]!.parentNode
-      if (parent) parent.insertBefore(marker, adopted[0]!)
+      // 首屏路由可能返回 null / 空数组（modal 路由、数据未就绪的占位等）。
+      // 没有可接管的内容时也必须留下锚点并建立循环，否则后续导航永远没有
+      // 插入目标，Outlet 会静默失效。
+      const first = adopted[0]
+      let marker: Comment | null = null
+      if (first?.parentNode) {
+        marker = document.createComment("outlet")
+        first.parentNode.insertBefore(marker, first)
+      } else if (adopted.length === 0) {
+        marker = createHydrateAnchor("outlet")
+      }
+      if (!marker) return adopted
       attachOutletLoop(marker, props, resolve, depth, adopted)
-      return adopted
+      return adopted.length > 0 ? adopted : [marker]
     })
   }
 
