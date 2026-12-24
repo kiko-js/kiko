@@ -408,7 +408,14 @@ render(<Card ref={node => console.log(node)} />, container)`}
               <td>
                 <code>() =&gt; unknown</code>
               </td>
-              <td>延迟求值的渲染函数，其同步错误（初始渲染与 signal 驱动的重渲染）会被捕获。</td>
+              <td>
+                JSX 元素或渲染 thunk。渲染 thunk（函数）在 <code>Signal.Computed</code>{" "}
+                中求值：thunk 内读取的 signal 是依赖，变化时 thunk 重跑并重建子树，其同步错误
+                （初始渲染与 signal 驱动的重渲染）会被捕获。直接传组件函数（如{" "}
+                <code>children: Comp</code>）且组件体读取 signal 时，组件函数同样会重跑；
+                要保持组件只执行一次，请写{" "}
+                <code>&lt;ErrorBoundary&gt;&lt;Comp /&gt;&lt;/ErrorBoundary&gt;</code>。
+              </td>
             </tr>
             <tr>
               <td>
@@ -442,6 +449,11 @@ render(<Card ref={node => console.log(node)} />, container)`}
         <p class="note">
           只捕获渲染路径中的同步错误；事件处理器等异步回调中的错误通过宿主 <code>reportError</code>{" "}
           上报，不会被捕获。
+        </p>
+        <p class="note">
+          JSX 写法传入的是惰性组件占位：组件体在 computed 之外物化并缓存，组件体内读取的 signal
+          只驱动绑定，不会让组件函数重跑。函数形式的 <code>children</code> 则是有意设计的渲染
+          thunk，thunk 内读取的 signal 会驱动整个子树重建；重试时也会重新创建。
         </p>
         <CodeBlock src="./assets/snippets/dom-errorboundary.tsx" lang="tsx" />
 

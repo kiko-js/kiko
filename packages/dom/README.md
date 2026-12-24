@@ -62,7 +62,7 @@ render(<Card ref={node => console.log(node)} />, container)
 ## 控制流与扩展
 
 - `Show` / `For`：条件与列表渲染；`For` 无 `getKey` 时默认按条目引用复用节点（移动不重建、children 不重跑；重复条目回退整表重建），`getKey` 提供显式 key
-- `ErrorBoundary`：渲染错误隔离
+- `ErrorBoundary`：渲染错误隔离。`children` 传函数是渲染 thunk，会被放进 `Signal.Computed`：thunk 内读取的 signal 是依赖，变化时 thunk 重跑并重建子树（因此直接传组件函数 `children: Comp` 且组件体读取 signal 时，组件函数也会重跑）。要保持「组件只执行一次」，用 JSX 占位写法 `<ErrorBoundary><Comp /></ErrorBoundary>`——组件体在 computed 之外物化并缓存，signal 只驱动其内部绑定；重试时也默认只重新挂载缓存节点。需要「重试即重新创建」时才把 `children` 写成函数。
 - `Suspend` / `lazy`：异步组件与代码分割
 - `Style`：作用域 CSS
 - `hydrate`：服务端 HTML 水合（配合 `@kikojs/dom/server` 的 `renderToFragment`）

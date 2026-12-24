@@ -13,6 +13,10 @@ import type { Watcher } from "./signal"
 const nodeWatchers = new WeakMap<Node, Set<Watcher>>()
 // Track arbitrary cleanup callbacks per node (e.g. component owners, React root unmount)
 const nodeCleanups = new WeakMap<Node, Set<() => void>>()
+// Watcher → permanent dispose. A watcher callback that is already queued must
+// not be able to re-arm after its node was cleaned up; the binding registers
+// this disposer so cleanup can mark it dead before unwatching its sources.
+const watcherDisposers = new WeakMap<Watcher, () => void>()
 
 export function trackWatcher(node: Node, watcher: Watcher): void {
   let set = nodeWatchers.get(node)
@@ -33,10 +37,49 @@ export function trackCleanup(node: Node, fn: () => void): void {
   set.add(fn)
 }
 
+/**
+ * Register the permanent-dispose callback for a watcher created by a binding
+ * helper (`watchSignal` / `watchSignals`). `cleanupWatchers` prefers this
+ * callback over introspecting sources, so an already-queued microtask cannot
+ * re-arm a binding whose node has been disposed.
+ */
+export function registerWatcherDispose(watcher: Watcher, dispose: () => void): void {
+  watcherDisposers.set(watcher, dispose)
+}
+
+function disposeWatcher(watcher: Watcher): void {
+  const disposer = watcherDisposers.get(watcher)
+  if (disposer !== undefined) {
+    watcherDisposers.delete(watcher)
+    disposer()
+    return
+  }
+  // `watcher.unwatch()` with no args is a no-op in signal-polyfill — the
+  // filter loop only removes signals passed in. Introspect the watched
+  // sources and remove them explicitly so cleanup actually disconnects.
+  const sources = Signal.subtle.introspectSources(watcher)
+  if (sources.length > 0) watcher.unwatch(...sources)
+}
+
 export function cleanupWatchers(root: Node): void {
   const stack: Node[] = [root]
+  const visited = new WeakSet<Node>()
+  visited.add(root)
+  // Push children present at entry, plus any children a cleanup callback
+  // adds; `visited` prevents re-walking the same node twice.
+  const pushChildren = (node: Node): void => {
+    for (const child of node.childNodes) {
+      if (visited.has(child)) continue
+      visited.add(child)
+      stack.push(child)
+    }
+  }
   while (stack.length > 0) {
     const node = stack.pop()!
+    // Snapshot before running user cleanups: a cleanup callback may remove
+    // child nodes, which would otherwise make the live childNodes walk skip
+    // their watchers/cleanups and leak subscriptions.
+    pushChildren(node)
     const cleanupSet = nodeCleanups.get(node)
     if (cleanupSet) {
       for (const fn of cleanupSet) {
@@ -50,15 +93,9 @@ export function cleanupWatchers(root: Node): void {
     }
     const watcherSet = nodeWatchers.get(node)
     if (watcherSet) {
-      for (const w of watcherSet) {
-        // `watcher.unwatch()` with no args is a no-op in signal-polyfill — the
-        // filter loop only removes signals passed in. Introspect the watched
-        // sources and remove them explicitly so cleanup actually disconnects.
-        const sources = Signal.subtle.introspectSources(w)
-        if (sources.length > 0) w.unwatch(...sources)
-      }
+      for (const w of watcherSet) disposeWatcher(w)
       nodeWatchers.delete(node)
     }
-    for (const child of node.childNodes) stack.push(child)
+    pushChildren(node)
   }
 }

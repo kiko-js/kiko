@@ -1,4 +1,4 @@
-import { createWatcher, isSignal, reportError } from "./signal"
+import { isSignal, watchSignal } from "./signal"
 import type { WatchableSignal, Watcher } from "./signal"
 import { trackCleanup, trackWatcher } from "./jsx-runtime"
 
@@ -69,19 +69,10 @@ export function ReactPortal(props: Record<string, unknown>): HTMLElement {
         const val = rest[key]
         if (isSignal(val)) {
           const signal = val as WatchableSignal<unknown>
-          const watcher = createWatcher(() => {
-            queueMicrotask(() => {
-              // renderReact 抛错（React 渲染失败）上报后仍在 finally 中 re-arm
-              try {
-                renderReact()
-              } catch (err) {
-                reportError(err)
-              } finally {
-                watcher.watch(signal)
-              }
-            })
-          })
-          watcher.watch(signal)
+          // watchSignal reports render errors and re-arms in `finally`; its
+          // dispose is permanent after node cleanup, so a queued microtask
+          // cannot resurrect a disposed portal.
+          const watcher = watchSignal(signal, renderReact)
           watchers.push(watcher)
           trackWatcher(container, watcher)
         }

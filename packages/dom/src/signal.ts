@@ -1,6 +1,7 @@
 import { Signal } from "signal-polyfill"
 import { trackSignal, nextRestoreValue, noteRestoreType } from "./signal-serialize"
 import { isHydrating } from "./hydrate"
+import { registerWatcherDispose } from "./cleanup-registry"
 
 /**
  * 启动时单例检查：`signal-polyfill` 是 peer dependency，同一 realm 内只应
@@ -42,6 +43,9 @@ registerSignalPolyfill(Signal)
 export type WatchableSignal<T> = Signal.State<T> | Signal.Computed<T>
 
 export type Watcher = Signal.subtle.Watcher
+
+/** A plain signal-polyfill watcher with an explicit, permanent dispose. */
+export type DisposableWatcher = Watcher & { dispose(): void }
 
 /**
  * Type guard: true for any standard watchable signal.
@@ -123,24 +127,48 @@ export function reportError(err: unknown): void {
 }
 
 /**
- * 订阅单个信号：变化后在微任务中执行 `run`（signal-polyfill 的通知阶段读
+ * 订阅一组信号：变化后在微任务中执行 `run`（signal-polyfill 的通知阶段读
  * 信号会抛错，必须延迟到微任务），随后重新武装 watcher。
  *
  * `run` 抛错会被上报，但 re-arm 由 `finally` 保证——one-shot watcher 不会
  * 因为一次渲染错误而永久失效（否则该绑定从此静默死亡）。
+ *
+ * 返回的 watcher 带永久 `dispose()`：节点清理时把它标记为已销毁，已排队的
+ * 微任务不会再执行、更不会在 `finally` 里重新绑定——卸载必须真正断开，
+ * 而不是只做一次 `unwatch` 后又被下一轮通知复活。
  */
-export function watchSignal<T>(signal: WatchableSignal<T>, run: () => void): Watcher {
+export function watchSignals(
+  signals: readonly WatchableSignal<unknown>[],
+  run: () => void,
+): DisposableWatcher {
+  let disposed = false
   const watcher = new Signal.subtle.Watcher(() => {
+    if (disposed) return
     queueMicrotask(() => {
+      if (disposed) return
       try {
         run()
       } catch (err) {
         reportError(err)
       } finally {
-        watcher.watch(signal)
+        if (!disposed) watcher.watch(...signals)
       }
     })
-  })
-  watcher.watch(signal)
+  }) as DisposableWatcher
+  watcher.dispose = () => {
+    if (disposed) return
+    disposed = true
+    const sources = Signal.subtle.introspectSources(watcher)
+    if (sources.length > 0) watcher.unwatch(...sources)
+  }
+  // Registered with the node cleanup registry so cleanupWatchers() can mark
+  // this binding dead before unwatching it (see registerWatcherDispose).
+  registerWatcherDispose(watcher, watcher.dispose)
+  watcher.watch(...signals)
   return watcher
+}
+
+/** 订阅单个信号；同 `watchSignals`，只是单源便捷形式。 */
+export function watchSignal<T>(signal: WatchableSignal<T>, run: () => void): DisposableWatcher {
+  return watchSignals([signal], run)
 }

@@ -1,6 +1,6 @@
 import { Signal } from "signal-polyfill"
 import { KikoLazy, isLazy, realizeLazy, takePendingOwners } from "./lazy-node"
-import { createWatcher, isSignal, reportError, watchSignal } from "./signal"
+import { isSignal, reportError, watchSignal } from "./signal"
 import type { WatchableSignal } from "./signal"
 import {
   freshSerializeState,
@@ -1025,36 +1025,18 @@ export function hydrateErrorBoundary(props: {
         }
       }
 
-      const watcher = createWatcher(() => {
-        queueMicrotask(() => {
-          try {
-            if (error.get() === null) render()
-          } catch (err) {
-            reportError(err)
-          } finally {
-            watcher.watch(childrenComputed)
-          }
-        })
+      const watcher = watchSignal(childrenComputed, () => {
+        if (error.get() === null) render()
       })
-      watcher.watch(childrenComputed)
       trackWatcher(marker, watcher)
 
-      const resetWatcher = createWatcher(() => {
-        queueMicrotask(() => {
-          try {
-            if (error.get() === null) return
-            reset.get()
-            error.set(null)
-            render()
-            watcher.watch(childrenComputed)
-          } catch (err) {
-            reportError(err)
-          } finally {
-            resetWatcher.watch(reset)
-          }
-        })
+      const resetWatcher = watchSignal(reset, () => {
+        if (error.get() === null) return
+        reset.get()
+        error.set(null)
+        render()
+        watcher.watch(childrenComputed)
       })
-      resetWatcher.watch(reset)
       trackWatcher(marker, resetWatcher)
 
       trackCleanup(marker, () => {

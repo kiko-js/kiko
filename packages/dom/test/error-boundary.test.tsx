@@ -92,6 +92,79 @@ describe("ErrorBoundary", () => {
     expect(el.textContent).toBe("fallback")
   })
 
+  it("treats a function children as a render thunk and re-runs it on signal reads", async () => {
+    // 文档约定：函数 children 是渲染 thunk（不是只执行一次的组件），thunk 内读取
+    // 的信号会成为依赖；signal 变化时 thunk 重跑、整个子树重建。
+    const s = createSignal(0)
+    const reset = new Signal.State<unknown>(undefined)
+    let thunkRuns = 0
+    const el = jsx("div", {
+      children: ErrorBoundary({
+        resetSignal: reset,
+        fallback: "fb",
+        children: () => {
+          thunkRuns++
+          return jsx("span", { children: `v=${s.get()}` }) as Node
+        },
+      }),
+    }) as HTMLElement
+    const firstSpan = el.querySelector("span")
+    expect(el.textContent).toBe("v=0")
+    expect(thunkRuns).toBe(1)
+
+    s.set(1)
+    await flush()
+    expect(el.textContent).toBe("v=1")
+    expect(thunkRuns).toBe(2)
+    // thunk re-run produces a fresh node tree, not an in-place binding update.
+    expect(el.querySelector("span")).not.toBe(firstSpan)
+  })
+
+  it("re-runs a component function passed directly as children when it reads a signal", async () => {
+    // 组件函数与渲染 thunk 在 JS 里不可区分；直接传组件函数（children: Comp）
+    // 会被当作 thunk 求值，因此读取 signal 的组件体会重跑。这是文档化的例外；
+    // 要保持“组件只执行一次”，请写 <ErrorBoundary><Comp /></ErrorBoundary>。
+    const s = createSignal(0)
+    let runs = 0
+    const Comp = (): Node => {
+      runs++
+      return jsx("span", { children: `v=${s.get()}` }) as Node
+    }
+    const el = jsx("div", {
+      children: ErrorBoundary({ fallback: "fb", children: Comp }),
+    }) as HTMLElement
+    expect(el.textContent).toBe("v=0")
+    expect(runs).toBe(1)
+
+    s.set(1)
+    await flush()
+    expect(el.textContent).toBe("v=1")
+    expect(runs).toBe(2)
+  })
+
+  it("runs a lazily constructed component child once and updates its bindings in place", async () => {
+    // JSX 写法传入的是 KikoLazy 占位：组件体在 computed 之外 realize 并缓存，
+    // 组件体内读取的 signal 只驱动绑定，不会让组件函数重跑。
+    const s = createSignal(0)
+    let runs = 0
+    const Comp = (): Node => {
+      runs++
+      return jsx("span", { children: s }) as Node
+    }
+    const el = jsx("div", {
+      children: ErrorBoundary({ fallback: "fb", children: jsx(Comp, null) }),
+    }) as HTMLElement
+    const firstSpan = el.querySelector("span")
+    expect(el.textContent).toBe("0")
+    expect(runs).toBe(1)
+
+    s.set(1)
+    await flush()
+    expect(el.textContent).toBe("1")
+    expect(runs).toBe(1)
+    expect(el.querySelector("span")).toBe(firstSpan)
+  })
+
   it("retries children after reset clears the error", async () => {
     const s = createSignal(0)
     const Comp = (): Node => {

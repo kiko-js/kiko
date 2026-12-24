@@ -1,5 +1,5 @@
 import { KikoLazy, isLazy, realizeLazy } from "./lazy-node"
-import { createWatcher, isSignal, reportError, watchSignal } from "./signal"
+import { isSignal, watchSignal, watchSignals } from "./signal"
 import type { WatchableSignal } from "./signal"
 import { cleanupWatchers, trackCleanup, trackWatcher } from "./cleanup-registry"
 import { attachOwnerCleanup, getCurrentOwner, runWithOwner } from "./owner"
@@ -217,6 +217,7 @@ export function toNodes(value: unknown): Node[] {
   if (isPromiseLike(value)) {
     throw new Error("Promise rendered outside <Suspend> — wrap async components in <Suspend>")
   }
+  if (isSignal(value)) return materializeSignal(value as WatchableSignal<unknown>)
   if (value instanceof Node) {
     // DocumentFragment 插入时会把子节点交给父节点、自身清空,不能作为"单个可
     // 追踪节点"进入分支/条目快照——否则该分支换出时 `removeChild(空 fragment)`
@@ -227,19 +228,36 @@ export function toNodes(value: unknown): Node[] {
   }
   if (Array.isArray(value)) {
     const out: Node[] = []
-    const frag = document.createDocumentFragment()
-    for (const c of value) {
-      appendChild(frag, c)
-      // Drain `frag` into `out`, reusing the single fragment across items.
-      // `removeChild` detaches each node so the loop terminates and the node
-      // is owned by `out` (and ultimately by its insertion parent).
-      while (frag.firstChild) out.push(frag.removeChild(frag.firstChild))
-    }
+    // Flatten recursively without staging items in a temporary fragment:
+    // appending an already-mounted Node to a fragment would move it out of
+    // its parent, and the subsequent swap's removeChild(old) would throw (or
+    // clean up a live binding). Each item resolves to its own nodes in place.
+    for (const c of value) out.push(...toNodes(c))
     return out
   }
   const rebuildValue = takeRebuild(value)
   if (rebuildValue) return toNodes(rebuildValue())
   return [document.createTextNode(String(value))]
+}
+
+/**
+ * Materialize a signal value as a marker-anchored binding without a parent.
+ * Used when a signal appears inside a value that is built with `toNodes`
+ * (arrays, control-flow branches). The binding lives on the marker, so
+ * `cleanupWatchers` on the surrounding snapshot disposes it; the watcher's
+ * permanent dispose prevents queued microtasks from re-arming after cleanup.
+ */
+function materializeSignal(signal: WatchableSignal<unknown>): Node[] {
+  const marker = document.createComment("")
+  let current = toNodes(signal.get())
+  // Snapshot registration happens before the nodes are inserted by the
+  // caller; nested control-flow swaps need this array to be patchable.
+  trackSnapshot(current)
+  const watcher = watchSignal(signal, () => {
+    current = swapNodes(marker, current, toNodes(signal.get()))
+  })
+  trackWatcher(marker, watcher)
+  return [marker, ...current]
 }
 
 /**
@@ -367,25 +385,56 @@ export function swapNodes(marker: Node, old: Node[], next: Node[]): Node[] {
     // 回插时会带回它——next 不能清理;signal 子节点无静态缓存,old 清掉。
     // old 非空却无任何宿主快照接管 → 构造已无人持有,按死亡处理丢弃 next;
     // old 为空(尚无内容)无法判定归属,保留给 branch-manager 的 cleanup 兜底。
-    for (const n of old) cleanupWatchers(n)
+    const nextSet = new Set(next)
+    const oldSet = new Set(old)
+    for (const n of old) {
+      if (!nextSet.has(n)) cleanupWatchers(n)
+    }
     untrackSnapshot(old)
     if (old.length > 0 && patched === 0) {
-      for (const n of next) cleanupWatchers(n)
+      for (const n of next) {
+        if (!oldSet.has(n)) cleanupWatchers(n)
+      }
       untrackSnapshot(next)
     }
     return next
   }
+  const nextSet = new Set(next)
   for (const n of old) {
+    // A node present in both snapshots is being reused: keep its DOM identity
+    // and its watcher/cleanup registrations. This also covers a signal child
+    // resolving to an already-mounted node.
+    if (nextSet.has(n)) continue
     cleanupWatchers(n)
-    parent.removeChild(n)
+    if (n.parentNode === parent) parent.removeChild(n)
   }
   untrackSnapshot(old)
-  const ref = marker.nextSibling
-  for (const n of next) {
-    applyScopeRoots(n, parent)
-    parent.insertBefore(n, ref)
-  }
+  placeNodesAfterMarker(marker, parent, old, next)
   return next
+}
+
+/**
+ * Position `next` in the region immediately after `marker` while preserving
+ * the relative order of reused nodes. `old` is the previous snapshot;
+ * `end` is the first sibling after that region that does not belong to it.
+ * Walking backwards with a moving ref both reorders and inserts in O(next).
+ */
+function placeNodesAfterMarker(
+  marker: Node,
+  parent: Node,
+  old: readonly Node[],
+  next: readonly Node[],
+): void {
+  const oldSet = new Set(old)
+  let end = marker.nextSibling
+  while (end && oldSet.has(end)) end = end.nextSibling
+  let ref: Node | null = end
+  for (let i = next.length - 1; i >= 0; i--) {
+    const node = next[i] as Node
+    applyScopeRoots(node, parent)
+    if (node.parentNode !== parent || node.nextSibling !== ref) parent.insertBefore(node, ref)
+    ref = node
+  }
 }
 
 /**
@@ -401,28 +450,32 @@ export function swapBranch(marker: Node, old: Node[], next: Node[], retainOld: b
   if (!parent) {
     // 同 swapNodes 的 detached 分支:祖先快照已补丁为 next。old 按保留语义
     // 处理(静态分支还魂依赖其节点存活);无宿主接管则视为死亡,丢弃 next。
+    const nextSet = new Set(next)
+    const oldSet = new Set(old)
     if (retainOld) {
       // 保留:old 可能仍是静态缓存/祖先保留数组引用的一部分,原样留在注册表
     } else {
-      for (const n of old) cleanupWatchers(n)
+      for (const n of old) {
+        if (!nextSet.has(n)) cleanupWatchers(n)
+      }
       untrackSnapshot(old)
     }
     if (!retainOld && old.length > 0 && patched === 0) {
-      for (const n of next) cleanupWatchers(n)
+      for (const n of next) {
+        if (!oldSet.has(n)) cleanupWatchers(n)
+      }
       untrackSnapshot(next)
     }
     return next
   }
+  const nextSet = new Set(next)
   for (const n of old) {
-    parent.removeChild(n)
+    if (!retainOld && nextSet.has(n)) continue
+    if (n.parentNode === parent) parent.removeChild(n)
     if (!retainOld) cleanupWatchers(n)
   }
   if (!retainOld) untrackSnapshot(old)
-  const ref = marker.nextSibling
-  for (const n of next) {
-    applyScopeRoots(n, parent)
-    parent.insertBefore(n, ref)
-  }
+  placeNodesAfterMarker(marker, parent, old, next)
   return next
 }
 function appendChild(parent: Node, child: unknown): void {
@@ -839,19 +892,7 @@ export function Style(props: StyleProps): Node {
 
   const signals = collectCssSignals(props.children)
   if (signals.length > 0) {
-    const watcher = createWatcher(() => {
-      queueMicrotask(() => {
-        // render 抛错（如非法 css 值）上报后仍在 finally 中 re-arm
-        try {
-          render()
-        } catch (err) {
-          reportError(err)
-        } finally {
-          watcher.watch(...signals)
-        }
-      })
-    })
-    watcher.watch(...signals)
+    const watcher = watchSignals(signals, render)
     trackWatcher(anchor, watcher)
   }
 

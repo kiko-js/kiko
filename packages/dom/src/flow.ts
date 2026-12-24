@@ -2,7 +2,7 @@ import { Signal } from "signal-polyfill"
 import { realizeLazy } from "./lazy-node"
 import { createOwner, runInOwner, runWithOwner } from "./owner"
 import type { ComponentOwner } from "./owner"
-import { createWatcher, isSignal, reportError, watchSignal } from "./signal"
+import { isSignal, reportError, watchSignal } from "./signal"
 import type { WatchableSignal } from "./signal"
 import { cleanupWatchers, toNodes, trackCleanup, trackWatcher } from "./jsx-runtime"
 import { isTruthy, unwrap, settleChildren } from "./shared"
@@ -216,6 +216,23 @@ export function For<T>(props: {
  * (initial mount + signal-driven re-renders). Errors thrown inside event
  * handlers or other async callbacks outside the render path are NOT caught —
  * those surface via the host `reportError` hook, matching SolidJS semantics.
+ *
+ * `children` semantics (documented contract):
+ * - A **function** passed as `children` is a render thunk, not a component
+ *   that runs once. It is evaluated inside a `Signal.Computed`; signals read
+ *   directly inside the function become dependencies, so a change re-runs the
+ *   thunk and rebuilds its subtree (this is what makes signal-driven errors
+ *   catchable). A component function passed directly (`children: Comp`) is
+ *   indistinguishable at runtime and therefore also re-runs when its body
+ *   reads a signal.
+ * - A **JSX element** (a lazy component placeholder, `<Comp />`) is realized
+ *   outside the computed and cached, so the component body still runs exactly
+ *   once while signal bindings inside it update in place. To keep
+ *   "component runs once" semantics, write `<ErrorBoundary><Comp /></ErrorBoundary>`
+ *   rather than passing `Comp` as a thunk.
+ *
+ * A bare (non-function) `children` value is reused across retries; a thunk
+ * produces fresh JSX on every retry, which re-creates the component.
  */
 export function ErrorBoundary(props: {
   fallback?: (error: unknown) => unknown
@@ -315,45 +332,28 @@ export function ErrorBoundary(props: {
 
   // Re-render when the children's signals change. The computed re-evaluates
   // under the watcher; a throw is caught the same way as on initial render.
-  // re-arm 在 finally 中：渲染抛错不会让绑定永久失效。
-  const watcher = createWatcher(() => {
-    queueMicrotask(() => {
-      try {
-        // While in error state, ignore children notifications so a still-throwing
-        // children does not loop. `resetWatcher` handles retry.
-        if (error.get() === null) render()
-      } catch (err) {
-        reportError(err)
-      } finally {
-        watcher.watch(childrenComputed)
-      }
-    })
+  // watchSignal re-arms in `finally`, so a render error cannot permanently
+  // kill the binding, and dispose is permanent after node cleanup.
+  const watcher = watchSignal(childrenComputed, () => {
+    // While in error state, ignore children notifications so a still-throwing
+    // children does not loop. `resetWatcher` handles retry.
+    if (error.get() === null) render()
   })
-  watcher.watch(childrenComputed)
   trackWatcher(marker, watcher)
 
   // `reset.set()` clears the error and retries the children. Reading `reset`
   // here tracks it; clearing `error` invalidates `childrenComputed` (which
   // reads `reset`), so the children re-evaluate on the next flush — but we
   // also render synchronously so the fallback swaps out immediately.
-  const resetWatcher = createWatcher(() => {
-    queueMicrotask(() => {
-      try {
-        // Only react to an explicit `reset.set()` write, not unrelated invalidation.
-        // Consume by re-reading; if the caller wrote reset, the watcher fired.
-        if (error.get() === null) return
-        reset.get()
-        error.set(null)
-        render()
-        watcher.watch(childrenComputed)
-      } catch (err) {
-        reportError(err)
-      } finally {
-        resetWatcher.watch(reset)
-      }
-    })
+  const resetWatcher = watchSignal(reset, () => {
+    // Only react to an explicit `reset.set()` write, not unrelated invalidation.
+    // Consume by re-reading; if the caller wrote reset, the watcher fired.
+    if (error.get() === null) return
+    reset.get()
+    error.set(null)
+    render()
+    watcher.watch(childrenComputed)
   })
-  resetWatcher.watch(reset)
   trackWatcher(marker, resetWatcher)
 
   trackCleanup(marker, () => {

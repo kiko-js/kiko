@@ -212,6 +212,13 @@ render(
           <code>children</code> 直接写组件。重试时想让内容重新创建一次，再把
           <code>children</code> 包成函数。
         </div>
+        <div class="note">
+          函数形式的 <code>children</code> 是渲染 thunk，会被放进 <code>Signal.Computed</code>
+          ：thunk 内读取的 signal 变化时，thunk 会重跑并重建子树。直接传组件函数（
+          <code>children: Comp</code>）且组件体读取 signal
+          时，组件函数也会重跑；保持「组件只执行一次」的写法是{" "}
+          <code>&lt;ErrorBoundary&gt;&lt;Comp /&gt;&lt;/ErrorBoundary&gt;</code>。
+        </div>
         <h3>Suspend — 异步挂起</h3>
         <CodeBlock src="./assets/snippets/dom-suspend.tsx" lang="tsx" />
         <div class="note">
