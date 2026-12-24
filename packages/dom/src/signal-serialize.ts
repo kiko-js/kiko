@@ -117,7 +117,23 @@ export function freshSerializeState(): SerializeSlot {
 }
 
 function slot(): SerializeSlot {
-  return scope?.() ?? fallback
+  return clientSlots[clientSlots.length - 1] ?? scope?.() ?? fallback
+}
+
+// Hydration roots push their own restore slot while they evaluate (hydrate.ts),
+// so nested or sequential roots cannot share/clobber a restore window. The
+// stack is synchronous-only (hydrate() is one synchronous stack); SSR keeps
+// using the AsyncLocalStorage scope hook above.
+const clientSlots: SerializeSlot[] = []
+
+/** @internal 在指定槽位上同步执行（hydrate 用：每个根恢复状态隔离）。 */
+export function withSerializeSlot<T>(s: SerializeSlot, fn: () => T): T {
+  clientSlots.push(s)
+  try {
+    return fn()
+  } finally {
+    clientSlots.pop()
+  }
 }
 
 // ---------------------------------------------------------------------------

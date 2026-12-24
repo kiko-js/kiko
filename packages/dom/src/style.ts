@@ -19,6 +19,69 @@ export function createScopeAttr(): string {
   return `data-kiko-v${scopeCounter}`
 }
 
+const SCOPE_ATTR_RE = /^data-kiko-v(\d+)$/
+const SCOPE_ID_RE = /data-kiko-v(\d+)/g
+
+function observeScopeId(id: number): void {
+  if (Number.isSafeInteger(id) && id > scopeCounter) scopeCounter = id
+}
+
+/**
+ * Advance the scope counter past an existing `data-kiko-vN` attribute.
+ * Used by hydration so client-created `<Style>` never reuses an id that is
+ * already in the server-rendered markup.
+ */
+export function observeScopeAttr(attr: string): void {
+  const match = SCOPE_ATTR_RE.exec(attr)
+  if (match) observeScopeId(Number(match[1]))
+}
+
+function observeScopeCss(css: string): void {
+  SCOPE_ID_RE.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = SCOPE_ID_RE.exec(css)) !== null) observeScopeId(Number(match[1]))
+}
+
+/**
+ * Scan SSR markup for already-allocated scope ids (`data-kiko-vN` attributes
+ * and the rewritten selectors inside `<style>` text) and advance the module
+ * counter to the highest one. Hydration calls this before evaluating the
+ * client tree so a later client `<Style>` (for example one rebuilt by a
+ * branch swap) cannot collide with server ids. Ancestor elements are included
+ * because SSR puts the scope attribute on the element containing `<Style>`.
+ */
+export function reserveScopeIds(root: Node): void {
+  const elements: Element[] = []
+  if (root.nodeType === Node.ELEMENT_NODE) elements.push(root as Element)
+  const queryRoot = root as Node & {
+    querySelectorAll?: (selector: string) => NodeListOf<Element>
+  }
+  if (typeof queryRoot.querySelectorAll === "function") {
+    elements.push(...Array.from(queryRoot.querySelectorAll("*")))
+  }
+  let ancestor = (root as Partial<Element>).parentElement ?? null
+  while (ancestor) {
+    elements.push(ancestor)
+    ancestor = ancestor.parentElement ?? null
+  }
+  for (const el of elements) {
+    if (typeof el.getAttributeNames === "function") {
+      for (const name of el.getAttributeNames()) observeScopeAttr(name)
+    }
+    if (el.tagName?.toLowerCase() === "style") observeScopeCss(el.textContent ?? "")
+  }
+}
+
+/**
+ * Scan the whole document so a client `<Style>` created while hydrating an
+ * early island cannot reuse an id that a later island's SSR markup already
+ * owns. Runs alongside per-root scanning on every hydrate call, so markup
+ * added after a previous scan is still covered.
+ */
+export function reserveDocumentScopeIds(doc: Document): void {
+  if (doc.documentElement) reserveScopeIds(doc.documentElement)
+}
+
 interface ConstructableSheetCtor {
   new (): CSSStyleSheet
 }

@@ -29,7 +29,7 @@ const anchor = createPortal(<div class="modal" />, document.body) // 返回锚�
 
 - `jsx`/`jsxs`/`jsxDEV` 由编译器按 `jsxImportSource` 调用，一般无需手写。
 - `render` 会先拆除容器内已有的 kiko 树，再清空整个 `container.innerHTML`；返回的 `dispose()` 同样清空容器。
-- `hydrate` 采纳 SSR 产出的 DOM，**自动读取容器/文档内的 `<script id="kiko-state">` 恢复信号**；`options.state` 可显式传入，`options.strict` 把错位告警升级为 throw。dispose 不会清空 `innerHTML`。
+- `hydrate` 采纳 SSR 产出的 DOM，**自动读取容器/文档内的 `<script id="kiko-state">` 恢复信号**；`options.state` 可显式传入，`options.strict` 把错位告警升级为 throw，`options.recover` 选择 `"warn"` / `"client"`（生产默认 `"client"` 静默重建），`options.onMismatch` 接收结构化诊断。dispose 不会清空 `innerHTML`。
 - `createPortal` 客户端专用（SSR 调用抛错）；信号子节点照常响应式，锚点随宿主树一起清理。
 
 ## 信号绑定
@@ -161,5 +161,5 @@ const view = <ReactPortal component={MyChart} data={data} />
 ## 陷阱
 
 - 不要依赖组件函数重跑——要响应式就把值做成信号并放进 JSX。
-- `hydrate` 的采纳游标是模块级单实例：一次调用必须是一个同步栈，不能并发/嵌套多个根。
+- `hydrate` 每个根持有独立 `HydrateContext`（游标、清理、`strict`/`recover`/`onMismatch`、恢复槽位）：顺序水合多个根（Islands）互不串扰；根内嵌套 `hydrate()` 不传 `state` 复用外层恢复窗口。但每次调用仍必须是一个同步栈，不能并发。
 - `@kikojs/dom` 只自带最小 signal 子集；需要 `computed`/`effect`/store 等请从 `@kikojs/signal` 导入，两包信号可互通。

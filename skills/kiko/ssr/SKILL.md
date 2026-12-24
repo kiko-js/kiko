@@ -111,6 +111,8 @@ import { hydrate } from "@kikojs/dom"
 
 const stop = hydrate(() => <App />, document.getElementById("app")!)
 // options.state：显式状态；options.strict：错位从 console.error 升级为 throw（测试/CI）
+// options.recover："warn" | "client"（true/false 为别名；生产默认 "client" 静默重建）
+// options.onMismatch：结构化失配诊断回调（生产静默回退时仍调用）
 ```
 
 `hydrate` 需要 SSR 端输出可对齐，已处理的边界：
@@ -120,8 +122,9 @@ const stop = hydrate(() => <App />, document.getElementById("app")!)
 - **For**：初次按游标采纳现有节点，此后与客户端共用同一 ForCore 引擎。
 - **ErrorBoundary**：静态采用，出错时客户端侧接管。
 - **Suspend / 未决 lazy**：先静态采用既有节点，settle 后替换；迟到结果丢弃。
-- **信号值失配**：以客户端值回填并 `console.error("[kiko hydrate] text mismatch: ...")` 告警。
-- 采纳游标是模块级单实例：一次 hydrate 必须同步完成，不能并发/嵌套多个根。
+- **信号值失配**：以客户端值回填并 `console.error("[kiko hydrate] text mismatch: ...")` 告警；`recover: "client"` 时用客户端重建/回填替换错位节点，生产环境静默。
+- **多根 / 嵌套**：每个 `hydrate()` 根持有独立 `HydrateContext`（游标、`onHydrateCleanup`、严格模式与恢复策略、信号恢复槽位）。顺序水合多个 Islands 不会串扰；根内再调用 `hydrate()` 时，不传 `state` 就复用外层恢复窗口，显式传 `state` 则独立。仍在单个同步栈内完成，不能并发。
+- **scoped CSS**：水合先扫描 SSR 已有的 `data-kiko-vN` 并把计数器推进到最大值，客户端后续 `<Style>` 不复用服务端 id。
 
 ## SSR 端行为速查
 

@@ -2,7 +2,8 @@
 
 - **日期**：2026-12-12
 - **状态**：审计完成；第一批修复已落地（2026-12-12）；第二批组件生命周期
-  owner 已落地（2026-12-24）
+  owner 已落地（2026-12-24）；第三批水合上下文 / scope ID / 失配恢复与
+  peer 依赖已落地（2026-12-24）
 - **范围**：`packages/dom`、`packages/signal`、`packages/router`、`packages/hmr`；
   `docs/`、`examples/`、CI 只做路线图结论，不在本批改动
 - **原则**：客户端渲染是主路径（组件只执行一次、无 vdom、细粒度更新）；
@@ -210,9 +211,9 @@ resource 重构——这些需要单独设计评审，按第 7 节顺序推进�
 
 1. 属性对拍 + 路由三个 P0（本批，已完成）；
 2. owner scope / `onCleanup` / resource 自动释放（已完成，见第 9 节）；
-3. `HydrateContext` 化 + scoped CSS ID 对齐 + 失配恢复；
+3. `HydrateContext` 化 + scoped CSS ID 对齐 + 失配恢复（已完成，见第 10 节）；
 4. 流式 Suspense fallback/替换 + `renderToStreamPage` + 状态脚本；
-5. 打包（peer dep、oxc-parser、exports）与 HMR 兜底、CI 矩阵；
+5. 打包（peer dep、oxc-parser、exports）与 HMR 兜底、CI 矩阵（依赖边界部分已完成，见第 10 节）；
 6. 路由数据层 + head/status，之后再评估 Islands。
 
 ## 8. 验收
@@ -238,3 +239,31 @@ resource 重构——这些需要单独设计评审，按第 7 节顺序推进�
 - 回归测试：`packages/dom/test/lifecycle.test.tsx`、
   `packages/router/test/lifecycle.test.tsx`、`packages/router/test/hydrate.test.tsx`、
   `packages/hmr/test/hmr.test.tsx`。
+
+## 10. 第三批落地：HydrateContext、scope ID 对齐、失配恢复与依赖边界
+
+- `packages/dom/src/hydrate.ts`：游标、`cursorParents`、`adoptPath`、严格模式、
+  `recover`/`onMismatch`、`rootCleanups` 与信号恢复槽位收敛到显式
+  `HydrateContext`（`contextStack` 按根压栈）；`PendingNode` 记录创建上下文，
+  异步 resolve（Suspend 迟到内容）用 `withContext` 重新进入对应根。顺序水合
+  多个根互不共享游标/清理，disposer 只清自己的根；嵌套 `hydrate()` 不传
+  `state` 复用外层恢复窗口，显式传 `state` 则用独立槽位。
+- 失配恢复：新增 `HydrateMismatch` 结构化诊断与 `HydrateOptions.recover`
+  （`"warn"` / `"client"`，`true`/`false` 为别名，默认生产 `"client"` 静默、
+  开发/测试 `"warn"`）。`recover: "client"` 时 tag/节点类型/文本/marker 失配
+  用客户端 `rebuild` 替换或回填，容器/元素内多余节点被移除；控制流 marker
+  缺失时重建整个控制流并追加到正确父元素。`strict: true` 仍优先抛错，且
+  `onMismatch` 先于 throw 调用。
+- scope ID 对齐：`packages/dom/src/style.ts` 新增 `observeScopeAttr` /
+  `reserveScopeIds`；`hydrate()` 求值前扫描容器（含祖先）的 `data-kiko-vN`
+  属性与 `<style>` 文本中的选择器，把计数器推进到已占用最大值，客户端后续
+  新建 `<Style>` 不再复用服务端 id。
+- 依赖边界：`signal-polyfill` 改为 peer dependency 并加启动时单例检查
+  （`Symbol.for("kiko:signal-polyfill")`）；`@kikojs/dom` 去掉对
+  `@kikojs/hmr` 的运行时依赖（只在 dev 分支读取 `globalThis[Symbol.for("kiko:hmr")]`）；
+  `@kikojs/hmr` 的 `oxc-parser` 改为可选 peer + 懒加载（`oxc-loader.ts`），
+  缺失时给出安装提示。
+- 回归测试：`packages/dom/test/hydrate-context.test.tsx`（多根/嵌套隔离、
+  scope ID 对齐、失配恢复与生产静默）、`packages/dom/test/production-build.test.ts`、
+  `packages/signal/test/signal-instance.test.ts`、`packages/hmr/test/oxc-loader.test.ts`、
+  `packages/hmr/test/dependency-boundaries.test.ts`。

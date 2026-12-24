@@ -10,6 +10,8 @@ bun add @kikojs/dom
 npm install @kikojs/dom
 ```
 
+`signal-polyfill` 是 peer dependency，安装 `@kikojs/dom` 时会由包管理器自动带上；同一运行时只能有一份实例（入口加载时用 `globalThis[Symbol.for("kiko:signal-polyfill")]` 做单例检查，重复副本会让 watcher 静默失效，检测到即抛错）。
+
 ## 配置 JSX
 
 在 `tsconfig.json` 中启用自定义 JSX 运行时：
@@ -72,7 +74,10 @@ render(<Card ref={node => console.log(node)} />, container)
 - **`For` 的条目复用**：无 `getKey` 时按条目引用（SameValueZero）复用——对象/函数按引用、原始值按值，移动不重建、children 不重跑；重复条目（同一引用或相同原始值出现两次）回退整表重建（children 全部重跑）。`getKey` 模式下 children 收到 accessor：存活的 key 原地更新绑定，children 函数每个 key 生命周期内至多跑一次。
 - **`Show` 的 children**：函数 children 在每次 `when` 变化且为真时重跑；静态 children 是同一批节点，切换分支时保留内部绑定，换回时复用，真值不变时不重插 DOM。
 - **`Suspend` 的 SSR 产物结构**：`<!--suspend-->…<!--/suspend-->`，未决 promise 时中间是 fallback 内容，settle 后换入真实内容（流式模式结构相同）。
-- **`hydrate()` 的前提**：两端组件树一致、`createSignal` 创建顺序一致（数量失配会 `console.error` 报出两端计数）。服务端嵌入了信号状态（`script#kiko-state`，`renderToPage` 默认嵌入）会被自动恢复；也可以显式传 `hydrate(root, el, { state })`。错位默认 `console.error`（带采纳位置与所在元素），测试/CI 可用 `hydrate(root, el, { strict: true })` 升级为 throw。
+- **`hydrate()` 的前提**：两端组件树一致、`createSignal` 创建顺序一致（数量失配会 `console.error` 报出两端计数）。服务端嵌入了信号状态（`script#kiko-state`，`renderToPage` 默认嵌入）会被自动恢复；也可以显式传 `hydrate(root, el, { state })`。
+- **水合失配与恢复**：错位（tag/节点类型/文本/注释标记/多余节点）默认 `console.error`（带采纳路径与位置）；`opts.onMismatch(mismatch)` 每次失配都会收到结构化诊断（`kind` / `message` / `path` / `position` / `expected` / `found` / `recovered` / `strict`）。`opts.recover` 选择策略：`"warn"` 只报告并保持既有对齐行为，`"client"` 用客户端重建/回填替换错位节点（DOM 以客户端为准），`true`/`false` 是 `"client"`/`"warn"` 的别名。默认开发/测试为 `"warn"`，**生产环境默认 `"client"` 且已恢复的失配静默**（`onMismatch` 仍会调用，便于埋点）；显式 `recover: "warn"` 可在生产保留告警。`opts.strict: true` 始终优先抛错（`onMismatch` 先于 throw 调用）。
+- **多根 / 嵌套水合**：每个 `hydrate()` 根持有独立的 `HydrateContext`——游标、`onHydrateCleanup` 登记、`strict`/`recover`/`onMismatch` 都按根归属，顺序水合多个 Islands 不会互相串扰，disposer 只清理自己根。根内再调用 `hydrate()` 时复用什么由内层 `state` 决定：不传 `state` 复用外层恢复窗口，显式传 `state` 则用独立槽位。每次 `hydrate()` 仍必须在单个同步栈内完成，不能并发（异步边界后的恢复见 `docs/design/signal-restore-async.md`）。
+- **scoped CSS 的 scope ID 对齐**：`hydrate()` 会先扫描容器（含祖先）里已有的 `data-kiko-vN` 属性与 `<style>` 文本中的选择器，把计数器推进到已占用的最大值，因此客户端后续新建的 `<Style>` 不会复用服务端 `data-kiko-v1`。
 - **SSR 信号状态的 JSON 契约**（`serializeSignals` / `restoreSignals` / `signalStateScript`）：默认只做 `JSON.stringify` / `JSON.parse` 往返，零逐值校验、零报错——信号值只承诺 **JSON 语义等价**（有限数 / string / boolean / null / 纯对象 / 数组），其余类型（Date / Map / Set / 类实例 / undefined / NaN…）由 JSON 静默降级。排查类型降级时让**服务端以开发模式运行**（`NODE_ENV=development`，由 Node 环境变量判定、无独立开关）：服务端跑无损 gate，无法完美转换的值记录错误并在 envelope `l` 字段标记位置；客户端恢复逻辑**常驻且数据驱动**（不读 env、无开关），无条件兑现 `l` 标记并在命中处直接 throw（fail-fast）——生产不报错只因生产服务端从不产出 `l`。类型保真用**依赖注入 codec** `setSignalStateCodec({ encode, decode })`——`encode` 在服务端把值转成可往返的 tag（如 `Date → { $date: iso }`），`decode` 在客户端还原；两端需共享同一份对称实现。
 - **dispose 必须调用**：`render` / `hydrate` 返回的 disposer 负责拆除 watcher 与委托根；不调用则根级 cleanup（如 Router dispose）与节点 watcher 永久驻留。
 

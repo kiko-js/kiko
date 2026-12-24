@@ -16,7 +16,7 @@ export {
 } from "./jsx-runtime"
 export { render } from "./render"
 export { hydrate, isHydrating } from "./hydrate"
-export type { HydrateOptions } from "./hydrate"
+export type { HydrateOptions, HydrateMismatch, HydrateRecover, HydratePosition } from "./hydrate"
 export { createPortal } from "./portal"
 export { Show, For, ErrorBoundary, Suspend, NoSSR } from "./flow"
 export { lazy } from "./lazy"

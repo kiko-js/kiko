@@ -670,7 +670,11 @@ render(<Card ref={node => console.log(node)} />, container)`}
           等）逐节点对齐，挂上事件监听与信号绑定， 不重建 DOM。假设客户端初始状态与 SSR
           一致（信号快照、分支选择、列表内容）。页面内嵌了信号状态脚本块 （<code>renderToPage</code>{" "}
           默认嵌入）时自动恢复；也可以显式传 <code>opts.state</code>，测试/CI 用{" "}
-          <code>opts.strict</code> 把错位告警升级为 throw。返回
+          <code>opts.strict</code> 把错位告警升级为 throw。失配用 <code>opts.onMismatch</code>{" "}
+          接收结构化诊断（<code>kind</code> / <code>path</code> / <code>expected</code> /{" "}
+          <code>found</code> / <code>recovered</code>），用 <code>opts.recover</code> 选择{" "}
+          <code>"warn"</code>（只报告）或 <code>"client"</code>
+          （以客户端重建/回填替换错位节点；生产环境默认且静默）。返回
           <code>dispose()</code> 用于卸载与清理。
         </p>
         <ul style="color: var(--muted); margin-bottom: 22px">
@@ -684,10 +688,17 @@ render(<Card ref={node => console.log(node)} />, container)`}
           </li>
           <li>
             <strong>Style：</strong>保留 SSR 输出的 <code>&lt;style&gt;</code> 元素与 祖先上的 scope
-            属性，不做 constructable sheet 优化。
+            属性，不做 constructable sheet 优化；水合前会先把 scope 计数器推进到 SSR 已占用的最大
+            <code>data-kiko-vN</code>，客户端后续新建的 <code>&lt;Style&gt;</code> 不复用服务端 id。
           </li>
           <li>
-            <strong>错位容忍：</strong>标签不匹配 / 节点不足时告警并尽力对齐， 不中断水合。
+            <strong>错位容忍：</strong>标签不匹配 / 节点不足时告警并尽力对齐，不中断水合；
+            <code>recover: "client"</code> 下改为客户端重建，生产环境静默。
+          </li>
+          <li>
+            <strong>多根 / 嵌套：</strong>每个根持有独立 <code>HydrateContext</code>
+            （游标、清理登记、严格模式与恢复策略、恢复槽位），顺序水合多个 Islands 互不串扰；
+            根内再调用 <code>hydrate()</code> 时不传 <code>state</code> 复用外层恢复窗口。
           </li>
         </ul>
         <CodeBlock src="./assets/snippets/dom-hydrate.tsx" lang="tsx" />
