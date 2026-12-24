@@ -15,6 +15,10 @@ cd examples/hmr-spa
 bun run dev      # http://localhost:3003
 ```
 
+> 示例已把 `oxc-parser` 声明为 devDependency：打包插件（`@kikojs/hmr/bun`）
+> 在开发期改写组件模块时需要它；它是 `@kikojs/hmr` 的可选 peer，按需安装
+> （`bun add -d oxc-parser`）。生产构建不加载插件，也不依赖它。
+
 ## 试一下热更新
 
 1. 先把两个计数器点到不同的数字，再点几次 `Shared +1`。

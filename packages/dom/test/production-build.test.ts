@@ -44,5 +44,18 @@ describe("production build", () => {
     const code = await bundle("development")
     expect(code).toContain("kiko:hmr")
     expect(code).toContain("takeSignal")
+    expect(code).toContain("beginRenderScope")
+    expect(code).toContain("endRenderScope")
+  })
+
+  it("never bundles @kikojs/hmr or oxc-parser", async () => {
+    for (const nodeEnv of ["production", "development"] as const) {
+      const code = await bundle(nodeEnv)
+      // 错误提示文案里可能提到包名；这里断言没有真正的模块依赖。
+      expect(code).not.toMatch(/(?:from|import)\s*["']@kikojs\/hmr/)
+      expect(code).not.toContain('require("@kikojs/hmr")')
+      expect(code).not.toContain("installHmr")
+      expect(code).not.toContain("oxc-parser")
+    }
   })
 })

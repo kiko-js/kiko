@@ -13,5 +13,13 @@ await buildPackage({
     "src/bun/index.ts",
     "src/node/index.ts",
   ],
-  external: ["oxc-parser", "signal-polyfill", "bun", "node:path", "node:fs", "node:http"],
+  external: [
+    "oxc-parser",
+    "signal-polyfill",
+    "bun",
+    "node:module",
+    "node:path",
+    "node:fs",
+    "node:http",
+  ],
 })

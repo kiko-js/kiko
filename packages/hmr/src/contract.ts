@@ -25,6 +25,14 @@ export interface KikoHmrRegistry {
    * 保留），否则返回 null。
    */
   takeSignal(initial: unknown): Signal.State<unknown> | null
+  /**
+   * `render()` 钩子（可选，仅 dev 路径通过全局注册表调用）：声明本次渲染
+   * 的容器，实例认领只作用于同一容器内的旧实例。旧版注册表没有该成员，
+   * 调用方须用可选链保持兼容。
+   */
+  beginRenderScope?(container: Element): void
+  /** `render()` 钩子：结束本次渲染容器作用域。 */
+  endRenderScope?(): void
 }
 
 export function getHmrRegistry(): KikoHmrRegistry | undefined {

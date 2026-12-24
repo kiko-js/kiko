@@ -26,7 +26,7 @@
     "prepublishOnly": "bun ../../scripts/check-publish.ts && bun ../../scripts/prebuild-deps.ts && bun run build && bun test",
     "prepack": "bun ../../scripts/prebuild-deps.ts && bun run build"
   },
-  "dependencies": {
+  "peerDependencies": {
     "signal-polyfill": "^0.2.0"
   },
   "engines": {

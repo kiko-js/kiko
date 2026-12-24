@@ -23,7 +23,7 @@ requires:
 | `@kikojs/hmr`           | 通用核心：协议、`createHmrHub`、`connectHmr` / `ensureHmrClient`、注册表运行时（浏览器 / SSR 安全） |
 | `@kikojs/hmr/client`    | 浏览器侧（客户端 + 注册表应用层），插件注入的胶水使用它                                             |
 | `@kikojs/hmr/server`    | 仅服务端 Hub / 协议（不含浏览器客户端）                                                             |
-| `@kikojs/hmr/transform` | 通用模块改写 `transformForHmr`（依赖 `oxc-parser`）                                                 |
+| `@kikojs/hmr/transform` | 通用模块改写 `transformForHmr`（可选 peer `oxc-parser`，首次调用懒加载）                            |
 | `@kikojs/hmr/watcher`   | 通用递归文件监听 `createPathWatcher` / `toModuleId`                                                 |
 | `@kikojs/hmr/bun`       | Bun 接入：打包插件 `kikoHmr` + `createBunHmr`                                                       |
 | `@kikojs/hmr/node`      | Node 接入：`createNodeHmr` / `toNodeListener` / `bindSocket`                                        |
@@ -117,7 +117,7 @@ client.close()
 
 ## 模块改写与状态保留
 
-`transformForHmr(path, source, moduleId, { bundler })` 基于 `oxc-parser` AST span 做文本拼接：
+`transformForHmr(path, source, moduleId, { bundler })` 基于 `oxc-parser` AST span 做文本拼接（`oxc-parser` 是可选 peer，首次调用时同步懒加载；未安装会报错并提示 `bun add -d oxc-parser`）：
 
 - 顶层 PascalCase 组件（函数声明 / const 箭头与函数表达式 / 默认导出）注册为 `__kiko_hmr.ref(moduleId, name, impl)`，引用在调用期解析到稳定包装。
 - 注入 `beginModule` / `endModule`（模块级信号作用域）与 `acceptHmrModule(moduleId, { url, managed })`。

@@ -32,7 +32,9 @@
   },
   "dependencies": {
     "@kikojs/dom": "^0.4.4",
-    "@kikojs/signal": "^0.1.1",
+    "@kikojs/signal": "^0.1.1"
+  },
+  "peerDependencies": {
     "signal-polyfill": "^0.2.0"
   },
   "engines": {

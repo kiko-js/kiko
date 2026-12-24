@@ -1,4 +1,8 @@
 import { Signal } from "signal-polyfill"
+import { registerSignalPolyfill } from "./signal-instance"
+
+registerSignalPolyfill(Signal)
+export { registerSignalPolyfill }
 
 /**
  * Create a standard `Signal.State<T>` — the TC39 Signals interface provided by
@@ -13,12 +17,15 @@ export function createSignal<T>(initial: T): Signal.State<T> {
  * Type guard: true for any standard watchable signal (`State` or `Computed`).
  *
  * Uses duck-typing (constructor-name + accessor shape) instead of `instanceof`
- * so a signal created by a *different* copy of `signal-polyfill` (the
- * dual-package hazard when `@kikojs/signal` and `@kikojs/dom` bundle separate
- * copies) is still recognised. `State` exposes `get`+`set`, `Computed` exposes
- * `get` only; both are named "State"/"Computed" identically across copies.
- * kiko store proxy nodes are callable proxies (typeof "function") and are
- * therefore excluded by the typeof guard before any shape check runs.
+ * so a signal created by another copy of `signal-polyfill` (or a compatible
+ * non-kiko implementation) is still recognised. kiko's own entry points
+ * (`@kikojs/signal` / `@kikojs/dom`) fail fast at startup when two
+ * signal-polyfill copies are loaded (see `registerSignalPolyfill` above); this
+ * guard remains as defense for foreign values. `State` exposes `get`+`set`,
+ * `Computed` exposes `get` only; both are named "State"/"Computed" identically
+ * across copies. kiko store proxy nodes are callable proxies (typeof
+ * "function") and are therefore excluded by the typeof guard before any shape
+ * check runs.
  */
 export function isSignal(
   value: unknown,

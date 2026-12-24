@@ -51,12 +51,18 @@
     "prepublishOnly": "bun ../../scripts/check-publish.ts && bun ../../scripts/prebuild-deps.ts && bun run build && bun test",
     "prepack": "bun ../../scripts/prebuild-deps.ts && bun run build"
   },
-  "dependencies": {
+  "devDependencies": {
+    "@kikojs/dom": "*",
+    "oxc-parser": "^0.148.0"
+  },
+  "peerDependencies": {
     "oxc-parser": "^0.148.0",
     "signal-polyfill": "^0.2.0"
   },
-  "devDependencies": {
-    "@kikojs/dom": "*"
+  "peerDependenciesMeta": {
+    "oxc-parser": {
+      "optional": true
+    }
   },
   "engines": {
     "bun": ">=1.2.4",

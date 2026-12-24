@@ -7,6 +7,7 @@ import { createSignal } from "@kikojs/dom"
 import { effect } from "@kikojs/signal"
 import { render } from "@kikojs/dom"
 import { jsx } from "@kikojs/dom/jsx-runtime"
+import { Signal } from "signal-polyfill"
 
 beforeAll(async () => {
   await import("./setup")
@@ -33,6 +34,57 @@ function setup(): Harness {
 describe("hmr registry", () => {
   it("installs a singleton via the global symbol", () => {
     expect(getHmrRegistry()).toBe(installHmr())
+  })
+
+  it("exposes the optional render-scope hooks on the registry", () => {
+    const hmr = installHmr()
+    expect(typeof hmr.beginRenderScope).toBe("function")
+    expect(typeof hmr.endRenderScope).toBe("function")
+  })
+
+  it("lets render() announce its container through the global registry", () => {
+    const key = Symbol.for("kiko:hmr")
+    const g = globalThis as Record<symbol, unknown>
+    const saved = g[key]
+    const calls: { begin: Element[]; end: number } = { begin: [], end: 0 }
+    g[key] = {
+      beginRenderScope(container: Element) {
+        calls.begin.push(container)
+      },
+      endRenderScope() {
+        calls.end++
+      },
+    }
+    try {
+      const container = document.createElement("div")
+      document.body.appendChild(container)
+      render(jsx("p", { children: "scoped" }), container)
+      expect(calls.begin).toEqual([container])
+      expect(calls.end).toBe(1)
+      expect(container.textContent).toBe("scoped")
+    } finally {
+      g[key] = saved
+    }
+  })
+
+  it("lets createSignal() reuse a signal from the global registry", () => {
+    const key = Symbol.for("kiko:hmr")
+    const g = globalThis as Record<symbol, unknown>
+    const saved = g[key]
+    let calls = 0
+    g[key] = {
+      takeSignal(initial: unknown) {
+        calls++
+        return new Signal.State((initial as number) + 100)
+      },
+    }
+    try {
+      const signal = createSignal(1)
+      expect(calls).toBe(1)
+      expect(signal.get()).toBe(101)
+    } finally {
+      g[key] = saved
+    }
   })
 
   it("keeps module-level signal identity and value across re-evaluation", () => {

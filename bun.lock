@@ -43,6 +43,9 @@
         "@kikojs/hmr": "workspace:*",
         "@kikojs/signal": "workspace:*",
       },
+      "devDependencies": {
+        "oxc-parser": "^0.148.0",
+      },
     },
     "examples/hmr-spa": {
       "name": "hmr-spa",
@@ -50,6 +53,9 @@
         "@kikojs/dom": "workspace:*",
         "@kikojs/hmr": "workspace:*",
         "@kikojs/signal": "workspace:*",
+      },
+      "devDependencies": {
+        "oxc-parser": "^0.148.0",
       },
     },
     "examples/htm": {
@@ -99,19 +105,19 @@
     "packages/dom": {
       "name": "@kikojs/dom",
       "version": "0.4.5",
-      "dependencies": {
-        "@kikojs/hmr": "^0.2.1",
-        "signal-polyfill": "^0.2.0",
-      },
       "devDependencies": {
+        "@kikojs/hmr": "^0.2.1",
         "@types/react": "^19",
         "@types/react-dom": "^19",
       },
       "peerDependencies": {
+        "@kikojs/hmr": "^0.2.1",
         "react": ">=18",
         "react-dom": ">=18",
+        "signal-polyfill": "^0.2.0",
       },
       "optionalPeers": [
+        "@kikojs/hmr",
         "react",
         "react-dom",
       ],
@@ -119,27 +125,33 @@
     "packages/hmr": {
       "name": "@kikojs/hmr",
       "version": "0.2.1",
-      "dependencies": {
+      "devDependencies": {
+        "@kikojs/dom": "*",
+        "oxc-parser": "^0.148.0",
+      },
+      "peerDependencies": {
         "oxc-parser": "^0.148.0",
         "signal-polyfill": "^0.2.0",
       },
-      "devDependencies": {
-        "@kikojs/dom": "*",
-      },
+      "optionalPeers": [
+        "oxc-parser",
+      ],
     },
     "packages/router": {
       "name": "@kikojs/router",
       "version": "0.4.3",
       "dependencies": {
-        "@kikojs/dom": "^0.4.3",
-        "@kikojs/signal": "^0.1.0",
+        "@kikojs/dom": "^0.4.4",
+        "@kikojs/signal": "^0.1.1",
+      },
+      "peerDependencies": {
         "signal-polyfill": "^0.2.0",
       },
     },
     "packages/signal": {
       "name": "@kikojs/signal",
       "version": "0.1.1",
-      "dependencies": {
+      "peerDependencies": {
         "signal-polyfill": "^0.2.0",
       },
     },

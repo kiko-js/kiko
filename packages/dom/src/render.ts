@@ -6,18 +6,23 @@ import {
   detachDelegationRoot,
   trackCleanup,
 } from "./jsx-runtime"
-import { beginRenderScope, endRenderScope } from "@kikojs/hmr"
 import { runWithOwner } from "./owner"
 
 export function render(rootNode: Node, container: Element): () => void {
   // HMR：物化前声明渲染容器，让实例认领只作用于同一容器内的旧实例
   // （入口模块重求值重跑 render 时复用组件状态；全新 render 不抢别的树的实例）。
   //
-  // 用 bundler 可静态替换的 `process.env.NODE_ENV` 守卫：生产构建下
-  // begin/endRenderScope 连同 `@kikojs/hmr` 的 import 一并被 DCE，
-  // 生产包不含 HMR 代码（详见 signal.ts 的同款守卫）。
-  const dev = process.env.NODE_ENV !== "production"
-  if (dev) beginRenderScope(container)
+  // 用 bundler 可静态替换的 `process.env.NODE_ENV` 守卫：生产构建下整个
+  // 分支连同 HMR 注册表访问一起被 DCE，生产包不含 HMR 代码（详见
+  // signal.ts 的同款守卫）。注册表由 `@kikojs/dom/hmr` 安装到全局 symbol，
+  // dom 核心不静态 import `@kikojs/hmr`；注册表可缺省（未安装 HMR 时
+  // begin/end 是 no-op），成员本身也是可选的以兼容旧版注册表。
+  if (process.env.NODE_ENV !== "production") {
+    const registry = (globalThis as Record<symbol, unknown>)[Symbol.for("kiko:hmr")] as
+      | { beginRenderScope?(container: Element): void }
+      | undefined
+    registry?.beginRenderScope?.(container)
+  }
   // 根 owner：根组件返回 null/文本等无可挂载节点时，其内部 effect 仍能随
   // render 的 disposer 释放；节点输出的组件 owner 挂到节点上，由
   // cleanupWatchers 回收。
@@ -25,7 +30,12 @@ export function render(rootNode: Node, container: Element): () => void {
     try {
       return isLazy(rootNode) ? (realizeLazy(rootNode) as Node) : rootNode
     } finally {
-      if (dev) endRenderScope()
+      if (process.env.NODE_ENV !== "production") {
+        const registry = (globalThis as Record<symbol, unknown>)[Symbol.for("kiko:hmr")] as
+          | { endRenderScope?(): void }
+          | undefined
+        registry?.endRenderScope?.()
+      }
     }
   })
   // If the container already hosts a kiko tree, tear down its watchers and

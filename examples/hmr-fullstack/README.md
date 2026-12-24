@@ -17,6 +17,10 @@ cd examples/hmr-fullstack
 bun run dev      # bun --hot server.tsx → http://localhost:3004
 ```
 
+> 示例已把 `oxc-parser` 声明为 devDependency：打包插件（`@kikojs/hmr/bun`）
+> 在开发期改写组件模块时需要它；它是 `@kikojs/hmr` 的可选 peer，按需安装
+> （`bun add -d oxc-parser`）。
+
 ## 试一下
 
 1. 点几次 `+1`，再添加几条待办。

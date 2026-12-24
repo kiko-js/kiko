@@ -50,19 +50,21 @@
     "prepublishOnly": "bun ../../scripts/check-publish.ts && bun ../../scripts/prebuild-deps.ts && bun run build && bun test",
     "prepack": "bun ../../scripts/prebuild-deps.ts && bun run build"
   },
-  "dependencies": {
-    "@kikojs/hmr": "^0.2.1",
-    "signal-polyfill": "^0.2.0"
-  },
   "devDependencies": {
+    "@kikojs/hmr": "^0.2.1",
     "@types/react": "^19",
     "@types/react-dom": "^19"
   },
   "peerDependencies": {
+    "@kikojs/hmr": "^0.2.1",
     "react": ">=18",
-    "react-dom": ">=18"
+    "react-dom": ">=18",
+    "signal-polyfill": "^0.2.0"
   },
   "peerDependenciesMeta": {
+    "@kikojs/hmr": {
+      "optional": true
+    },
     "react": {
       "optional": true
     },

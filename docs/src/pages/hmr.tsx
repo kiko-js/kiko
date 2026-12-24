@@ -58,13 +58,19 @@ render(
           架构：<strong>通用代码</strong>（<code>@kikojs/hmr</code>：协议 / Hub / 客户端 / 注册表；
           <code>@kikojs/hmr/transform</code>：模块改写；<code>@kikojs/hmr/watcher</code>：文件监听）
           + <strong>接入方式</strong>（<code>@kikojs/hmr/bun</code>、<code>@kikojs/hmr/node</code>
-          ）。 根入口保持浏览器 / SSR 安全，不引入 <code>oxc-parser</code> / <code>node:fs</code>。
+          ）。 根入口保持浏览器 / SSR 安全，不引入 <code>oxc-parser</code> / <code>node:fs</code>；
+          <code>oxc-parser</code> 是可选 peer，仅在做模块改写的宿主里懒加载（首次调用
+          <code>transformForHmr</code> 时才加载）。
         </div>
       </section>
 
       <section id="install" class="api-section">
         <h2>安装与入口</h2>
-        <p>通用代码与接入入口分开导出：</p>
+        <p>
+          通用代码与接入入口分开导出。使用打包器插件（<code>@kikojs/hmr/bun</code>）或直接调用
+          <code>transformForHmr</code> 时，还需要安装可选 peer <code>oxc-parser</code>（
+          <code>bun add -d oxc-parser</code>）；仅用运行时 / 客户端 / 端点时无需安装。
+        </p>
         <CodeBlock src="./assets/snippets/hmr-install.sh" lang="shell" />
         <table>
           <thead>
@@ -102,7 +108,9 @@ render(
                 <code>@kikojs/hmr/transform</code>
               </td>
               <td>
-                通用模块改写（<code>transformForHmr</code>，依赖 <code>oxc-parser</code>）。
+                通用模块改写（<code>transformForHmr</code>）。<code>oxc-parser</code> 是可选
+                peer，首次调用时懒加载；未安装会抛出带 <code>bun add -d oxc-parser</code>{" "}
+                提示的错误。
               </td>
             </tr>
             <tr>
@@ -611,7 +619,8 @@ render(
         <p>
           通用改写器 <code>transformForHmr()</code> 基于 <code>oxc-parser</code> 的 AST span
           做文本拼接（不重排格式）；接入方式决定是否注入 bundler 粘合（
-          <code>bundler: "bun" | false</code>）：
+          <code>bundler: "bun" | false</code>）。<code>oxc-parser</code>{" "}
+          在首次调用时同步懒加载并缓存，宿主需安装它（<code>bun add -d oxc-parser</code>）：
         </p>
         <ul style="color: var(--muted)">
           <li>

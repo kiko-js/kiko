@@ -1,5 +1,8 @@
 import { Signal } from "signal-polyfill"
 import { KIKO_HMR, type KikoHmrRegistry } from "./contract"
+import { registerSignalPolyfill } from "./signal-instance"
+
+registerSignalPolyfill(Signal)
 
 /**
  * HMR 运行时（`@kikojs/hmr`）。与 `@kikojs/hmr/bun` 插件配合，实现
@@ -17,6 +20,8 @@ import { KIKO_HMR, type KikoHmrRegistry } from "./contract"
  *
  * 注册表通过 `globalThis[Symbol.for("kiko:hmr")]` 暴露为单例——`createSignal`
  * 的 HMR 钩子与插件注入代码不依赖具体某一份 @kikojs/dom 副本。
+ * `render()` 的作用域钩子也经注册表（`beginRenderScope` / `endRenderScope`）
+ * 暴露，DOM 核心因此无需静态 import `@kikojs/hmr`，生产构建可完整 DCE。
  *
  * 本包不依赖任何渲染器：操作 DOM 的原语由宿主经 `HmrDomAdapters` 注入。
  * `@kikojs/dom/hmr` 是 DOM 宿主的接线层（注入 + 安装）；其他渲染器或
@@ -371,6 +376,16 @@ function scheduleUpdate(moduleId: string): void {
 }
 
 const registry: KikoHmrRegistry = {
+  beginRenderScope(container) {
+    // dom 核心在 dev 路径经全局注册表调用这里（生产构建被 DCE）；实现与
+    // 具名导出共用同一份模块级 renderContainer。
+    beginRenderScope(container)
+  },
+
+  endRenderScope() {
+    endRenderScope()
+  },
+
   beginModule(moduleId) {
     // 模块重求值属于更新批次的一部分：入口模块求值中的 render() 重渲染
     // 必须能认领现存实例，否则入口热更新会丢失全部组件状态。

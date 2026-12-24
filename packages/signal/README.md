@@ -10,6 +10,8 @@ bun add @kikojs/signal
 npm install @kikojs/signal
 ```
 
+`signal-polyfill` 是 peer dependency（安装时由包管理器自动带上）；同一运行时只能有一份实例——重复副本会让 watcher/effect 静默失效，入口加载时用 `globalThis[Symbol.for("kiko:signal-polyfill")]` 做单例检查，检测到重复即抛错。
+
 ## 快速开始
 
 ```ts

@@ -1,5 +1,5 @@
-import { parseSync } from "oxc-parser"
 import type { BindingIdentifier, Function, Program, VariableDeclaration } from "oxc-parser"
+import { loadParseSync } from "./oxc-loader"
 
 /**
  * 通用 HMR 模块改写（与接入方式无关）。基于 oxc-parser 的 AST span 做文本
@@ -78,11 +78,15 @@ export function transformForHmr(
   const clientModule = options.clientModule ?? "@kikojs/hmr/client"
   const bundler = options.bundler ?? false
 
+  // 依赖缺失必须显式报错（给出安装提示），不能被下面「语法错误返回 null」
+  // 的 catch 吞掉——那会让宿主误以为只是模块无需改写。
+  const parseSync = loadParseSync()
+
   let program: Program
   try {
     const parsed = parseSync(filename, source)
     if (parsed.errors.length > 0) return null
-    program = parsed.program
+    program = parsed.program as Program
   } catch {
     return null
   }

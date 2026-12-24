@@ -9,5 +9,8 @@
     "@kikojs/dom": "workspace:*",
     "@kikojs/hmr": "workspace:*",
     "@kikojs/signal": "workspace:*"
+  },
+  "devDependencies": {
+    "oxc-parser": "^0.148.0"
   }
 }

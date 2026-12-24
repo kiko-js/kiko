@@ -13,7 +13,8 @@ import { runWithoutScope } from "./scope"
  * `new Signal.Computed` users, such as `effect()` and control flow, are
  * unaffected) — and, unlike a global `Signal.State.prototype.set` monkey-patch,
  * it never mutates a shared prototype. Other TC39 Signal implementations and
- * the dual-package copies bundled by `@kikojs/dom` are left completely alone.
+ * any separately-loaded signal-polyfill copies are left completely alone
+ * (kiko's own entries reject duplicate copies at startup).
  */
 const WRITE_GUARD_MESSAGE = "Signal writes are not allowed inside a computed"
 
