@@ -13,9 +13,9 @@ export interface BranchManager {
   /** 当前可见分支节点(构造返回值 / 初次采纳直接设置) */
   readonly current: Node[]
   /** 水合初次采纳:不经 DOM 交换直接设定初始节点(已在文档序中) */
-  adopt(nodes: Node[]): void
+  adopt(nodes: Node[], dispose?: () => void): void
   /** 换入下一分支;retainOld=true 时旧分支只移除不清理,由 cleanup 兜底 */
-  swap(next: Node[], retainOld: boolean): void
+  swap(next: Node[], retainOld: boolean, dispose?: () => void): void
   /** 宿主 cleanup:清 current 与隐藏保留分支的 watcher/cleanup */
   cleanup(): void
 }
@@ -23,20 +23,34 @@ export interface BranchManager {
 export function createBranchManager(marker: Node): BranchManager {
   let current: Node[] = []
   let retainedAway: Node[] | null = null
+  // 分支持有的 owner 释放（函数 children 每次求值建立的 scope）。空输出
+  // 分支没有节点可挂，必须由分支簿记本身持有；保留分支的 owner 留到宿主
+  // cleanup（其节点/缓存可能被换回）。
+  let currentOwnerDispose: (() => void) | null = null
+  const retainedOwnerDisposes = new Set<() => void>()
   return {
     get current() {
       return current
     },
-    adopt(nodes) {
+    adopt(nodes, dispose) {
       // 水合采纳的数组同样进注册表:嵌套控制流后续换出时才能被补丁
       trackSnapshot(nodes)
       current = nodes
+      currentOwnerDispose = dispose ?? null
     },
-    swap(next, retainOld) {
-      if (retainOld) retainedAway = current
-      else retainedAway = null
+    swap(next, retainOld, dispose) {
+      const oldOwner = currentOwnerDispose
+      currentOwnerDispose = null
+      if (retainOld) {
+        retainedAway = current
+        if (oldOwner) retainedOwnerDisposes.add(oldOwner)
+      } else {
+        retainedAway = null
+        oldOwner?.()
+      }
       // swapBranch 内部 track(next) 并按 old 反查补丁所有宿主快照
       current = swapBranch(marker, current, next, retainOld)
+      currentOwnerDispose = dispose ?? null
     },
     cleanup() {
       for (const n of current) cleanupWatchers(n)
@@ -45,6 +59,10 @@ export function createBranchManager(marker: Node): BranchManager {
       if (retainedAway) untrackSnapshot(retainedAway)
       current = []
       retainedAway = null
+      currentOwnerDispose?.()
+      currentOwnerDispose = null
+      for (const dispose of retainedOwnerDisposes) dispose()
+      retainedOwnerDisposes.clear()
     },
   }
 }

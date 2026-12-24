@@ -4,6 +4,7 @@ import { Router, Link, Outlet, Navigate } from "../src/components"
 import { createRouter } from "../src/router"
 import { createMemoryHistory } from "../src/history"
 import { setSSRRuntime, hydrate } from "@kikojs/dom"
+import { onCleanup } from "@kikojs/signal"
 import { renderToFragment, ssrRuntime } from "../../dom/src/ssr"
 
 // SSR（字符串运行时，src 实例）产出 HTML → 客户端 hydrate（dist 实例，与
@@ -186,6 +187,48 @@ describe("router hydration", () => {
     )
     await drainMicrotasks()
     expect(clientRouter.location.get().path).toBe("/about")
+    stop()
+  })
+
+  it("disposes route component cleanups after hydration when navigating away", async () => {
+    let cleaned = 0
+    const PageA = (): Node => {
+      onCleanup(() => {
+        cleaned++
+      })
+      return <h1>A</h1>
+    }
+    const routes = [
+      { path: "/a", component: PageA },
+      { path: "/home", component: Home },
+    ]
+    const serverRouter = createRouter({ history: createMemoryHistory("/a"), routes })
+    setSSRRuntime(ssrRuntime)
+    const html = await renderToFragment(() => (
+      <Router router={serverRouter}>
+        <Outlet router={serverRouter} />
+      </Router>
+    ))
+    setSSRRuntime(null)
+    expect(html).toContain("<h1>A</h1>")
+
+    const container = mount(html)
+    const clientRouter = createRouter({ history: createMemoryHistory("/a"), routes })
+    const stop = hydrate(
+      () => (
+        <Router router={clientRouter}>
+          <Outlet router={clientRouter} />
+        </Router>
+      ),
+      container,
+    )
+    await drainMicrotasks()
+    expect(cleaned).toBe(0)
+    await clientRouter.navigate("/home")
+    await drainMicrotasks()
+    expect(container.querySelector("h1")?.textContent).toBe("Home")
+    // 回归：水合采纳的组件体 cleanup 必须随路由切走释放
+    expect(cleaned).toBe(1)
     stop()
   })
 

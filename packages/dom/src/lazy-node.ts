@@ -1,3 +1,7 @@
+import { attachOwnerCleanup, getCurrentOwner, runWithOwner } from "./owner"
+import { trackCleanup } from "./cleanup-registry"
+import type { ComponentOwner } from "./owner"
+
 /**
  * 惰性 JSX:组件体不再在 JSX 构造点执行,而是返回 `KikoLazy` 占位,在消费点
  * (appendChild / toNodes / hydrateValue / render / createPortal)解包执行。
@@ -23,10 +27,17 @@ export class KikoLazy {
    */
   readonly tag: unknown
   readonly props: unknown
+  /**
+   * 构造点捕获的 owner：组件作为 JSX children 在父组件体内创建时，父 owner
+   * 就是它的生命周期容器。组件返回 null/文本等无节点输出时，清理回退到
+   * 这里而不是要求物化时恰好有 owner 活跃（控制流微任务重渲染时没有）。
+   */
+  readonly owner: ComponentOwner | null
   constructor(build: () => unknown, tag?: unknown, props?: unknown) {
     this.build = build
     this.tag = tag
     this.props = props
+    this.owner = getCurrentOwner()
     ;(this as unknown as Record<symbol, unknown>)[LAZY_BRAND] = true
   }
 }
@@ -43,21 +54,134 @@ export function isLazy(value: unknown): value is KikoLazy {
 const realized = new WeakMap<KikoLazy, unknown>()
 
 /**
+ * 水合期组件产出 PendingNode（尚无真实节点）：owner 释放函数先登记在
+ * PendingNode 上，由 hydrate 在采纳出真实节点后改挂到节点。否则水合后的
+ * 路由切换只清理节点，够不到组件体里的 effect/resource。
+ *
+ * 同一组件的多个顶层 PendingNode 共享一个 record：首个采纳出的真实节点
+ * 锚定生命周期；若全部区块都为空（组件返回 null/空数组），回退到外层
+ * owner（无外层时立即释放），避免无人回收。
+ */
+interface PendingOwner {
+  /** 一个顶层 PendingNode 已采纳为 nodes。 */
+  resolve(nodes: Node[]): void
+}
+
+const pendingOwners = new WeakMap<object, PendingOwner[]>()
+
+function isPendingNodeLike(value: unknown): value is object {
+  if (typeof value !== "object" || value === null) return false
+  const v = value as { kind?: unknown; resolve?: unknown }
+  return (v.kind === "element" || v.kind === "group") && typeof v.resolve === "function"
+}
+
+function createPendingOwner(
+  dispose: () => void,
+  fallback: ComponentOwner | null,
+): { owner: PendingOwner; register(): void } {
+  let attached = false
+  let pending = 0
+  return {
+    owner: {
+      resolve(nodes) {
+        pending--
+        if (nodes[0] && !attached) {
+          attached = true
+          trackCleanup(nodes[0], dispose)
+        }
+        if (pending === 0 && !attached) {
+          if (fallback) fallback.add(dispose)
+          else dispose()
+        }
+      },
+    },
+    register() {
+      pending++
+    },
+  }
+}
+
+function registerPendingOwner(value: unknown, owner: PendingOwner, register: () => void): boolean {
+  if (isPendingNodeLike(value)) {
+    let owners = pendingOwners.get(value)
+    if (!owners) {
+      owners = []
+      pendingOwners.set(value, owners)
+    }
+    owners.push(owner)
+    register()
+    return true
+  }
+  let registered = false
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (registerPendingOwner(item, owner, register)) registered = true
+    }
+  }
+  return registered
+}
+
+/**
+ * 取出挂在 PendingNode 上的 owner 记录（hydrate 采纳后调用）。可能有多层
+ * 组件（父组件包装子组件，各自建立 owner）挂到同一个 PendingNode 上。
+ */
+export function takePendingOwners(value: unknown): PendingOwner[] {
+  if (typeof value !== "object" || value === null) return []
+  const owners = pendingOwners.get(value)
+  if (!owners) return []
+  pendingOwners.delete(value)
+  return owners
+}
+
+function realizeOne(value: KikoLazy): unknown {
+  const cached = realized.get(value)
+  if (cached !== undefined) return cached
+  // 构造点捕获的 owner 优先：同一条 Lazy 可能被控制流反复换入（静态分支
+  // 缓存、ErrorBoundary 重试等），它的生命周期应当跟随创建它的父组件，而
+  // 不是某一次渲染建立的临时分支 owner（否则换入复用节点时会被误释放）。
+  // 未捕获到（模块级 JSX / watcher 微任务里新建）时回退到当前活跃 owner。
+  const parentOwner = value.owner ?? getCurrentOwner()
+  const { value: built, dispose } = runWithOwner(() => {
+    // 组件可能返回另一个 Lazy（HMR 包装、组件直接返回子组件 JSX 等）：
+    // 在父 owner 作用域内继续物化，子组件 owner 自然嵌套在父 owner 之下。
+    let result = value.build()
+    while (isLazy(result)) {
+      const nested = realized.get(result)
+      if (nested !== undefined) {
+        result = nested
+        continue
+      }
+      result = realizeLazy(result)
+    }
+    return result
+  })
+  realized.set(value, built)
+  // 组件返回 null/文本等没有可挂载节点的情况：把清理交给上层 owner。
+  // 最外层没有 owner 时（直接 realize 且无渲染根），由调用方负责——
+  // render/hydrate/Outlet 都会建立自己的根 owner 兜底。
+  // 有顶层真实节点：owner 挂到首个节点，随节点回收。没有真实节点：
+  // 水合期是 PendingNode，交给 hydrate 在采纳出节点后补挂（只有全空才
+  // 回退到父 owner）；纯 null/文本输出直接回退到父 owner。
+  if (!attachOwnerCleanup(built, dispose, null)) {
+    const { owner, register } = createPendingOwner(dispose, parentOwner)
+    if (!registerPendingOwner(built, owner, register)) {
+      // 没有节点、没有 PendingNode、也没有上层 owner（如 For 函数 children
+      // 在微任务里创建且组件返回 null）：没有任何生命周期锚点，立即释放，
+      // 不能把 effect 永久留在信号图里。
+      if (parentOwner) parentOwner.add(dispose)
+      else dispose()
+    }
+  }
+  return built
+}
+
+/**
  * 解包到非 Lazy 为止(组件体内部可能再产出 Lazy)。
  *
  * 结果按 Lazy 对象缓存:组件函数必须恰好执行一次,重复 realize(如 HMR 重渲染
  * 复用 props.children 时)返回同一批节点,而不是把组件体跑第二遍产出重复 DOM。
  */
 export function realizeLazy(value: unknown): unknown {
-  while (isLazy(value)) {
-    const cached = realized.get(value)
-    if (cached !== undefined) {
-      value = cached
-      continue
-    }
-    const next = (value as KikoLazy).build()
-    realized.set(value, next)
-    value = next
-  }
+  while (isLazy(value)) value = realizeOne(value)
   return value
 }

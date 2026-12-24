@@ -1,7 +1,8 @@
 # 设计记录：客户端优先 + SSR 正确性审计
 
 - **日期**：2026-12-12
-- **状态**：审计完成；第一批修复已落地（2026-12-12）
+- **状态**：审计完成；第一批修复已落地（2026-12-12）；第二批组件生命周期
+  owner 已落地（2026-12-24）
 - **范围**：`packages/dom`、`packages/signal`、`packages/router`、`packages/hmr`；
   `docs/`、`examples/`、CI 只做路线图结论，不在本批改动
 - **原则**：客户端渲染是主路径（组件只执行一次、无 vdom、细粒度更新）；
@@ -208,7 +209,7 @@ resource 重构——这些需要单独设计评审，按第 7 节顺序推进�
 ## 7. 后续顺序
 
 1. 属性对拍 + 路由三个 P0（本批，已完成）；
-2. owner scope / `onCleanup` / resource 自动释放；
+2. owner scope / `onCleanup` / resource 自动释放（已完成，见第 9 节）；
 3. `HydrateContext` 化 + scoped CSS ID 对齐 + 失配恢复；
 4. 流式 Suspense fallback/替换 + `renderToStreamPage` + 状态脚本；
 5. 打包（peer dep、oxc-parser、exports）与 HMR 兜底、CI 矩阵；
@@ -221,3 +222,19 @@ resource 重构——这些需要单独设计评审，按第 7 节顺序推进�
 - 客户端渲染与 `renderToFragment` / `renderToStream` 对同一组 props 输出
   相同属性名；
 - `/:slug` vs `/about`、`/u/:id?`、首屏空路由 → 导航均通过回归测试。
+
+## 9. 第二批落地：组件生命周期 owner
+
+- `packages/dom/src/owner.ts`：`ComponentOwner` 与全局 owner 栈
+  （`Symbol.for("kiko:owner")`）；`runWithOwner` / `runInOwner` 建立组件作用域，
+  `attachOwnerCleanup` 把释放函数挂到组件输出的首个顶层节点或上层 owner。
+- `packages/signal/src/scope.ts`：顶层 `onCleanup` 在无 effect scope 时登记到
+  组件 owner；`runWithoutScope` 阻止 computed 内的 `onCleanup` 泄漏到外层。
+  `createResource` 改为 `onCleanup(dispose)`，随组件/effect 作用域自动释放。
+- 组件求值入口接入 owner：`render`、`hydrate`、router `Outlet`（含 keepAlive
+  离屏保留与 LRU 淘汰）、Show / For / Suspend / ErrorBoundary / NoSSR 的函数
+  children 分支或条目、HMR 热替换实例。水合期的 `PendingNode` 通过
+  `takePendingOwners` 在采纳出真实节点后补挂 owner。
+- 回归测试：`packages/dom/test/lifecycle.test.tsx`、
+  `packages/router/test/lifecycle.test.tsx`、`packages/router/test/hydrate.test.tsx`、
+  `packages/hmr/test/hmr.test.tsx`。

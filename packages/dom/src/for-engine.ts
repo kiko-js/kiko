@@ -7,6 +7,7 @@
  * hydrate 特有的,保留在 hydrate.ts,不在此模块。
  */
 import { Signal } from "signal-polyfill"
+import { runWithOwner } from "./owner"
 import {
   applyScopeRoots,
   cleanupWatchers,
@@ -23,6 +24,8 @@ export interface ForKeyEntry<T> {
   state: Signal.State<T>
   accessor: Signal.Computed<T>
   idx: Signal.State<number>
+  /** 条目 children 求值建立的 owner 释放（条目移除时执行）。 */
+  dispose?: () => void
 }
 
 export interface ForCoreOptions<T> {
@@ -115,6 +118,13 @@ function reconcileForList(
 export function createForCore<T>(opts: ForCoreOptions<T>): ForCore<T> {
   const { marker, children } = opts
   const renderNode = opts.render ?? toNodes
+  /** 默认身份条目的 owner 释放（key → dispose）。 */
+  let plainOwners = new Map<unknown, () => void>()
+  /** 重复身份条目未进 plain 表（仅首项登记）的 owner，宿主清理时兜底。 */
+  let extraOwners: Array<() => void> = []
+  const disposeOwners = (owners: Iterable<() => void>): void => {
+    for (const dispose of owners) dispose()
+  }
   const core: ForCore<T> = {
     current: [],
     entries: new Map(),
@@ -137,12 +147,19 @@ export function createForCore<T>(opts: ForCoreOptions<T>): ForCore<T> {
           for (const n of existing.nodes) next.push(n)
         } else {
           const entry = createKeyedEntry(item, i)
-          entry.nodes = toNodes(
-            childFn(
-              () => entry.accessor.get(),
-              () => entry.idx.get(),
+          // 函数 children 在微任务（signal 更新）里执行，此时没有活跃的
+          // 组件 owner；条目自建 owner 兜住“返回 null 的子组件”，
+          // 条目移除（dropped）时释放，不能立即销毁也不应泄漏。
+          const { value: nodes, dispose } = runWithOwner(() =>
+            toNodes(
+              childFn(
+                () => entry.accessor.get(),
+                () => entry.idx.get(),
+              ),
             ),
           )
+          entry.nodes = nodes
+          entry.dispose = dispose
           // 条目节点数组独立登记:条目内嵌套控制流换出时,dropped 清理与
           // 外层快照补丁都要拿到最新的节点集合
           trackSnapshot(entry.nodes)
@@ -151,10 +168,19 @@ export function createForCore<T>(opts: ForCoreOptions<T>): ForCore<T> {
         }
       }
       const dropped: Node[][] = []
+      const droppedOwners: Array<() => void> = []
       for (const entry of core.entries.values()) dropped.push(entry.nodes)
+      for (const entry of core.entries.values()) {
+        if (entry.dispose) droppedOwners.push(entry.dispose)
+      }
+      // 模式切换（identity → keyed）：旧 plain 条目的 owner 也一并释放
+      droppedOwners.push(...plainOwners.values(), ...extraOwners)
       core.current = reconcileForList(parent, marker, core.current, next, dropped)
       core.entries = nextEntries
       core.plain = new Map()
+      plainOwners = new Map()
+      extraOwners = []
+      disposeOwners(droppedOwners)
     },
 
     identity(list) {
@@ -173,6 +199,7 @@ export function createForCore<T>(opts: ForCoreOptions<T>): ForCore<T> {
       const parent = marker.parentNode
       const next: Node[] = []
       const nextPlain = new Map<unknown, Node[]>()
+      const nextPlainOwners = new Map<unknown, () => void>()
       const childFn = children as (item: T, index: () => number) => unknown
       for (let i = 0; i < list.length; i++) {
         const item = list[i] as T
@@ -180,32 +207,60 @@ export function createForCore<T>(opts: ForCoreOptions<T>): ForCore<T> {
         const existing = core.plain.get(key)
         if (existing) {
           nextPlain.set(key, existing)
+          const owner = plainOwners.get(key)
+          if (owner) nextPlainOwners.set(key, owner)
           for (const n of existing) next.push(n)
         } else {
-          const nodes = toNodes(childFn(item, () => i))
+          const { value: nodes, dispose } = runWithOwner(() => toNodes(childFn(item, () => i)))
           trackSnapshot(nodes)
           nextPlain.set(key, nodes)
+          nextPlainOwners.set(key, dispose)
           for (const n of nodes) next.push(n)
         }
       }
       const dropped: Node[][] = []
+      const droppedOwners: Array<() => void> = []
       for (const [key, nodes] of core.plain) {
-        if (!nextPlain.has(key)) dropped.push(nodes)
+        if (!nextPlain.has(key)) {
+          dropped.push(nodes)
+          const owner = plainOwners.get(key)
+          if (owner) droppedOwners.push(owner)
+        }
       }
+      // 模式切换（keyed → identity）：旧 keyed 条目的 owner 一并释放
+      for (const entry of core.entries.values()) {
+        if (entry.dispose) droppedOwners.push(entry.dispose)
+      }
+      droppedOwners.push(...extraOwners)
       core.current = reconcileForList(parent, marker, core.current, next, dropped)
       core.plain = nextPlain
       core.entries = new Map()
+      plainOwners = nextPlainOwners
+      extraOwners = []
+      disposeOwners(droppedOwners)
     },
 
     full(list) {
       const next: Node[] = []
+      const nextOwners: Array<() => void> = []
       const childFn = children as (item: T, index: () => number) => unknown
       for (let i = 0; i < list.length; i++) {
-        for (const n of toNodes(childFn(list[i] as T, () => i))) next.push(n)
+        const { value: nodes, dispose } = runWithOwner(() =>
+          toNodes(childFn(list[i] as T, () => i)),
+        )
+        nextOwners.push(dispose)
+        for (const n of nodes) next.push(n)
+      }
+      const droppedOwners: Array<() => void> = [...plainOwners.values(), ...extraOwners]
+      for (const entry of core.entries.values()) {
+        if (entry.dispose) droppedOwners.push(entry.dispose)
       }
       core.current = reconcileForList(marker.parentNode, marker, core.current, next, [core.current])
       core.entries = new Map()
       core.plain = new Map()
+      plainOwners = new Map()
+      extraOwners = nextOwners
+      disposeOwners(droppedOwners)
     },
 
     adoptKeyed(list, getKey) {
@@ -214,12 +269,16 @@ export function createForCore<T>(opts: ForCoreOptions<T>): ForCore<T> {
       for (let i = 0; i < list.length; i++) {
         const item = list[i] as T
         const entry = createKeyedEntry(item, i)
-        entry.nodes = renderNode(
-          childFn(
-            () => entry.accessor.get(),
-            () => entry.idx.get(),
+        const { value: nodes, dispose } = runWithOwner(() =>
+          renderNode(
+            childFn(
+              () => entry.accessor.get(),
+              () => entry.idx.get(),
+            ),
           ),
         )
+        entry.nodes = nodes
+        entry.dispose = dispose
         core.entries.set(getKey(item, i), entry)
         for (const n of entry.nodes) out.push(n)
       }
@@ -231,10 +290,15 @@ export function createForCore<T>(opts: ForCoreOptions<T>): ForCore<T> {
       const out: Node[] = []
       for (let i = 0; i < list.length; i++) {
         const item = list[i] as T
-        const nodes = renderNode(childFn(item, () => i))
+        const { value: nodes, dispose } = runWithOwner(() => renderNode(childFn(item, () => i)))
         // 重复身份只登记首个条目(游标必须逐项消费,无法回退整表重建);
         // 后续更新遇重复身份会回退全量重建
-        if (!core.plain.has(defaultForKey(item))) core.plain.set(defaultForKey(item), nodes)
+        if (!core.plain.has(defaultForKey(item))) {
+          core.plain.set(defaultForKey(item), nodes)
+          plainOwners.set(defaultForKey(item), dispose)
+        } else {
+          extraOwners.push(dispose)
+        }
         for (const n of nodes) out.push(n)
       }
       core.current = out
@@ -242,9 +306,16 @@ export function createForCore<T>(opts: ForCoreOptions<T>): ForCore<T> {
 
     dispose() {
       for (const n of core.current) cleanupWatchers(n)
+      for (const entry of core.entries.values()) {
+        if (entry.dispose) entry.dispose()
+      }
+      disposeOwners(plainOwners.values())
+      disposeOwners(extraOwners)
       core.current = []
       core.entries = new Map()
       core.plain = new Map()
+      plainOwners = new Map()
+      extraOwners = []
     },
   }
   return core

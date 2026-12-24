@@ -4,6 +4,7 @@ import { describe, it, expect, beforeAll } from "bun:test"
 import { installHmr } from "@kikojs/dom/hmr"
 import { getHmrRegistry, type KikoHmrRegistry } from "@kikojs/hmr"
 import { createSignal } from "@kikojs/dom"
+import { effect } from "@kikojs/signal"
 import { render } from "@kikojs/dom"
 import { jsx } from "@kikojs/dom/jsx-runtime"
 
@@ -160,6 +161,48 @@ describe("hmr registry", () => {
     hmr.moduleUpdated("app.tsx", null)
     await flushMicro()
     expect(container.textContent).toContain("v: str")
+  })
+
+  it("disposes component-body effects when a hot swap replaces the instance", async () => {
+    const { hmr, container } = setup()
+    const count = createSignal(0)
+    let runs = 0
+    const AppV1 = () => {
+      effect(() => {
+        count.get()
+        runs++
+      })
+      return jsx("div", { children: "v1" })
+    }
+    const AppV2 = () => {
+      effect(() => {
+        count.get()
+        runs++
+      })
+      return jsx("div", { children: "v2" })
+    }
+    hmr.beginModule("effects.tsx")
+    const wrapper = hmr.ref("effects.tsx", "App", AppV1) as never
+    hmr.endModule("effects.tsx")
+    const dispose = render(jsx(wrapper, {}), container)
+    await flushMicro()
+    expect(runs).toBe(1)
+
+    hmr.beginModule("effects.tsx")
+    hmr.ref("effects.tsx", "App", AppV2)
+    hmr.endModule("effects.tsx")
+    hmr.moduleUpdated("effects.tsx", null)
+    await flushMicro()
+    expect(container.textContent).toContain("v2")
+    // 旧实例的 effect 随热替换释放：信号变化只驱动新实例的一个 effect
+    count.set(1)
+    await flushMicro()
+    expect(runs).toBe(3)
+
+    dispose()
+    count.set(2)
+    await flushMicro()
+    expect(runs).toBe(3)
   })
 
   it("swaps sibling instances without mixing their state", async () => {

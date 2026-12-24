@@ -250,7 +250,10 @@ render(
               <td>
                 <code>onCleanup(fn: () =&gt; void): void</code>
               </td>
-              <td>在当前 effect 作用域注册清理函数。重跑前逆序执行，dispose 时也执行。</td>
+              <td>
+                在当前 effect 作用域注册清理函数。重跑前逆序执行，dispose 时也执行。
+                在组件体中直接调用（不在 effect 内）时，随组件卸载/分支换出执行。
+              </td>
             </tr>
           </tbody>
         </table>

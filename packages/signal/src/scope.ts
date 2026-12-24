@@ -6,16 +6,26 @@
  * registration order before the next effect run and on disposal.
  */
 
+import { getCurrentOwner } from "./owner"
+
 export type CleanupFn = () => void
 
 let currentScope: CleanupFn[] | null = null
+// computed 求值期间禁止把 onCleanup 泄漏到外层 effect / 组件 owner
+let scopeSuppressed = 0
 
 /**
- * Register a cleanup callback for the currently running effect.
- * No-op when called outside an effect scope.
+ * Register a cleanup callback for the currently running effect. Outside an
+ * effect, registers with the active component owner (if any), so component-body
+ * `onCleanup` runs when the component subtree is torn down. No-op outside both.
  */
 export function onCleanup(fn: CleanupFn): void {
-  if (currentScope !== null) currentScope.push(fn)
+  if (currentScope !== null) {
+    currentScope.push(fn)
+    return
+  }
+  if (scopeSuppressed > 0) return
+  getCurrentOwner()?.add(fn)
 }
 
 /** Returns the active cleanup scope, or `null` outside an effect. */
@@ -31,9 +41,11 @@ export function getCurrentScope(): CleanupFn[] | null {
 export function runWithoutScope<T>(fn: () => T): T {
   const prev = currentScope
   currentScope = null
+  scopeSuppressed++
   try {
     return fn()
   } finally {
+    scopeSuppressed--
     currentScope = prev
   }
 }

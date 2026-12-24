@@ -4,8 +4,10 @@ import {
   attachDelegationRoot,
   cleanupWatchers,
   detachDelegationRoot,
+  trackCleanup,
 } from "./jsx-runtime"
 import { beginRenderScope, endRenderScope } from "@kikojs/hmr"
+import { runWithOwner } from "./owner"
 
 export function render(rootNode: Node, container: Element): () => void {
   // HMR：物化前声明渲染容器，让实例认领只作用于同一容器内的旧实例
@@ -16,12 +18,16 @@ export function render(rootNode: Node, container: Element): () => void {
   // 生产包不含 HMR 代码（详见 signal.ts 的同款守卫）。
   const dev = process.env.NODE_ENV !== "production"
   if (dev) beginRenderScope(container)
-  let root: Node
-  try {
-    root = isLazy(rootNode) ? (realizeLazy(rootNode) as Node) : rootNode
-  } finally {
-    if (dev) endRenderScope()
-  }
+  // 根 owner：根组件返回 null/文本等无可挂载节点时，其内部 effect 仍能随
+  // render 的 disposer 释放；节点输出的组件 owner 挂到节点上，由
+  // cleanupWatchers 回收。
+  const { value: root, dispose: disposeRootOwner } = runWithOwner(() => {
+    try {
+      return isLazy(rootNode) ? (realizeLazy(rootNode) as Node) : rootNode
+    } finally {
+      if (dev) endRenderScope()
+    }
+  })
   // If the container already hosts a kiko tree, tear down its watchers and
   // cleanups before overwriting the DOM — otherwise `innerHTML = ""` would
   // orphan watchers that still reference the old (now-detached) nodes.
@@ -30,6 +36,9 @@ export function render(rootNode: Node, container: Element): () => void {
   applyScopeRoots(root, container)
   container.appendChild(root)
   attachDelegationRoot(container)
+  // 根 owner 挂在容器上：重复 render 到同一容器时 dels 旧树的 cleanupWatchers
+  // 也能释放上一棵树的根 owner（否则旧树的空输出组件 effect 泄漏）。
+  trackCleanup(container, disposeRootOwner)
 
   return () => {
     detachDelegationRoot(container)

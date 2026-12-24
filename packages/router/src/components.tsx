@@ -11,6 +11,7 @@ import {
 } from "@kikojs/dom/hydrate"
 import {
   cleanupWatchers,
+  runWithOwner,
   swapBranch,
   swapNodes,
   toNodes,
@@ -304,9 +305,14 @@ export function Outlet(props: OutletProps): Node {
       const component = entry?.route?.component
       if (!entry || !component) return []
       let adopted: Node[]
+      let ownerDispose: (() => void) | null = null
       pushFrame({ router, depth: depth + 1 })
       try {
-        adopted = hydrateValue(component(getRouteProps(router)))
+        // 路由组件体建立 owner（水合期同样）：组件返回 null/空内容时
+        // 没有节点可挂，owner 由 Outlet 循环按分支持有。
+        const result = runWithOwner(() => hydrateValue(component(getRouteProps(router))))
+        adopted = result.value
+        ownerDispose = result.dispose
       } finally {
         popFrame()
       }
@@ -321,8 +327,14 @@ export function Outlet(props: OutletProps): Node {
       } else if (adopted.length === 0) {
         marker = createHydrateAnchor("outlet")
       }
-      if (!marker) return adopted
-      attachOutletLoop(marker, props, resolve, depth, adopted)
+      if (!marker) {
+        // 没有可托管的锚点（采纳出的节点尚未接入文档）：Outlet 循环不会
+        // 建立，owner 改挂到组件输出节点；没有节点时立即释放。
+        if (adopted[0] && ownerDispose) trackCleanup(adopted[0], ownerDispose)
+        else ownerDispose?.()
+        return adopted
+      }
+      attachOutletLoop(marker, props, resolve, depth, adopted, ownerDispose)
       return adopted.length > 0 ? adopted : [marker]
     })
   }
@@ -344,6 +356,7 @@ function attachOutletLoop(
   resolve: () => Router | null,
   depth: number,
   preset: Node[] | null,
+  presetOwnerDispose: (() => void) | null = null,
 ): void {
   let currentNodes: Node[] = []
   let currentKey: string | null = null
@@ -353,6 +366,11 @@ function attachOutletLoop(
   // 离屏子树缓存：key -> 已渲染节点。条目都保留 watcher/cleanup，
   // 换入换出只是 detach/reinsert，不重跑 component、不丢状态。
   const cache = new Map<string, Node[]>()
+  // 路由组件的 owner 释放函数。组件返回 null/空数组时没有可挂载的节点，
+  // 必须按分支单独持有；有节点输出的分支也由这里统一释放，避免与
+  // cleanupWatchers 抢同一个生命周期（keepAlive 缓存的节点不在 DOM 中）。
+  const cacheOwners = new Map<string, () => void>()
+  let currentOwnerDispose: (() => void) | null = null
 
   // 快照只依赖一次性绑定的 router + matched（path 信号驱动）：绑定为 null
   // 时读取 currentRouter（帧/ALS/信号）建立依赖，Router 挂载后补绑重算；
@@ -382,6 +400,13 @@ function attachOutletLoop(
       if (nodes && nodes !== currentNodes) {
         for (const n of nodes) if (n.parentNode === null) cleanupWatchers(n)
       }
+      // 当前可见分支即便被挤出缓存也不释放（它不是离屏淘汰）；其余分支
+      // 释放路由组件的 owner（effect / resource / onCleanup）。
+      const owner = cacheOwners.get(oldestKey)
+      if (owner && oldestKey !== currentKey) {
+        cacheOwners.delete(oldestKey)
+        owner()
+      }
     }
   }
 
@@ -393,16 +418,26 @@ function attachOutletLoop(
 
     // 路由身份变化：把当前分支换出去。保留模式只 detach、不清理；
     // 非保留模式完整清理（旧行为，状态随导航丢弃）。
-    if (currentNodes.length > 0 && currentKey !== snap.key) {
-      if (currentKeep && currentKey !== null) {
-        cache.set(currentKey, currentNodes)
-        evict(currentKeep.max)
-        currentNodes = swapBranch(marker, currentNodes, [], true)
-      } else {
-        currentNodes = swapNodes(marker, currentNodes, [])
-      }
+    if (currentKey !== null && currentKey !== snap.key) {
+      const oldKey = currentKey
+      const oldNodes = currentNodes
+      const oldKeep = currentKeep
+      const oldOwner = currentOwnerDispose
+      // 先清空“当前可见”标记再缓存/淘汰：否则 evict 会把刚切走的分支当成
+      // 可见分支跳过，其 owner 与节点清理都不会执行（泄漏）。
       currentKey = null
       currentKeep = null
+      currentOwnerDispose = null
+      if (oldKeep && oldKey !== null) {
+        cache.set(oldKey, oldNodes)
+        if (oldOwner) cacheOwners.set(oldKey, oldOwner)
+        currentNodes = swapBranch(marker, oldNodes, [], true)
+        evict(oldKeep.max)
+      } else {
+        cacheOwners.delete(oldKey)
+        oldOwner?.()
+        currentNodes = swapNodes(marker, oldNodes, [])
+      }
     }
 
     const router = snap.router
@@ -410,12 +445,15 @@ function attachOutletLoop(
 
     // 同 key 已在屏幕上：什么都不用做（query/hash 导航也走不到这里，
     // 但保留这一道防线避免无谓的 detach/reattach 丢焦点）。
-    if (currentNodes.length > 0 && currentKey === snap.key) return
+    if (currentKey === snap.key) return
 
     const cached = cache.get(snap.key)
-    if (cached && cached.length > 0) {
+    if (cached) {
       cache.delete(snap.key)
       cache.set(snap.key, cached) // 移到 MRU
+      const cachedOwnerDispose = cacheOwners.get(snap.key)
+      cacheOwners.delete(snap.key)
+      currentOwnerDispose = cachedOwnerDispose ?? null
       currentNodes = swapBranch(marker, currentNodes, cached, false)
       currentKey = snap.key
       currentKeep = snap.keep
@@ -423,30 +461,42 @@ function attachOutletLoop(
     }
 
     const next: Node[] = []
+    let nextOwnerDispose: (() => void) | null = null
+    const component = snap.component
     try {
       // untrack：props 快照一次性读取，不让 Outlet 订阅 params/query/location
       const routeProps = untrack(() => getRouteProps(router))
       pushFrame({ router, depth: depth + 1 })
       try {
-        const node = snap.component(routeProps)
-        if (
-          node !== null &&
-          (typeof node === "object" || typeof node === "function") &&
-          typeof (node as unknown as { then?: unknown }).then === "function"
-        ) {
-          throw new Error(
-            `[kiko router] async route component for "${snap.key}" returned a Promise — ` +
-              `wrap it in <Suspend> or make it synchronous`,
-          )
-        }
-        // HMR 包装（`@kikojs/hmr` 的 `ref`）让组件返回 KikoLazy 占位，
-        // 组件函数也可能产出数组/片段；直接 push 会把非 Node 交给 swapNodes，
-        // 换出旧分支后插入失败 → 导航后整页空白。统一走 toNodes 解包。
-        next.push(...toNodes(node))
+        // 路由组件体建立 owner：组件内 effect/createResource/onCleanup 在
+        // 路由切走（或 keepAlive 淘汰 / Outlet 卸载）时随分支一起释放。
+        // toNodes 也在 owner 内执行：返回的嵌套组件（惰性占位）物化时能
+        // 挂到同一 owner，组件返回 null/空的子组件也不会遗漏释放。
+        const { value: nodes, dispose: disposeOwner } = runWithOwner(() => {
+          const node = component(routeProps)
+          if (
+            node !== null &&
+            (typeof node === "object" || typeof node === "function") &&
+            typeof (node as unknown as { then?: unknown }).then === "function"
+          ) {
+            throw new Error(
+              `[kiko router] async route component for "${snap.key}" returned a Promise — ` +
+                `wrap it in <Suspend> or make it synchronous`,
+            )
+          }
+          // HMR 包装（`@kikojs/hmr` 的 `ref`）让组件返回 KikoLazy 占位，
+          // 组件函数也可能产出数组/片段；直接 push 会把非 Node 交给 swapNodes，
+          // 换出旧分支后插入失败 → 导航后整页空白。统一走 toNodes 解包。
+          return toNodes(node)
+        })
+        nextOwnerDispose = disposeOwner
+        next.push(...nodes)
       } finally {
         popFrame()
       }
     } catch (err) {
+      nextOwnerDispose?.()
+      nextOwnerDispose = null
       // 带上路由 path：裸 reportError 在多路由应用里无法定位是哪个组件挂的。
       // 原错误挂 cause 保留堆栈，页面仍以空文本占位避免整树崩坏。
       const wrapped = new Error(`[kiko router] component for route "${snap.key}" failed to render`)
@@ -457,8 +507,10 @@ function attachOutletLoop(
     currentNodes = swapNodes(marker, currentNodes, next)
     currentKey = snap.key
     currentKeep = snap.keep
+    currentOwnerDispose = nextOwnerDispose
     if (snap.keep) {
       cache.set(snap.key, next)
+      if (nextOwnerDispose) cacheOwners.set(snap.key, nextOwnerDispose)
       evict(snap.keep.max)
     }
   }
@@ -484,8 +536,10 @@ function attachOutletLoop(
     currentNodes = preset
     currentKey = snap.key
     currentKeep = snap.keep
+    currentOwnerDispose = presetOwnerDispose
     if (snap.keep && snap.key) {
       cache.set(snap.key, preset)
+      if (presetOwnerDispose) cacheOwners.set(snap.key, presetOwnerDispose)
       evict(snap.keep.max)
     }
   } else {
@@ -498,6 +552,10 @@ function attachOutletLoop(
   // （旧实现泄漏）。marker 会随子树一起移动，cleanupWatchers 总能到达它。
   trackCleanup(marker, () => {
     disposed = true
+    currentOwnerDispose?.()
+    currentOwnerDispose = null
+    for (const owner of cacheOwners.values()) owner()
+    cacheOwners.clear()
     // 清理当前可见分支 + 离屏缓存分支；seen 防同一批节点重复清理
     const seen = new Set<Node>()
     const clean = (nodes: Node[]): void => {

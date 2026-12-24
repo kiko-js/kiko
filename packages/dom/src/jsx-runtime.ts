@@ -1,7 +1,8 @@
-import { Signal } from "signal-polyfill"
 import { KikoLazy, isLazy, realizeLazy } from "./lazy-node"
 import { createWatcher, isSignal, reportError, watchSignal } from "./signal"
-import type { WatchableSignal, Watcher } from "./signal"
+import type { WatchableSignal } from "./signal"
+import { cleanupWatchers, trackCleanup, trackWatcher } from "./cleanup-registry"
+import { attachOwnerCleanup, getCurrentOwner, runWithOwner } from "./owner"
 import {
   createScopeAttr,
   createSheet,
@@ -27,10 +28,6 @@ export type AsyncComponent<P = Props> = (props?: P) => Promise<Node>
 
 export type { JSX } from "./jsx-types"
 
-// Track watchers per node for cleanup
-const nodeWatchers = new WeakMap<Node, Set<Watcher>>()
-// Track arbitrary cleanup callbacks per node (e.g. React root unmount)
-const nodeCleanups = new WeakMap<Node, Set<() => void>>()
 // Sheets owned by scoped-style anchors, so a re-inserted anchor (Show/For
 // remount after cleanup) re-adopts its sheet instead of silently losing css.
 const scopeSheets = new WeakMap<Node, CSSStyleSheet>()
@@ -142,24 +139,8 @@ function setDelegatedHandler(el: Element, type: string, fn: EventListener): void
   map.set(type, fn)
 }
 
-export function trackWatcher(node: Node, watcher: Watcher): void {
-  let set = nodeWatchers.get(node)
-  if (!set) {
-    set = new Set()
-    nodeWatchers.set(node, set)
-  }
-  set.add(watcher)
-}
-
-/** Register a cleanup callback invoked when `cleanupWatchers` reaches this node. */
-export function trackCleanup(node: Node, fn: () => void): void {
-  let set = nodeCleanups.get(node)
-  if (!set) {
-    set = new Set()
-    nodeCleanups.set(node, set)
-  }
-  set.add(fn)
-}
+export { cleanupWatchers, trackCleanup, trackWatcher }
+export { attachOwnerCleanup, getCurrentOwner, runWithOwner }
 
 // Scoped-style anchors are comment nodes whose text carries the scope attr
 // (`kiko-scope:data-kiko-v1`). The scope ROOT is the nearest ancestor element
@@ -210,36 +191,6 @@ export function applyScopeRoots(child: Node, parent: Node): void {
 
 function isAdopted(sheet: CSSStyleSheet): boolean {
   return adoptedSheets.has(sheet)
-}
-
-export function cleanupWatchers(root: Node): void {
-  const stack: Node[] = [root]
-  while (stack.length > 0) {
-    const node = stack.pop()!
-    const cleanupSet = nodeCleanups.get(node)
-    if (cleanupSet) {
-      for (const fn of cleanupSet) {
-        try {
-          fn()
-        } catch {
-          // cleanup errors must not abort sibling cleanup
-        }
-      }
-      nodeCleanups.delete(node)
-    }
-    const watcherSet = nodeWatchers.get(node)
-    if (watcherSet) {
-      for (const w of watcherSet) {
-        // `watcher.unwatch()` with no args is a no-op in signal-polyfill — the
-        // filter loop only removes signals passed in. Introspect the watched
-        // sources and remove them explicitly so cleanup actually disconnects.
-        const sources = Signal.subtle.introspectSources(w)
-        if (sources.length > 0) w.unwatch(...sources)
-      }
-      nodeWatchers.delete(node)
-    }
-    for (const child of node.childNodes) stack.push(child)
-  }
 }
 
 /**

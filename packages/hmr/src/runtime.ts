@@ -35,6 +35,17 @@ export interface HmrDomAdapters {
   report(err: unknown): void
   /** 延迟物化组件输出（kiko 里是 `KikoLazy`：组件体恰好执行一次）。 */
   defer(run: () => unknown): unknown
+  /**
+   * 在组件生命周期 owner 中执行 `run`，返回产物与释放函数。宿主不提供时
+   * 组件体效果不归属任何 owner（旧行为）；DOM 宿主经 `@kikojs/dom/jsx-runtime`
+   * 的 `runWithOwner` 接线。
+   */
+  runWithOwner?(run: () => unknown): { value: unknown; dispose: () => void }
+  /**
+   * 把组件 owner 的释放函数绑定到组件输出上（有节点则挂节点，空输出回退
+   * 宿主当前 owner）。宿主不提供时由运行时在重跑/卸载时自行释放。
+   */
+  attachOwner?(out: unknown, dispose: () => void): void
 }
 
 let adapters: HmrDomAdapters | null = null
@@ -68,6 +79,8 @@ interface Instance {
   nodes: Node[]
   /** 本次实例体内创建的信号（按创建序），重跑时按序恢复值。 */
   signals: SignalSlot[]
+  /** 组件输出的 owner 释放（热更新重跑/卸载时替换或执行）。 */
+  ownerDispose: (() => void) | null
 }
 
 interface KeyEntry {
@@ -118,6 +131,47 @@ function moduleEntry(moduleId: string): ModuleEntry {
 /** 组件输出 → 顶层节点列表（消解与拍平由宿主适配器完成）。 */
 function recordNodes(out: unknown): Node[] {
   return dom().resolveNodes(out)
+}
+
+/**
+ * 在组件 owner 中执行一次组件体并记录其输出节点。实现在宿主提供了
+ * owner 适配器时把组件体与节点物化放在同一作用域（输出节点上的 watcher
+ * 与组件体 effect 同一生命周期）；组件返回 Promise 时 owner 交还调用方。
+ */
+function invokeInstance(run: () => unknown): {
+  out: unknown
+  promise: boolean
+  nodes: Node[]
+  dispose: (() => void) | null
+} {
+  let out: unknown
+  let nodes: Node[] = []
+  const invoke = (): unknown => {
+    out = run()
+    if (isPromiseLike(out)) return out
+    nodes = recordNodes(out)
+    return out
+  }
+  const scoped = dom().runWithOwner
+  if (!scoped) {
+    invoke()
+    return { out, promise: false, nodes, dispose: null }
+  }
+  const { value, dispose } = scoped(invoke)
+  const promise = isPromiseLike(value)
+  if (promise) {
+    // 异步组件：输出在 Promise 决出后才会物化/插入。把 owner 交给解析结果，
+    // 解析后其中的组件副作用仍随节点回收（否则这个 owner 无人持有）。
+    Promise.resolve(value).then(
+      resolved => {
+        if (!isPromiseLike(resolved)) dom().attachOwner?.(resolved, dispose)
+      },
+      () => {},
+    )
+  } else {
+    dom().attachOwner?.(value, dispose)
+  }
+  return { out: value, promise, nodes, dispose }
 }
 
 function runUnderInstance(inst: Instance, run: () => unknown): unknown {
@@ -191,16 +245,30 @@ function realize(
       claimedInst.props = props
       // 必须用注册表里的当前实现：包装闭包捕获的是其求值时的旧实现
       const current = mod.keys.get(name)?.impl ?? impl
-      const out = runUnderInstance(claimedInst, () => current(props))
-      if (isPromiseLike(out)) return out
-      claimedInst.nodes = recordNodes(out)
+      const { out, promise, nodes, dispose } = invokeInstance(() =>
+        runUnderInstance(claimedInst, () => current(props)),
+      )
+      if (promise) return out
+      claimedInst.ownerDispose?.()
+      claimedInst.ownerDispose = dispose
+      claimedInst.nodes = nodes
       return out
     }
   }
-  const inst: Instance = { moduleId, name, props, nodes: [], signals: [] }
-  const out = runUnderInstance(inst, () => impl(props))
-  if (isPromiseLike(out)) return out
-  inst.nodes = recordNodes(out)
+  const inst: Instance = {
+    moduleId,
+    name,
+    props,
+    nodes: [],
+    signals: [],
+    ownerDispose: null,
+  }
+  const { out, promise, nodes, dispose } = invokeInstance(() =>
+    runUnderInstance(inst, () => impl(props)),
+  )
+  if (promise) return out
+  inst.nodes = nodes
+  inst.ownerDispose = dispose
   mod.keys.get(name)?.instances.push(inst)
   return out
 }
@@ -214,24 +282,21 @@ function realize(
 function remountInstance(mod: ModuleEntry, inst: Instance): void {
   const entry = mod.keys.get(inst.name)
   if (!entry) return
-  let out: unknown
+  let invoked: ReturnType<typeof invokeInstance>
   remountDepth++
   try {
-    out = runUnderInstance(inst, () => entry.impl(inst.props))
+    invoked = invokeInstance(() => runUnderInstance(inst, () => entry.impl(inst.props)))
   } catch (err) {
     dom().report(err)
     return
   } finally {
     remountDepth--
   }
-  if (isPromiseLike(out)) return
-  let next: Node[]
-  try {
-    next = recordNodes(out)
-  } catch (err) {
-    dom().report(err)
+  if (invoked.promise) {
+    invoked.dispose?.()
     return
   }
+  const next = invoked.nodes
   const old = inst.nodes
   const last = old[old.length - 1] as Node | undefined
   const parent = last ? last.parentNode : undefined
@@ -239,6 +304,7 @@ function remountInstance(mod: ModuleEntry, inst: Instance): void {
     // 旧节点已整体脱离文档（如被保留的隐藏分支）：无法原位换入，丢弃本次
     // 渲染，保留旧节点身份（重挂载后显示旧 UI 的已知局限）。
     for (const n of next) dom().cleanup(n)
+    invoked.dispose?.()
     return
   }
   const nextSet = new Set(next)
@@ -255,10 +321,15 @@ function remountInstance(mod: ModuleEntry, inst: Instance): void {
     n.parentNode?.removeChild(n)
     dom().cleanup(n)
   }
+  const oldOwner = inst.ownerDispose
+  inst.ownerDispose = invoked.dispose
+  oldOwner?.()
   inst.nodes = next
 }
 
 function unmountInstance(inst: Instance): void {
+  inst.ownerDispose?.()
+  inst.ownerDispose = null
   for (const n of inst.nodes) {
     n.parentNode?.removeChild(n)
     dom().cleanup(n)

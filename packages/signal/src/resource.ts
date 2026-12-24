@@ -1,6 +1,6 @@
 import { Signal } from "signal-polyfill"
 import { effect } from "./effect"
-import { getCurrentScope } from "./scope"
+import { onCleanup } from "./scope"
 
 /**
  * 异步数据的信号封装：把一次（或依赖驱动的多次）异步拉取映射为
@@ -10,8 +10,8 @@ import { getCurrentScope } from "./scope"
  * （旧请求的迟到结果不会覆盖新请求）。`initial` 在首次加载完成前作为
  * `data` 的初值。`source` 抛错会进入 `error` 态并结束 loading。
  *
- * 在 effect 内创建时随作用域自动 dispose（`onCleanup`）；在 effect 外创建
- * （模块顶层 / 组件顶层）需手动调用 `dispose()`。
+ * 在 effect 或组件内创建时随作用域/组件 owner 自动 dispose（`onCleanup`）；
+ * 其它顶层位置需手动调用 `dispose()`。
  */
 export interface ResourceOptions<T> {
   /** 首次加载完成前 `data` 的值 */
@@ -43,10 +43,6 @@ export function createResource<T>(
 
   let seq = 0
   let disposed = false
-  // If this resource is created inside an effect, its owner should dispose
-  // the whole resource (not just the internal effect) when it re-runs.
-  const parentScope = getCurrentScope()
-
   async function run(): Promise<void> {
     if (disposed) return
     const mySeq = ++seq
@@ -91,7 +87,9 @@ export function createResource<T>(
   const stop = effect(() => {
     run()
   })
-  if (parentScope) parentScope.push(dispose)
+  // Inside an effect: dispose when the effect re-runs/disposes. Inside a
+  // component (no effect scope): dispose with the component owner.
+  onCleanup(dispose)
 
   return { data, loading, error, refetch, dispose }
 }

@@ -1,5 +1,5 @@
 import { Signal } from "signal-polyfill"
-import { KikoLazy, isLazy, realizeLazy } from "./lazy-node"
+import { KikoLazy, isLazy, realizeLazy, takePendingOwners } from "./lazy-node"
 import { createWatcher, isSignal, reportError, watchSignal } from "./signal"
 import type { WatchableSignal } from "./signal"
 import { restoreSignals, stopSignalRestore } from "./signal-serialize"
@@ -20,6 +20,8 @@ import {
   trackWatcher,
   untrackSnapshot,
 } from "./jsx-runtime"
+import { createOwner, runInOwner, runWithOwner } from "./owner"
+import type { ComponentOwner } from "./owner"
 import { isPromiseLike, isTruthy, unwrap, settleChildren } from "./shared"
 import { createForCore } from "./for-engine"
 import { createBranchManager } from "./branch-engine"
@@ -153,6 +155,19 @@ export function hydratePendingElement(tag: string, props: Props, post?: (el: Nod
   ) as unknown as Node
 }
 /**
+ * 解析一个 PendingNode 并把组件 owner 清理挂到采纳出的首个真实节点。
+ * 水合路径上的所有 PendingNode 解析（hydrateValue / 组件 ref 包装 /
+ * Suspend 内容对齐）都必须经过这里，否则组件内 effect 在路由切换后泄漏。
+ */
+function resolvePending(node: PendingNode, el?: Node): Node[] {
+  const nodes = el === undefined ? node.resolve() : node.resolve(el)
+  // 组件体 owner 在产出 PendingNode 时无法挂到节点；采纳出真实节点后
+  // 补挂到首个节点，路由切换/分支换出清理节点时才能释放组件内 effect。
+  for (const owner of takePendingOwners(node)) owner.resolve(nodes)
+  return nodes
+}
+
+/**
  * 采纳一个值对应的现有节点（按 SSR 标记与结构逐一对齐）。除了 hydrate()
  * 内部，`./hydrate` 子路径把它提供给需要自定义采纳流程的包（如
  * @kikojs/router 的 Outlet：在 PendingNode resolve 里采纳路由组件输出）。
@@ -168,9 +183,9 @@ export function hydrateValue(value: unknown): Node[] {
         warn("expected element, ran out of nodes")
         return []
       }
-      return value.resolve(el)
+      return resolvePending(value, el)
     }
-    return value.resolve()
+    return resolvePending(value)
   }
   if (isPromiseLike(value)) {
     throw new Error("Promise rendered outside <Suspend> — wrap async components in <Suspend>")
@@ -315,7 +330,7 @@ export function adoptComponentRef(node: unknown, ref: unknown): unknown {
     return new PendingNode(
       "element",
       el => {
-        const out = node.resolve(el)
+        const out = resolvePending(node, el!)
         if (el instanceof Node && el.nodeType === Node.ELEMENT_NODE)
           setRef(el as Parameters<typeof setRef>[0], ref)
         return out
@@ -374,14 +389,20 @@ export function hydrateShow(props: {
       warn("expected show marker")
       return []
     }
-    const branch = (): unknown => {
+    // 函数 children 每次求值建立独立 owner：其中的组件可以返回 null/空
+    // 数组而仍在可见期间存活，换出时由分支簿记释放。
+    const branch = (): { value: unknown; dispose?: () => void } => {
       const cond = unwrap(props.when)
       if (isTruthy(cond)) {
-        return typeof props.children === "function"
-          ? (props.children as (value: unknown) => unknown)(cond)
-          : props.children
+        if (typeof props.children === "function") {
+          const { value, dispose } = runWithOwner(() =>
+            (props.children as (value: unknown) => unknown)(cond),
+          )
+          return { value, dispose }
+        }
+        return { value: props.children }
       }
-      return props.fallback
+      return { value: props.fallback }
     }
     // 切换分支时无法用游标采纳（水合已结束）：PendingNode 走 rebuild 重建，
     // 其余值走 toNodes。初次采纳仍用 hydrateValue 对齐 SSR 现有节点。
@@ -401,19 +422,22 @@ export function hydrateShow(props: {
     // 初次采纳的节点若来自静态分支,同样进缓存并保留——首个 toggle 不得
     // 清理它们(否则换回时是另一批节点)
     const initial = branch()
-    branches.adopt(hydrateValue(initial))
-    let currentRetained = retainable(initial)
-    if (currentRetained) staticCache.set(initial, branches.current)
+    branches.adopt(hydrateValue(initial.value), initial.dispose)
+    let currentRetained = retainable(initial.value)
+    if (currentRetained) staticCache.set(initial.value, branches.current)
     let lastValue: unknown
     let hasLast = false
     const render = (): void => {
-      const value = branch()
+      const { value, dispose } = branch()
       // 同值且命中缓存分支时跳过换入(同批缓存节点的重插是纯浪费);
       // 函数值(非 retainable)契约是每次 when 变化重跑,不短路
-      if (hasLast && retainable(value) && Object.is(value, lastValue)) return
+      if (hasLast && retainable(value) && Object.is(value, lastValue)) {
+        dispose?.()
+        return
+      }
       hasLast = true
       lastValue = value
-      branches.swap(toRetainedNodes(value), currentRetained)
+      branches.swap(toRetainedNodes(value), currentRetained, dispose)
       currentRetained = retainable(value)
     }
     if (isSignal(props.when)) {
@@ -443,22 +467,28 @@ export function hydrateNoSSR(props: { fallback?: unknown; children: unknown }): 
     // 让这次填充只清理仍然属于骨架的节点
     trackSnapshot(skeleton)
     let alive = true
+    // 洞内组件体的生命周期归属：填充同步栈里创建的 effect 随空洞回收，
+    // 不会因为微任务里没有活跃 owner 而被丢弃或永久滞留。
+    const owner = createOwner()
     trackCleanup(marker, () => {
       alive = false
+      owner.dispose()
       untrackSnapshot(skeleton)
     })
     queueMicrotask(() => {
       if (!alive) return
       try {
-        swapNodes(
-          marker,
-          skeleton,
-          toNodes(
-            typeof props.children === "function"
-              ? (props.children as () => unknown)()
-              : props.children,
-          ),
-        )
+        runInOwner(owner, () => {
+          swapNodes(
+            marker,
+            skeleton,
+            toNodes(
+              typeof props.children === "function"
+                ? (props.children as () => unknown)()
+                : props.children,
+            ),
+          )
+        })
       } catch (err) {
         reportError(err)
       }
@@ -531,23 +561,26 @@ export function hydrateErrorBoundary(props: {
       return props.children()
     })
 
-    const renderFallback = (err: unknown): Node[] => {
-      const fb =
-        typeof props.fallback === "function"
-          ? (props.fallback as (error: unknown) => unknown)(err)
-          : props.fallback
+    // 每次渲染（初次水合采纳 / 信号驱动 / reset）建立独立 owner：函数
+    // children / fallback 里返回 null 的组件在可见期间存活，换出时释放。
+    const renderFallback = (err: unknown): { nodes: Node[]; dispose?: () => void } => {
       // 函数 fallback 每次按错误重建;静态 fallback 缓存复用。PendingNode
       // 走 rebuild,不消费水合游标
-      if (typeof props.fallback === "function") return toBranchNodes(fb)
-      if (!fallbackNodes) fallbackNodes = toBranchNodes(fb)
-      return fallbackNodes
+      if (typeof props.fallback === "function") {
+        const { value: nodes, dispose } = runWithOwner(() =>
+          toBranchNodes((props.fallback as (error: unknown) => unknown)(err)),
+        )
+        return { nodes, dispose }
+      }
+      if (!fallbackNodes) fallbackNodes = toBranchNodes(props.fallback)
+      return { nodes: fallbackNodes }
     }
 
     // 初次水合：通过 childrenComputed 采纳（依赖在水合期就建立，
     // 信号变化才能驱动后续重渲染）；抛错采纳 fallback
     try {
-      const nodes = hydrateValue(childrenComputed.get())
-      branches.adopt(nodes)
+      const { value: nodes, dispose } = runWithOwner(() => hydrateValue(childrenComputed.get()))
+      branches.adopt(nodes, dispose)
       currentIsFallback = false
     } catch (e) {
       error.set(e)
@@ -556,12 +589,11 @@ export function hydrateErrorBoundary(props: {
       } catch {
         // onError 是用户代码，不能破坏错误边界
       }
-      const fb =
+      const { value: nodes, dispose } =
         typeof props.fallback === "function"
-          ? (props.fallback as (error: unknown) => unknown)(e)
-          : props.fallback
-      const nodes = hydrateValue(fb)
-      branches.adopt(nodes)
+          ? runWithOwner(() => hydrateValue((props.fallback as (error: unknown) => unknown)(e)))
+          : { value: hydrateValue(props.fallback), dispose: undefined }
+      branches.adopt(nodes, dispose)
       if (typeof props.fallback !== "function") {
         fallbackNodes = nodes
         currentIsFallback = true
@@ -572,12 +604,14 @@ export function hydrateErrorBoundary(props: {
 
     const render = (): void => {
       if (error.get() !== null) {
-        branches.swap(renderFallback(error.get()), currentIsFallback)
+        const { nodes, dispose } = renderFallback(error.get())
+        branches.swap(nodes, currentIsFallback, dispose)
         currentIsFallback = typeof props.fallback !== "function"
         return
       }
       try {
-        branches.swap(toNodes(childrenComputed.get()), currentIsFallback)
+        const { value: nodes, dispose } = runWithOwner(() => toNodes(childrenComputed.get()))
+        branches.swap(nodes, currentIsFallback, dispose)
         currentIsFallback = false
       } catch (e) {
         error.set(e)
@@ -586,7 +620,8 @@ export function hydrateErrorBoundary(props: {
         } catch {
           // onError 是用户代码，不能破坏错误边界
         }
-        branches.swap(renderFallback(e), currentIsFallback)
+        const { nodes, dispose } = renderFallback(e)
+        branches.swap(nodes, currentIsFallback, dispose)
         currentIsFallback = typeof props.fallback !== "function"
       }
     }
@@ -643,9 +678,9 @@ function hydrateResolvedContent(value: unknown, adopted: Node[]): Node[] {
       let nodes: Node[]
       if (v.kind === "element") {
         const el = take()
-        nodes = el ? v.resolve(el) : []
+        nodes = el ? resolvePending(v, el) : []
       } else {
-        nodes = v.resolve()
+        nodes = resolvePending(v)
       }
       cursor = savedCursor
       cursorPos = savedPos
@@ -692,6 +727,8 @@ export function hydrateSuspend(props: { fallback?: unknown; children: unknown })
     // rebuild,不消费水合游标
     let fallbackNodes: Node[] | null = null
     let currentIsFallback = false
+    // 每一代异步 children 的 owner（同客户端 Suspend）
+    let activeOwner: ComponentOwner | null = null
 
     const renderFallback = (): void => {
       if (!fallbackNodes) fallbackNodes = toBranchNodes(props.fallback)
@@ -703,37 +740,48 @@ export function hydrateSuspend(props: { fallback?: unknown; children: unknown })
       for (const n of toNodes(value)) cleanupWatchers(n)
     }
 
-    const swapIn = (value: unknown): void => {
-      branches.swap(toBranchNodes(value), currentIsFallback)
-      currentIsFallback = false
+    const start = (value: unknown, showFallback: boolean): void => {
+      const mySeq = ++seq
+      activeOwner?.dispose()
+      activeOwner = null
+      const owner = createOwner()
+      let realized: unknown
+      try {
+        realized = runInOwner(owner, () => realizeLazy(value))
+      } catch (err) {
+        owner.dispose()
+        throw err
+      }
+      activeOwner = owner
+      settleChildren(realized, {
+        isStale: () => mySeq !== seq,
+        onPending: showFallback ? () => runInOwner(owner, renderFallback) : () => {},
+        onSuperseded: resolved => runInOwner(owner, () => discard(resolved)),
+        onResolved: resolved =>
+          runInOwner(owner, () =>
+            branches.swap(
+              hydrateResolvedContent(resolved, adopted),
+              currentIsFallback,
+              owner.dispose,
+            ),
+          ),
+        onRejected: reportError,
+      })
     }
 
-    const initialSeq = ++seq
-    settleChildren(realizeLazy(unwrap(props.children)), {
-      isStale: () => initialSeq !== seq,
-      onPending: () => {},
-      onResolved: resolved => {
-        branches.swap(hydrateResolvedContent(resolved, adopted), false)
-      },
-      onRejected: reportError,
-    })
+    start(unwrap(props.children), false)
     if (isSignal(props.children)) {
       const signal = props.children as WatchableSignal<unknown>
       const watcher = watchSignal(signal, () => {
         // 信号驱动的重渲染:挂起先 fallback,代际超车丢弃迟到结果
-        const mySeq = ++seq
-        settleChildren(realizeLazy(unwrap(signal)), {
-          isStale: () => mySeq !== seq,
-          onPending: renderFallback,
-          onResolved: swapIn,
-          onRejected: reportError,
-          onSuperseded: discard,
-        })
+        start(unwrap(signal), true)
       })
       trackWatcher(marker, watcher)
     }
     trackCleanup(marker, () => {
       seq++ // 使在途 promise 的结果失效
+      activeOwner?.dispose()
+      activeOwner = null
       branches.cleanup()
       fallbackNodes = null
     })
@@ -779,31 +827,38 @@ export function hydrate(
   }
   const prevStrict = strictMode
   strictMode = options?.strict === true
-  beginHydrate()
-  try {
-    const savedCursor = cursor
-    const savedPos = cursorPos
+  // 根 owner：组件返回 null/文本等无节点输出时，其内部 effect 仍能在
+  // hydrate 的 disposer 里释放（节点路径由 cleanupWatchers 负责）。
+  const { dispose: disposeOwner } = runWithOwner(() => {
+    beginHydrate()
     try {
-      cursor = Array.from(container.childNodes)
-      cursorPos = 0
-      cursorParents.push(container)
-      hydrateValue(root())
-      if (cursorPos < cursor.length) {
-        warn(`unmatched nodes remain in container (${cursor.length - cursorPos})`)
+      const savedCursor = cursor
+      const savedPos = cursorPos
+      try {
+        cursor = Array.from(container.childNodes)
+        cursorPos = 0
+        cursorParents.push(container)
+        hydrateValue(root())
+        if (cursorPos < cursor.length) {
+          warn(`unmatched nodes remain in container (${cursor.length - cursorPos})`)
+        }
+      } finally {
+        cursorParents.pop()
+        // 求值抛错也要恢复游标:游标是模块级单实例,半消费状态会污染
+        // 后续的 hydrate() 调用
+        cursor = savedCursor
+        cursorPos = savedPos
       }
     } finally {
-      cursorParents.pop()
-      // 求值抛错也要恢复游标:游标是模块级单实例,半消费状态会污染
-      // 后续的 hydrate() 调用
-      cursor = savedCursor
-      cursorPos = savedPos
+      endHydrate()
+      strictMode = prevStrict
+      stopSignalRestore()
     }
-  } finally {
-    endHydrate()
-    strictMode = prevStrict
-    stopSignalRestore()
-  }
+  })
   attachDelegationRoot(container)
+  // 根 owner 挂在容器上：重复 hydrate 到同一容器时旧树的 cleanupWatchers
+  // 也能释放其根 owner（disposer 内的 disposeOwner 幂等兜底）。
+  trackCleanup(container, disposeOwner)
   return () => {
     detachDelegationRoot(container)
     // 水合根级清理先于 watcher 拆除（Router dispose 等与节点无关，但保证
@@ -816,5 +871,6 @@ export function hydrate(
       }
     }
     cleanupWatchers(container)
+    disposeOwner()
   }
 }

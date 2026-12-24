@@ -7,7 +7,13 @@ import {
 } from "@kikojs/hmr"
 import { isLazy, realizeLazy, KikoLazy } from "./lazy-node"
 import { reportError } from "./signal"
-import { applyScopeRoots, cleanupWatchers, toNodes } from "./jsx-runtime"
+import {
+  applyScopeRoots,
+  attachOwnerCleanup,
+  cleanupWatchers,
+  runWithOwner,
+  toNodes,
+} from "./jsx-runtime"
 import { isHydrating } from "./hydrate"
 
 /**
@@ -38,6 +44,14 @@ const domAdapters: HmrDomAdapters = {
   },
   defer(run) {
     return new KikoLazy(run)
+  },
+  runWithOwner(run) {
+    return runWithOwner(run)
+  },
+  attachOwner(out, dispose) {
+    // 调用发生在 HMR 实例 owner 退出之后，当前 owner 是包裹它的父组件
+    // owner；空输出（返回 null 的组件）因此挂到父 owner，随树卸载释放。
+    attachOwnerCleanup(out, dispose)
   },
 }
 

@@ -1,5 +1,7 @@
 import { Signal } from "signal-polyfill"
 import { realizeLazy } from "./lazy-node"
+import { createOwner, runInOwner, runWithOwner } from "./owner"
+import type { ComponentOwner } from "./owner"
 import { createWatcher, isSignal, reportError, watchSignal } from "./signal"
 import type { WatchableSignal } from "./signal"
 import { cleanupWatchers, toNodes, trackCleanup, trackWatcher } from "./jsx-runtime"
@@ -95,8 +97,12 @@ export function Show<T>(props: {
     lastCond = truthy
     if (truthy) {
       if (typeof props.children === "function") {
-        const value = (props.children as (item: T) => unknown)(cond as T)
-        branches.swap(toNodes(value), currentRetained)
+        // 函数 children 每次求值建立独立 owner：其中的组件可以返回
+        // null/空数组而仍在可见期间存活，换出时由分支簿记释放。
+        const { value: nodes, dispose } = runWithOwner(() =>
+          toNodes((props.children as (item: T) => unknown)(cond as T)),
+        )
+        branches.swap(nodes, currentRetained, dispose)
         currentRetained = false
       } else {
         if (!truthyNodes) truthyNodes = toNodes(props.children)
@@ -269,12 +275,15 @@ export function ErrorBoundary(props: {
   })
 
   // 静态 fallback 缓存复用;函数 fallback 每次按错误重建,换出时完整清理
-  const mountFallback = (fb: unknown): void => {
+  const mountFallback = (errorValue: unknown): void => {
     if (typeof props.fallback === "function") {
-      branches.swap(toNodes(fb), currentIsFallback)
+      const { value: nodes, dispose } = runWithOwner(() =>
+        toNodes((props.fallback as (error: unknown) => unknown)(errorValue)),
+      )
+      branches.swap(nodes, currentIsFallback, dispose)
       currentIsFallback = false
     } else {
-      if (!fallbackNodes) fallbackNodes = toNodes(fb)
+      if (!fallbackNodes) fallbackNodes = toNodes(props.fallback)
       branches.swap(fallbackNodes, currentIsFallback)
       currentIsFallback = true
     }
@@ -282,15 +291,12 @@ export function ErrorBoundary(props: {
 
   const render = (): void => {
     if (error.get() !== null) {
-      const fb =
-        typeof props.fallback === "function"
-          ? (props.fallback as (e: unknown) => unknown)(error.get())
-          : props.fallback
-      mountFallback(fb)
+      mountFallback(error.get())
       return
     }
     try {
-      branches.swap(toNodes(childrenComputed.get()), currentIsFallback)
+      const { value: nodes, dispose } = runWithOwner(() => toNodes(childrenComputed.get()))
+      branches.swap(nodes, currentIsFallback, dispose)
       currentIsFallback = false
     } catch (e) {
       error.set(e)
@@ -301,11 +307,7 @@ export function ErrorBoundary(props: {
       }
       // Mount fallback synchronously so the DOM never briefly reflects a
       // half-rendered throwing subtree.
-      const fb =
-        typeof props.fallback === "function"
-          ? (props.fallback as (e: unknown) => unknown)(e)
-          : props.fallback
-      mountFallback(fb)
+      mountFallback(e)
     }
   }
 
@@ -398,9 +400,12 @@ export function Suspend(props: { fallback?: unknown; children: unknown }): Docum
   let currentIsFallback = false
   // 代际计数器：每次重渲染 +1，令在途 promise 的迟到结果失效（supersede）
   let seq = 0
+  // 每一代异步 children 的 owner：resolve 后的节点可能由晚到的组件体产出，
+  // 代际 owner 让这些 effect 随挂起边界释放，而不是永久留在信号图里。
+  let activeOwner: ComponentOwner | null = null
 
-  const render = (value: unknown): void => {
-    branches.swap(toNodes(value), currentIsFallback)
+  const render = (value: unknown, dispose?: () => void): void => {
+    branches.swap(toNodes(value), currentIsFallback, dispose)
     currentIsFallback = false
   }
 
@@ -423,12 +428,24 @@ export function Suspend(props: { fallback?: unknown; children: unknown }): Docum
   // fallback,settle 后换入结果;代际 seq 令迟到结果失效(supersede → discard)
   const renderValue = (value: unknown): void => {
     const mySeq = ++seq
-    settleChildren(realizeLazy(value), {
+    activeOwner?.dispose()
+    activeOwner = null
+    const owner = createOwner()
+    let realized: unknown
+    try {
+      realized = runInOwner(owner, () => realizeLazy(value))
+    } catch (err) {
+      owner.dispose()
+      throw err
+    }
+    activeOwner = owner
+    settleChildren(realized, {
       isStale: () => mySeq !== seq,
-      onPending: renderFallback,
-      onResolved: render,
+      onPending: () => runInOwner(owner, renderFallback),
+      // 解析出的内容归本代 owner；换出/宿主清理时释放其中组件体副作用
+      onResolved: resolved => runInOwner(owner, () => render(resolved, owner.dispose)),
       onRejected: handleError,
-      onSuperseded: discard,
+      onSuperseded: resolved => runInOwner(owner, () => discard(resolved)),
     })
   }
 
@@ -442,6 +459,8 @@ export function Suspend(props: { fallback?: unknown; children: unknown }): Docum
 
   trackCleanup(marker, () => {
     seq++ // 使在途 promise 的结果失效
+    activeOwner?.dispose()
+    activeOwner = null
     branches.cleanup()
     fallbackNodes = null
   })
@@ -469,9 +488,16 @@ export function NoSSR(props: { fallback?: unknown; children: unknown }): Documen
   const marker = document.createComment(NOSSR_MARKER)
   frag.appendChild(marker)
   const branches = createBranchManager(marker)
-  const value =
-    typeof props.children === "function" ? (props.children as () => unknown)() : props.children
-  branches.swap(toNodes(value), false)
+  let dispose: (() => void) | undefined
+  let nodes: Node[]
+  if (typeof props.children === "function") {
+    const result = runWithOwner(() => toNodes((props.children as () => unknown)()))
+    nodes = result.value
+    dispose = result.dispose
+  } else {
+    nodes = toNodes(props.children)
+  }
+  branches.swap(nodes, false, dispose)
   trackCleanup(marker, () => branches.cleanup())
   return frag
 }
