@@ -1,5 +1,39 @@
 # @kikojs/dom
 
+## 0.5.0
+
+### Patch Changes
+
+- ### @kikojs/hmr (minor)
+  - **hmr**: derive dom's @kikojs/hmr peer range from the hmr version (b938d4a)
+  - **deps,hmr,signal**: peer signal-polyfill singleton check, drop dom→hmr runtime dep, lazy oxc-parser (5c6ec53)
+  - **dom,router**: add component lifecycle ownership for unmounts (959e7ed)
+  - **hmr**: keep Bun SSE streams alive past Bun.serve idle timeout (bd735be)
+  - **hmr**: cache-control policy for dev-server HTML/JS/CSS assets (0b3fc6f)
+  - **hmr**: add dev cache bypass for GET requests and the HMR endpoint (c9237ef)
+
+  ### @kikojs/dom (patch)
+  - add upgrade notes for breaking changes since last release (2dfbc37)
+  - **dom**: permanently dispose watcher bindings and preserve reused nodes (7e280ed)
+  - **dom**: per-root HydrateContext, scope id alignment, mismatch recovery with onMismatch/recover (965ddaf)
+  - **deps,hmr,signal**: peer signal-polyfill singleton check, drop dom→hmr runtime dep, lazy oxc-parser (5c6ec53)
+  - **dom,router**: add component lifecycle ownership for unmounts (959e7ed)
+  - **dom,router**: align SSR attribute names and router matching (bade871)
+
+  ### @kikojs/router (patch)
+  - add upgrade notes for breaking changes since last release (2dfbc37)
+  - **deps,hmr,signal**: peer signal-polyfill singleton check, drop dom→hmr runtime dep, lazy oxc-parser (5c6ec53)
+  - **dom,router**: add component lifecycle ownership for unmounts (959e7ed)
+  - **dom,router**: align SSR attribute names and router matching (bade871)
+
+  ### @kikojs/signal (patch)
+  - add upgrade notes for breaking changes since last release (2dfbc37)
+  - **deps,hmr,signal**: peer signal-polyfill singleton check, drop dom→hmr runtime dep, lazy oxc-parser (5c6ec53)
+  - **dom,router**: add component lifecycle ownership for unmounts (959e7ed)
+
+- Updated dependencies
+  - @kikojs/hmr@0.3.0
+
 ## 0.4.5
 
 ### Patch Changes
