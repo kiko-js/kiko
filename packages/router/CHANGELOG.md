@@ -1,5 +1,29 @@
 # @kikojs/router
 
+## 0.4.5
+
+### Patch Changes
+
+- ### @kikojs/dom (patch)
+  - **test**: silence happy-dom warnings, capture expected diagnostics, fix Style fragment-root false warning (1d76737)
+  - **dom**: evaluate SSR components lazily in document order to align signal restore (8324d0a)
+  - **test**: make lifecycle tests NODE_ENV-independent and unify test scripts (3ed127d)
+
+  ### @kikojs/hmr (patch)
+  - **test**: silence happy-dom warnings, capture expected diagnostics, fix Style fragment-root false warning (1d76737)
+  - **test**: make lifecycle tests NODE_ENV-independent and unify test scripts (3ed127d)
+
+  ### @kikojs/router (patch)
+  - **test**: silence happy-dom warnings, capture expected diagnostics, fix Style fragment-root false warning (1d76737)
+  - **test**: make lifecycle tests NODE_ENV-independent and unify test scripts (3ed127d)
+
+  ### @kikojs/signal (patch)
+  - **test**: make lifecycle tests NODE_ENV-independent and unify test scripts (3ed127d)
+
+- Updated dependencies
+  - @kikojs/dom@0.5.1
+  - @kikojs/signal@0.1.3
+
 ## 0.4.4
 
 ### Patch Changes

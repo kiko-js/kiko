@@ -1,6 +1,6 @@
 {
   "name": "@kikojs/dom",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/kiko-js/kiko.git"
@@ -52,12 +52,12 @@
     "prepack": "bun ../../scripts/prebuild-deps.ts && bun run build"
   },
   "devDependencies": {
-    "@kikojs/hmr": "^0.3.0",
+    "@kikojs/hmr": "^0.3.1",
     "@types/react": "^19",
     "@types/react-dom": "^19"
   },
   "peerDependencies": {
-    "@kikojs/hmr": "^0.3.0",
+    "@kikojs/hmr": "^0.3.1",
     "react": ">=18",
     "react-dom": ">=18",
     "signal-polyfill": "^0.2.0"

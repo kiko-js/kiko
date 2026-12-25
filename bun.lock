@@ -104,14 +104,14 @@
     },
     "packages/dom": {
       "name": "@kikojs/dom",
-      "version": "0.5.0",
+      "version": "0.5.1",
       "devDependencies": {
-        "@kikojs/hmr": "^0.2.1",
+        "@kikojs/hmr": "^0.3.1",
         "@types/react": "^19",
         "@types/react-dom": "^19",
       },
       "peerDependencies": {
-        "@kikojs/hmr": "^0.2.1",
+        "@kikojs/hmr": "^0.3.1",
         "react": ">=18",
         "react-dom": ">=18",
         "signal-polyfill": "^0.2.0",
@@ -124,7 +124,7 @@
     },
     "packages/hmr": {
       "name": "@kikojs/hmr",
-      "version": "0.3.0",
+      "version": "0.3.1",
       "devDependencies": {
         "@kikojs/dom": "*",
         "oxc-parser": "^0.148.0",
@@ -139,10 +139,10 @@
     },
     "packages/router": {
       "name": "@kikojs/router",
-      "version": "0.4.4",
+      "version": "0.4.5",
       "dependencies": {
-        "@kikojs/dom": "^0.4.4",
-        "@kikojs/signal": "^0.1.1",
+        "@kikojs/dom": "^0.5.1",
+        "@kikojs/signal": "^0.1.3",
       },
       "peerDependencies": {
         "signal-polyfill": "^0.2.0",
@@ -150,7 +150,7 @@
     },
     "packages/signal": {
       "name": "@kikojs/signal",
-      "version": "0.1.2",
+      "version": "0.1.3",
       "peerDependencies": {
         "signal-polyfill": "^0.2.0",
       },
