@@ -7,6 +7,7 @@ import { renderToFragment, ssrRuntime } from "../src/ssr"
 import { setSSRRuntime } from "../src/ssr-mode"
 import { createSignal } from "../src/signal"
 import type { AsyncComponent } from "../src/jsx-runtime"
+import { startSignalCapture, stopSignalCapture, serializeSignals } from "../src/signal-serialize"
 
 beforeAll(async () => {
   await import("./setup")
@@ -244,6 +245,70 @@ describe("renderToFragment — 控制流", () => {
   })
 })
 
+describe("renderToFragment — 惰性组件物化顺序", () => {
+  it("executes child bodies in document order (parent BEFORE child)", async () => {
+    const order: string[] = []
+    const Child: () => Node = () => {
+      order.push("child")
+      return jsx("span", { children: "c" })
+    }
+    const Parent = (props: { children?: unknown }): Node => {
+      order.push("parent")
+      return jsx("button", { children: props.children })
+    }
+    const html = await renderToFragment(() => jsx(Parent, { children: jsx(Child, null) }))
+    expect(html).toBe("<button><span>c</span></button>")
+    // 急切求值下 child 会先于 parent（children 作为 props 参数先算完）
+    expect(order).toEqual(["parent", "child"])
+  })
+
+  it("skips untaken Show branches (component body never runs)", async () => {
+    let ran = false
+    const Heavy = (): Node => {
+      ran = true
+      return jsx("b", { children: "heavy" })
+    }
+    const html = await renderToFragment(() =>
+      Show({ when: false, fallback: "off", children: jsx(Heavy, null) }),
+    )
+    expect(html).toBe("<!--show-->off")
+    expect(ran).toBe(false)
+  })
+
+  it("reused placeholder runs the component body once per render, not across renders", async () => {
+    let runs = 0
+    const Card = (): Node => {
+      runs++
+      return jsx("span", { children: "x" })
+    }
+    const shared = jsx(Card, null)
+    // 同一次渲染里复用同一占位 → 只执行一次
+    const html = await renderToFragment(() =>
+      jsx("div", { children: [shared, jsx("i", { children: shared })] }),
+    )
+    expect(html).toBe("<div><span>x</span><i><span>x</span></i></div>")
+    expect(runs).toBe(1)
+    // 下一次渲染（另一个请求）重新执行，不使用上一次的缓存
+    await renderToFragment(() => jsx("div", { children: shared }))
+    expect(runs).toBe(2)
+  })
+
+  it("a child inside an ignored prop is never executed or captured", async () => {
+    const Child = (): Node => jsx("span", { children: createSignal("hidden") })
+    const Parent = (_props: { ignored?: unknown }): Node =>
+      jsx("button", { children: createSignal("shown") })
+    const p = { ignored: jsx(Child, null) }
+    startSignalCapture()
+    try {
+      const html = await renderToFragment(() => jsx(Parent, p))
+      expect(html).toBe("<button><!---->shown</button>")
+      expect(serializeSignals()).toBe('{"v":1,"s":["shown"]}')
+    } finally {
+      stopSignalCapture()
+    }
+  })
+})
+
 describe("renderToFragment — 异步", () => {
   it("Suspend awaits promise children and renders resolved html", async () => {
     const { promise, resolve } = Promise.withResolvers<Node>()
@@ -307,6 +372,26 @@ describe("renderToFragment — 异步", () => {
       }),
     )
     expect(html).toBe(`<!--suspend--><span>async</span><span>lazy</span><!--/suspend-->`)
+  })
+
+  it("realizes a lazy async component before checking pending so rejection renders fallback", async () => {
+    const reported: unknown[] = []
+    const original = globalThis.reportError
+    // @ts-ignore
+    globalThis.reportError = (e: unknown) => reported.push(e)
+    try {
+      const Bad: AsyncComponent = async () => {
+        throw new Error("boom")
+      }
+      const html = await renderToFragment(() =>
+        Suspend({ fallback: "fallback", children: jsx(Bad, {}) }),
+      )
+      expect(html).toBe("<!--suspend-->fallback<!--/suspend-->")
+      expect(reported.length).toBe(1)
+    } finally {
+      // @ts-ignore
+      globalThis.reportError = original
+    }
   })
 
   it("resolves promises nested inside arrays and elements", async () => {
@@ -480,6 +565,22 @@ describe("NoSSR — 静态页抠洞", () => {
     expect(invoked).toBe(false)
     expect(html).toBe('<!--nossr--><ul><li class="skeleton">骨架屏</li></ul>')
     expect(html).not.toContain("real")
+  })
+
+  it("组件形态 children 也永不执行（SSR 不触发组件体）", async () => {
+    let ran = false
+    const Real = (): Node => {
+      ran = true
+      return jsx("p", { children: "real" })
+    }
+    const html = await renderToFragment(() =>
+      jsx(NoSSR, {
+        fallback: jsx("span", { children: "skel" }),
+        children: jsx(Real, {}),
+      }),
+    )
+    expect(ran).toBe(false)
+    expect(html).toBe("<!--nossr--><span>skel</span>")
   })
 
   it("洞内信号不占捕获槽：state 只有洞外信号", async () => {

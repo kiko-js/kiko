@@ -1,6 +1,7 @@
 import { attachOwnerCleanup, getCurrentOwner, runWithOwner } from "./owner"
 import { trackCleanup } from "./cleanup-registry"
 import type { ComponentOwner } from "./owner"
+import { getSSRRuntime, getSSRRealizeCache } from "./ssr-mode"
 
 /**
  * 惰性 JSX:组件体不再在 JSX 构造点执行,而是返回 `KikoLazy` 占位,在消费点
@@ -134,6 +135,20 @@ export function takePendingOwners(value: unknown): PendingOwner[] {
 }
 
 function realizeOne(value: KikoLazy): unknown {
+  if (getSSRRuntime()) {
+    // SSR 只延迟物化时机（保持与客户端一致的消费/文档序，信号创建顺序
+    // 才能对齐），不引入组件生命周期 owner：SSR 没有可挂载的 DOM 节点，
+    // 组件体里的 effect/onCleanup 在服务端保持既有的无主语义。
+    // 缓存按渲染批次隔离（见 ssr-mode 的 beginSSRRealizeCache）：同一次
+    // 渲染内复用的占位只执行一次组件体；模块级 JSX 占位在每次请求里
+    // 重新执行，才能捕获本次请求的信号快照与请求作用域状态。
+    const cache = getSSRRealizeCache()
+    if (cache?.has(value)) return cache.get(value)
+    let result = value.build()
+    while (isLazy(result)) result = realizeLazy(result)
+    cache?.set(value, result)
+    return result
+  }
   const cached = realized.get(value)
   if (cached !== undefined) return cached
   // 构造点捕获的 owner 优先：同一条 Lazy 可能被控制流反复换入（静态分支

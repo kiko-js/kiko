@@ -12,7 +12,7 @@
  * 遇到异步叶时先输出已缓冲的同步内容、再 await 解析后继续。
  */
 import { extractCssText, isPromiseLike } from "./shared"
-import { useSSRRuntime } from "./ssr-mode"
+import { beginSSRRealizeCache, useSSRRuntime } from "./ssr-mode"
 import type { SSRRuntime } from "./ssr-mode"
 import {
   controlErrorBoundary,
@@ -27,6 +27,7 @@ import {
 } from "./ssr-engine"
 import type { StreamChunk } from "./ssr-engine"
 import { RAW_TEXT_ELEMENTS, VOID_ELEMENTS, guardRawText, serializeAttrs, toRawText } from "./ssr"
+import { KikoLazy } from "./lazy-node"
 import type { AsyncComponent, Component, Props, StyleProps } from "./jsx-runtime"
 
 // ---------------------------------------------------------------------------
@@ -36,12 +37,14 @@ import type { AsyncComponent, Component, Props, StyleProps } from "./jsx-runtime
 function streamJsx(
   tag: string | Component<any> | AsyncComponent<any>,
   props: Props | null,
-): StreamChunk {
+): StreamChunk | KikoLazy {
   const p = props ?? ({} as Props)
 
   if (typeof tag === "function") {
-    const result = tag(p)
-    return streamValue(result)
+    // 与字符串模式和客户端一致：组件 JSX 先返回惰性占位，组件体在
+    // 文档序消费点才执行，保证两端信号创建顺序相同。这里不能立刻
+    // streamValue(占位)，否则 JSX 构造点就会先执行子组件体（急切语义回归）。
+    return new KikoLazy(() => tag(p), tag, p)
   }
 
   if (tag === "style") return streamStyle(p as StyleProps)
@@ -141,6 +144,7 @@ export function renderToStream(
       // 执行，abort 路径对齐这一顺序，否则消费方（HTTP 层）在 abort 后的
       // 后续渲染会拿到残留的流式运行时
       let restoreRuntime: (() => void) | null = null
+      let restoreRealizeCache: (() => void) | null = null
       if (signal) {
         const reason = (): unknown => signal.reason ?? new Error("renderToStream aborted")
         let rejectAbort!: (r: unknown) => void
@@ -152,6 +156,7 @@ export function renderToStream(
         const onAbort = (): void => {
           aborted = true
           restoreRuntime?.()
+          restoreRealizeCache?.()
           try {
             controller.error(reason())
           } catch {
@@ -173,6 +178,7 @@ export function renderToStream(
           if (chunk && !aborted) controller.enqueue(chunk)
         },
       }
+      restoreRealizeCache = beginSSRRealizeCache()
       try {
         // 临时切换为流式运行时,让 JSX 求值构建块树
         restoreRuntime = useSSRRuntime(ssrStreamRuntime)
@@ -185,6 +191,7 @@ export function renderToStream(
           if (!aborted) controller.close()
         } finally {
           restoreRuntime()
+          restoreRealizeCache?.()
         }
       } catch (e) {
         if (!aborted) controller.error(e)

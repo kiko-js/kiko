@@ -11,7 +11,7 @@
  */
 
 export interface SSRRuntime {
-  /** SSR 模式的 jsx：组件返回 string | Promise<string>，元素返回序列化标记 */
+  /** SSR 模式的 jsx：组件返回惰性占位（与客户端一致），元素返回序列化标记 */
   jsx(tag: unknown, props: Record<string, unknown> | null): unknown
   fragment(children: unknown): unknown
   style(props: Record<string, unknown>): unknown
@@ -28,9 +28,25 @@ export interface SSRRuntime {
  */
 interface RuntimeSlot {
   runtime: SSRRuntime | null
+  /**
+   * 当前 SSR 渲染批次的惰性组件物化缓存。客户端用全局 WeakMap 缓存
+   * `KikoLazy` 的物化结果（组件体只执行一次）；SSR 必须按「渲染批次」
+   * 隔离：同一次渲染内复用占位只执行一次组件体，但模块级 JSX 占位不能
+   * 跨请求复用上一次渲染的结果（否则信号捕获会串到别的请求/漏掉新请求）。
+   * null 表示当前不在 SSR 渲染批次内。
+   */
+  realizeCache: WeakMap<object, unknown> | null
 }
 
 type RuntimeScope = () => RuntimeSlot | undefined
+
+/**
+ * 已被 Render 批次释放的物化缓存。并发/重叠渲染（未包 withSSRScope 的
+ * 直接调用）会交错 begin/restore：先结束的批次不能清掉后开始批次的缓存，
+ * 后结束的批次也不能把先结束批次的缓存还原成当前缓存。标记为 inactive
+ * 后 getSSRRealizeCache() 忽略它，模块级 JSX 占位在下一批次重新执行。
+ */
+const inactiveRealizeCaches = new WeakSet<object>()
 
 /**
  * 槽位注册表以 `globalThis[Symbol.for("kiko:ssr")]` 单例存在——与 HMR
@@ -53,7 +69,7 @@ function registry(): SSRModeRegistry {
   const g = globalThis as Record<symbol, unknown>
   let reg = g[KIKO_SSR_MODE] as SSRModeRegistry | undefined
   if (reg === undefined) {
-    reg = { fallback: { runtime: null }, scope: null }
+    reg = { fallback: { runtime: null, realizeCache: null }, scope: null }
     g[KIKO_SSR_MODE] = reg
   }
   return reg
@@ -90,4 +106,29 @@ export function useSSRRuntime(r: SSRRuntime): () => void {
   return () => {
     s.runtime = prev
   }
+}
+
+/**
+ * 开始一次 SSR 渲染批次的惰性组件物化缓存。返回恢复函数；这是唯一的
+ * 「组件体只执行一次」作用域——渲染结束后恢复外层槽位，模块级 JSX 占位
+ * 在下一次渲染/下一个并发请求里重新执行组件体。
+ */
+export function beginSSRRealizeCache(): () => void {
+  const s = slot()
+  const prev = s.realizeCache
+  const cache = new WeakMap<object, unknown>()
+  s.realizeCache = cache
+  let restored = false
+  return () => {
+    if (restored) return
+    restored = true
+    if (s.realizeCache === cache) s.realizeCache = prev
+    else inactiveRealizeCaches.add(cache)
+  }
+}
+
+/** 当前 SSR 渲染批次的惰性组件物化缓存；不在渲染批次内返回 null。 */
+export function getSSRRealizeCache(): WeakMap<object, unknown> | null {
+  const cache = slot().realizeCache
+  return cache !== null && !inactiveRealizeCaches.has(cache) ? cache : null
 }

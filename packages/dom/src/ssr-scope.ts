@@ -15,6 +15,7 @@ import type { SerializeSlot } from "./signal-serialize"
 interface RequestScope {
   runtime: SSRRuntime | null
   serialize: SerializeSlot
+  realizeCache: WeakMap<object, unknown> | null
 }
 
 const als = new AsyncLocalStorage<RequestScope>()
@@ -47,6 +48,9 @@ export function withSSRScope<T>(fn: () => T): T {
     // 嵌套作用域继承外层当前值(如流渲染中途的换入)
     runtime: outer ? outer.runtime : getSSRRuntime(),
     serialize: outer?.serialize ?? freshSerializeState(),
+    // 嵌套作用域继承外层渲染批次的物化缓存；顶层请求尚未进入渲染批次时
+    // 为 null，由 renderToFragment / renderToStream 显式开启。
+    realizeCache: outer?.realizeCache ?? null,
   }
   return als.run(store, fn)
 }

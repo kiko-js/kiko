@@ -8,6 +8,7 @@ import { renderToFragment, ssrRuntime } from "../src/ssr"
 import { setSSRRuntime } from "../src/ssr-mode"
 import { hydrate } from "../src/hydrate"
 import { createSignal } from "../src/signal"
+import { startSignalCapture, stopSignalCapture, serializeSignals } from "../src/signal-serialize"
 import type { Component } from "../src/jsx-runtime"
 
 beforeAll(async () => {
@@ -855,6 +856,50 @@ describe("水合边界", () => {
 })
 
 describe("hydrate — 信号状态恢复", () => {
+  it("restores signals in document order when child JSX is passed as props (button on/off)", async () => {
+    const Child = (): Node => {
+      const on = createSignal("on")
+      return jsx("span", { children: on })
+    }
+    const Parent = (props: { children?: unknown }): Node => {
+      const off = createSignal("off")
+      return jsx("div", {
+        children: [jsx("button", { children: off }), props.children],
+      })
+    }
+    const root = (): unknown => jsx(Parent, { children: jsx(Child, null) })
+
+    const container = document.createElement("div")
+    setSSRRuntime(ssrRuntime)
+    startSignalCapture()
+    let html = ""
+    let state = ""
+    try {
+      html = await renderToFragment(root)
+      state = serializeSignals()
+    } finally {
+      stopSignalCapture()
+      setSSRRuntime(null)
+    }
+    expect(html).toBe(`<div><button><!---->off</button><span><!---->on</span></div>`)
+    expect(state).toBe('{"v":1,"s":["off","on"]}')
+    container.innerHTML = html
+
+    const errors: string[] = []
+    const orig = console.error
+    console.error = (m: unknown) => errors.push(String(m))
+    let dispose: (() => void) | undefined
+    try {
+      dispose = hydrate(root, container, { state })
+    } finally {
+      console.error = orig
+    }
+    // 修复前：SSR 急切求值子组件先占信号槽 → 按钮文本 expected "on", found "off"
+    expect(errors).toEqual([])
+    expect(container.textContent).toBe("offon")
+    dispose?.()
+  })
+
   it("从序列化状态恢复信号初始值后水合", async () => {
     const container = document.createElement("div")
     // 服务端渲染时信号值为 42

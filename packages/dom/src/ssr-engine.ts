@@ -29,6 +29,7 @@ import {
 import { isSignal, reportError } from "./signal"
 import type { WatchableSignal } from "./signal"
 import { isPromiseLike, isTruthy, unwrap } from "./shared"
+import { isLazy, realizeLazy } from "./lazy-node"
 
 // ---------------------------------------------------------------------------
 // 基础序列化原语（字符串模式与流式模式共用）
@@ -91,6 +92,7 @@ function isStreamChunk(value: unknown): value is StreamChunk {
 /** 把任意 SSR 值转换为块树（已 chunk 化的值直接透传） */
 export function streamValue(value: unknown): StreamChunk {
   if (value == null || value === false || value === true) return EMPTY
+  if (isLazy(value)) return streamValue(realizeLazy(value))
   if (isStreamChunk(value)) return value
   if (value instanceof SSRElement) return sync(value.html)
   if (isSignal(value)) {
@@ -199,7 +201,14 @@ export function controlSuspend(
   props: { fallback?: unknown; children: unknown },
   hooks?: ControlFlowHooks,
 ): StreamChunk {
-  const children = unwrap(props.children)
+  // 组件 JSX 现在是惰性占位：先物化当前层（以及数组子项）才能看到真实的
+  // async 组件 promise；否则 pending/reject 检测会漏掉，reject 变成未处理
+  // 的异步块错误而不是渲染 fallback。与客户端 settleChildren 的解包位置一致。
+  let children = unwrap(props.children)
+  if (isLazy(children)) children = realizeLazy(children)
+  if (Array.isArray(children)) {
+    children = children.map(item => (isLazy(item) ? realizeLazy(item) : item))
+  }
 
   // 异步内容 resolve 时按需重新换入模式运行时（见 ControlFlowHooks）
   const resolveAsync = (value: unknown): Promise<StreamChunk[]> =>

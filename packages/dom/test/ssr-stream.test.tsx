@@ -92,6 +92,34 @@ describe("renderToStream — 同步内容", () => {
     expect(html).toBe(`<style nonce="stream-nonce">.a { color: red }</style>`)
   })
 
+  it("executes lazy components in document order and skips untaken branches", async () => {
+    const order: string[] = []
+    const Child = (): Node => {
+      order.push("child")
+      return jsx("span", { children: "c" })
+    }
+    const Parent = (props: { children?: unknown }): Node => {
+      order.push("parent")
+      return jsx("button", { children: props.children })
+    }
+    const stream = renderToStream(() =>
+      jsx("div", {
+        children: [
+          jsx(Parent, { children: jsx(Child, null) }),
+          jsx(Show, {
+            when: false,
+            fallback: "off",
+            children: jsx(Child, null),
+          }),
+        ],
+      }),
+    )
+    const html = (await streamToChunks(stream)).join("")
+    expect(html).toBe("<div><button><span>c</span></button><!--show-->off</div>")
+    // Show 的未取分支不求值：只有父与第一个子组件
+    expect(order).toEqual(["parent", "child"])
+  })
+
   it("omits scoped <Style> in streaming (no global leak) and warns", async () => {
     const warns: string[] = []
     const orig = console.warn

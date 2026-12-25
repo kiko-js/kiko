@@ -1,4 +1,5 @@
 import { SCOPE_MARKER_PREFIX, SCOPE_MARKER_SUFFIX } from "./markers"
+import { KikoLazy, isLazy, realizeLazy } from "./lazy-node"
 import { isSignal } from "./signal"
 import type { WatchableSignal } from "./signal"
 import { createScopeAttr, rewriteScopedCss } from "./style"
@@ -16,6 +17,7 @@ import {
   escapeStyleText,
   streamValue,
 } from "./ssr-engine"
+import { beginSSRRealizeCache } from "./ssr-mode"
 import type { SSRRuntime } from "./ssr-mode"
 import type { AsyncComponent, Component, Props, StyleProps } from "./jsx-runtime"
 
@@ -30,9 +32,11 @@ import type { AsyncComponent, Component, Props, StyleProps } from "./jsx-runtime
  * 该模块只被 `@kikojs/dom/server` 入口引用；客户端 bundle 从不导入它，
  * 因此可被 tree-shake 完全剔除。
  *
- * SSR 模式下 `jsx` 返回 `string | Promise<string>`（children 含 promise 时异步），
- * 组件返回的 Promise 逐层向上传播，入口处整体 await。输出中的注释节点
- * （`<!--show-->`、`<!---->` 等）是水合对齐标记，不影响渲染。
+ * SSR 模式下 `jsx` 对 intrinsic 元素返回 `string | Promise<string>`（children
+ * 含 promise 时异步），对组件返回惰性占位（与客户端一致：组件体在消费点、
+ * 文档序执行，信号创建顺序才能与水合端对齐）。组件返回的 Promise 逐层向
+ * 上传播，入口处整体 await。输出中的注释节点（`<!--show-->`、`<!---->` 等）
+ * 是水合对齐标记，不影响渲染。
  */
 
 /** SSR 渲染值：文本（转义）或已序列化标记（透出），可含 promise */
@@ -52,7 +56,7 @@ export function toSSRString(value: unknown): SSRValue {
 
 // ---------------------------------------------------------------------------
 // scoped <Style>：scope 属性挂在“包含该 style 的元素”上（与客户端 appendChild
-// 时 applyScopeRoots 挂父元素的语义一致）。children 先于父元素求值，且兄弟元素
+// 时 applyScopeRoots 挂父元素的语义一致）。children 在元素序列化时才求值，且兄弟元素
 // 也在父之前序列化，所以序列化顺序队列（pendingScopes）会被兄弟抢先消费——
 // scope 会错误地落到兄弟元素上。改为：ssrStyle 在输出中内嵌唯一标记
 // `<!--kiko-scope:attr-->`，每个元素序列化完 children 后提取自己 children 里的
@@ -134,6 +138,7 @@ export const RAW_TEXT_ELEMENTS = new Set([
 /** @internal exported for ssr-stream */
 export function toRawText(value: unknown): unknown {
   if (value == null || value === false || value === true) return ""
+  if (isLazy(value)) return toRawText(realizeLazy(value))
   if (value instanceof SSRElement) return value.html // 已是序列化标记（如子元素）
   if (isSignal(value)) return toRawText((value as WatchableSignal<unknown>).get())
   if (isPromiseLike(value)) return Promise.resolve(value).then(resolved => toRawText(resolved))
@@ -201,8 +206,11 @@ export function ssrJsx(
   const p = props ?? ({} as Props)
 
   if (typeof tag === "function") {
-    // 客户端类型签名是 Node，SSR 模式下实际为字符串
-    return tag(p) as unknown as SSRValue
+    // 与客户端一致：组件 JSX 返回惰性占位，组件体在消费点（文档序）执行。
+    // 若在此立即求值，子组件会先于父组件创建信号；位置化的信号快照在
+    // 水合端按「父先子后」消费时就会错位（如按钮文本 expected "on"，
+    // found "off"）。返回占位后由 streamValue 在文档序消费点物化。
+    return new KikoLazy(() => tag(p), tag, p) as unknown as SSRValue
   }
 
   if (tag === "style") return ssrStyle(p as StyleProps)
@@ -286,13 +294,18 @@ export const ssrRuntime: SSRRuntime = {
  * `renderToFragment(() => <CardList />)`。
  */
 export async function renderToFragment(component: () => unknown): Promise<string> {
-  const result = await toSSRString(component())
-  const { cleaned, attrs } = extractScopeMarkers(raw(result))
-  if (attrs.length > 0) {
-    console.warn(
-      `[kiko] <Style> at fragment root has no ancestor element to scope; ` +
-        `scoped CSS won't apply. Wrap <Style> in an element or use <Style global>.`,
-    )
+  const restoreRealizeCache = beginSSRRealizeCache()
+  try {
+    const result = await toSSRString(component())
+    const { cleaned, attrs } = extractScopeMarkers(raw(result))
+    if (attrs.length > 0) {
+      console.warn(
+        `[kiko] <Style> at fragment root has no ancestor element to scope; ` +
+          `scoped CSS won't apply. Wrap <Style> in an element or use <Style global>.`,
+      )
+    }
+    return cleaned
+  } finally {
+    restoreRealizeCache()
   }
-  return cleaned
 }
