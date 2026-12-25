@@ -76,6 +76,12 @@ render(
             <strong>不依赖</strong> @kikojs/signal，自包含。
           </li>
         </ul>
+        <p class="note">
+          <code>signal-polyfill</code> 是各包的 peer
+          dependency；同一运行时只能有一份实例（入口加载时 做单例检查，重复副本会抛错）。
+          <code>@kikojs/hmr</code> 是 <code>@kikojs/dom</code> 的可选 peer，仅使用 HMR
+          接线层时需要。
+        </p>
         <p>
           在 <code>tsconfig.json</code> 中配置 JSX 编译目标（也可用文件顶部注释替代）：
         </p>
@@ -315,6 +321,16 @@ render(
           在 @kikojs/signal 中，effect 重跑前与 dispose 时执行 <code>onCleanup</code>：
         </p>
         <CodeBlock src="./assets/snippets/signal-cleanup.ts" lang="ts" />
+        <h3>组件生命周期</h3>
+        <p>
+          组件体里直接创建的 <code>effect</code> / <code>createResource</code> /{" "}
+          <code>onCleanup</code> 归属当前渲染建立的组件 owner：<code>render</code> /{" "}
+          <code>hydrate</code> 卸载、For 条目移除、Show 函数 children 换出、路由切换时一起释放，
+          不需要手动兜底（Show 静态 children 按既有契约在换出期间保留绑定、换回复用，Show 自身
+          dispose 时释放）。模块级或纯 signal 环境创建的副作用仍需自行调用返回的{" "}
+          <code>dispose()</code>。
+        </p>
+        <CodeBlock src="./assets/snippets/dom-lifecycle-owner.tsx" lang="tsx" />
       </section>
 
       <section id="state" class="api-section">
@@ -413,6 +429,9 @@ render(
           </li>
           <li>
             <a href="./hmr.html">@kikojs/hmr API 参考</a> — 独立端点、传输与状态保留
+          </li>
+          <li>
+            <a href="./changelog.html">更新说明</a> — 与上一次发布版本的差异与升级步骤
           </li>
           <li>
             <a href="./examples.html">示例页</a> — 可运行代码与实时 demo

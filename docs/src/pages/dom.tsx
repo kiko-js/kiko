@@ -67,6 +67,13 @@ render(
         <h2>安装与配置</h2>
         <Code lang="shell" code="bun add @kikojs/dom" />
         <p>
+          <code>signal-polyfill</code> 是 <b>peer dependency</b>（安装时由包管理器自动带上），同一
+          运行时只能有一份实例：包入口会用{" "}
+          <code>globalThis[Symbol.for("kiko:signal-polyfill")]</code> 做单例检查，检测到重复副本
+          直接抛错（重复副本会让 watcher / effect 静默失效）。<code>@kikojs/hmr</code> 是{" "}
+          <b>可选 peer</b>，只有使用 <code>@kikojs/dom/hmr</code> 接线层时才需要安装。
+        </p>
+        <p>
           在 <code>tsconfig.json</code> 中设置 JSX 导入源（或使用 <code>@jsxImportSource</code>{" "}
           注释）：
         </p>
@@ -203,6 +210,18 @@ render(
               </td>
             </tr>
             <tr>
+              <td>属性名映射（客户端 / SSR 共用）</td>
+              <td>
+                <code>className</code> → <code>class</code>；<code>ariaLabel</code> 等{" "}
+                <code>aria*</code> → <code>aria-label</code>；HTML IDL 小写属性（
+                <code>tabIndex</code>→ <code>tabindex</code>、<code>maxLength</code> →{" "}
+                <code>maxlength</code>）；
+                <code>xlink*</code> / <code>xml*</code> 走命名空间（<code>xlink:href</code>、
+                <code>xml:lang</code>）；SVG 大小写敏感属性保留规范拼写（<code>viewBox</code>、
+                <code>gradientUnits</code>），其余 camelCase 按 kebab-case 输出。
+              </td>
+            </tr>
+            <tr>
               <td>
                 <code>style</code> 为 <code>string | object</code>
               </td>
@@ -247,7 +266,8 @@ render(
               </td>
               <td>
                 将 JSX 树挂载到 DOM 容器，返回 <code>dispose()</code> 用于卸载并清理所有 watcher
-                和事件监听。
+                和事件监听；<code>dispose()</code> 同时释放组件体里的 <code>effect</code> /{" "}
+                <code>createResource</code> / <code>onCleanup</code>。
               </td>
             </tr>
           </tbody>
@@ -711,6 +731,15 @@ render(<Card ref={node => console.log(node)} />, container)`}
             <strong>多根 / 嵌套：</strong>每个根持有独立 <code>HydrateContext</code>
             （游标、清理登记、严格模式与恢复策略、恢复槽位），顺序水合多个 Islands 互不串扰；
             根内再调用 <code>hydrate()</code> 时不传 <code>state</code> 复用外层恢复窗口。
+          </li>
+          <li>
+            <strong>失配诊断字段：</strong>
+            <code>onMismatch</code> 收到 <code>kind</code>（<code>tag</code> /{" "}
+            <code>node-type</code> / <code>text</code> / <code>marker</code> /{" "}
+            <code>exhausted</code> / <code>extra</code> / <code>unsupported</code>）、{" "}
+            <code>message</code>、<code>path</code>、<code>position</code>（<code>index</code> /{" "}
+            <code>total</code>）、<code>expected</code> / <code>found</code> / <code>node</code>、{" "}
+            <code>recovered</code>、<code>strict</code>；生产环境静默回退时仍会调用，适合上报。
           </li>
         </ul>
         <CodeBlock src="./assets/snippets/dom-hydrate.tsx" lang="tsx" />

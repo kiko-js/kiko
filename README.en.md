@@ -28,6 +28,10 @@ A fine-grained reactive DOM library built on [signal-polyfill](https://github.co
 
 `@kikojs/dom` does **not** depend on `@kikojs/signal` — it carries its own thin signal-polyfill wrapper to stay self-contained.
 
+`signal-polyfill` is a **peer dependency** of every package (auto-installed by `bun add` / `npm install`); only one instance may exist per runtime, and package entries check `globalThis[Symbol.for("kiko:signal-polyfill")]` at load time — a duplicate copy throws immediately (duplicates silently break watcher/effect tracking). `@kikojs/hmr` is an **optional peer** of `@kikojs/dom` (needed only when using the HMR wiring layer), and `oxc-parser` is an optional peer of `@kikojs/hmr` (needed only when `@kikojs/hmr/transform` or the Bun plugin rewrites modules; loaded lazily on first use).
+
+Effects, `createResource` and `onCleanup` created in a component body are owned by that component: they are released when `render` / `hydrate` tears down, a `For` entry is removed, a `Show` function-children branch swaps out, or a route changes (static `Show` children keep their bindings while swapped out and are reused on return). See the [upgrade notes](https://kiko-js.github.io/kiko/changelog.html) for hydrate mismatch policy, dependency changes and other upgrade steps.
+
 ## Quick Start
 
 ```bash
@@ -105,7 +109,7 @@ createServer(toNodeListener(hmr)).listen(3000)
 
 Visit the project site: **https://kiko-js.github.io/kiko/**
 
-The site source lives in `docs/` (static HTML, with `guide.html` / `tutorial.html` / `signal.html` / `dom.html` / `router.html` / `examples.html` / `api.html`), built and deployed to GitHub Pages via GitHub Actions.
+The site source lives in `docs/` (static HTML, with `guide.html` / `tutorial.html` / `signal.html` / `dom.html` / `router.html` / `hmr.html` / `changelog.html` / `examples.html` / `api.html`), built and deployed to GitHub Pages via GitHub Actions. See the [upgrade notes](https://kiko-js.github.io/kiko/changelog.html) for breaking changes and upgrade steps since the last release.
 
 ## Development
 

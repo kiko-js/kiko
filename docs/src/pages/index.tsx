@@ -57,6 +57,11 @@ const DOCS = [
     text: "声明式路由：路由表、Router / Link / Outlet、hooks、守卫、工具函数。",
   },
   {
+    href: "./changelog.html",
+    title: "更新说明",
+    text: "与上一次发布版本相比的破坏性变更、主要新功能与升级步骤。",
+  },
+  {
     href: "./examples.html",
     title: "示例",
     text: "可运行代码与实时 demo：计数器、控制流、htm 模板字符串、React 桥接。",

@@ -28,7 +28,9 @@
 
 `@kikojs/dom` **不依赖** `@kikojs/signal`——它自带一份薄薄的 signal-polyfill 封装，保持自包含。
 
-`signal-polyfill` 是各包的 **peer dependency**（`bun add` / `npm install` 会自动装）；同一运行时里只能有一份实例，包入口加载时会用 `globalThis[Symbol.for("kiko:signal-polyfill")]` 检查，检测到重复副本会直接抛错（重复副本会让 watcher/effect 静默失效）。
+`signal-polyfill` 是各包的 **peer dependency**（`bun add` / `npm install` 会自动装）；同一运行时里只能有一份实例，包入口加载时会用 `globalThis[Symbol.for("kiko:signal-polyfill")]` 检查，检测到重复副本会直接抛错（重复副本会让 watcher/effect 静默失效）。`@kikojs/hmr` 是 `@kikojs/dom` 的**可选 peer**（只有用 HMR 接线层时才需要）；`@kikojs/hmr` 的 `oxc-parser` 也是可选 peer（仅在 `@kikojs/hmr/transform` / Bun 插件做模块改写时需要，首次调用时懒加载）。
+
+组件体内直接创建的 `effect` / `createResource` / `onCleanup` 归属当前组件 owner：`render` / `hydrate` 卸载、For 条目移除、Show 函数 children 换出或路由切换时自动释放（Show 静态 children 换出期间保留绑定、换回复用）。`hydrate()` 的失配策略、依赖模型等升级注意事项见[更新说明](https://kiko-js.github.io/kiko/changelog.html)。
 
 ## 快速开始
 
@@ -107,7 +109,7 @@ createServer(toNodeListener(hmr)).listen(3000)
 
 访问项目官网：**https://kiko-js.github.io/kiko/**
 
-官网源码位于 `docs/`（静态 HTML，含 `guide.html` / `tutorial.html` / `signal.html` / `dom.html` / `router.html` / `examples.html` / `api.html`），由 GitHub Actions 构建并部署到 GitHub Pages。
+官网源码位于 `docs/`（静态 HTML，含 `guide.html` / `tutorial.html` / `signal.html` / `dom.html` / `router.html` / `hmr.html` / `changelog.html` / `examples.html` / `api.html`），由 GitHub Actions 构建并部署到 GitHub Pages。更新说明（与上一次发布版本的破坏性变更、新功能与升级步骤）见 [changelog.html](https://kiko-js.github.io/kiko/changelog.html)。
 
 ## 开发
 

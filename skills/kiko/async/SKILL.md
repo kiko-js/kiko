@@ -39,7 +39,7 @@ user.dispose() // 停止监听与在途请求
 
 - `source` 为 getter，其内读取的信号依赖变化时**自动重新拉取**；`fetcher(source)` 收到当前 source 值。
 - **并发安全**：序号守卫保证旧请求的迟到结果不会覆盖新请求；`source` 抛错进入 `error` 态并结束 loading。
-- **生命周期**：在 effect 内创建时随作用域自动 `dispose`（组件是单次执行，通常需手动管理）；在组件/模块顶层创建需手动 `dispose()`，否则请求与监听泄漏。
+- **生命周期**：在 effect 内创建时随作用域自动 `dispose`；在组件体（含 Show / For / 路由组件等）内直接创建时随组件 owner 自动 `dispose`，组件卸载 / 节点回收（For 条目移除、Show 函数 children 换出）/ 路由切换时释放。模块顶层或纯 signal 环境创建仍需手动 `dispose()`，否则请求与监听泄漏。
 - `dispose()` 幂等，会把 `loading` 复位为 `false`；dispose 后 `refetch()` 不生效。
 
 ## createEmitter：类型化事件总线

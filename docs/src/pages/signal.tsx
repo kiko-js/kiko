@@ -257,6 +257,12 @@ render(
             </tr>
           </tbody>
         </table>
+        <p class="note">
+          <code>onCleanup</code> 的归属顺序：effect 内 → 当前 effect 作用域；否则若处在渲染层建立的
+          组件 owner 内（组件体）→ 随组件卸载 / 节点回收（For 条目移除、Show 函数 children 换出、
+          路由切换）释放；两者都不在则 no-op。Show 静态 children 在换出期间保留绑定、换回复用。
+          <code>computed</code> 求值期间会抑制 owner 登记，避免清理泄漏到外层。
+        </p>
         <CodeBlock src="./assets/snippets/signal-cleanup.ts" lang="ts" />
 
         <h3 id="batch">batch</h3>
@@ -437,7 +443,7 @@ render(
               <td>
                 <code>resource.refetch()</code> / <code>dispose()</code>
               </td>
-              <td>手动重拉；停止监听与在途请求（effect 内创建时自动清理）。</td>
+              <td>手动重拉；停止监听与在途请求（effect 或组件内创建时自动清理）。</td>
             </tr>
           </tbody>
         </table>

@@ -10,6 +10,8 @@ bun add @kikojs/router
 npm install @kikojs/router
 ```
 
+`signal-polyfill` 是 peer dependency，需与 `@kikojs/dom` / `@kikojs/signal` 共享同一份实例；重复副本会让 watcher 静默失效，包入口加载时会直接抛错。
+
 ## 快速开始
 
 路由表通过 `createRouter({ routes })` 的 `routes` 配置声明，`<Outlet />` 负责渲染当前匹配到的路由组件。
@@ -59,6 +61,13 @@ const router = createRouter({
   ],
 })
 ```
+
+### 匹配优先级与可选参数
+
+同一层路由按逐段特异性稳定排序（静态段 > 可选参数 > 必选参数 > 通配），与声明顺序无关：
+`/about` 恒优先于 `/:slug`，`/users/new` 优先于 `/users/:id`，`*` 永远最后；特异性相同时
+保留声明顺序。`/u/:id?` 同时匹配 `/u`、`/u/` 与 `/u/42`，可选段也可以放在路径中间
+（`/a/:x?/b` 匹配 `/a/b` 与 `/a/1/b`）。
 
 ### 类型化导航目标（可选）
 

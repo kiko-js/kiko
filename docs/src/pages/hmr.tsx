@@ -70,6 +70,8 @@ render(
           通用代码与接入入口分开导出。使用打包器插件（<code>@kikojs/hmr/bun</code>）或直接调用
           <code>transformForHmr</code> 时，还需要安装可选 peer <code>oxc-parser</code>（
           <code>bun add -d oxc-parser</code>）；仅用运行时 / 客户端 / 端点时无需安装。
+          <code>signal-polyfill</code> 是必需的 peer dependency，需与其它 <code>@kikojs/*</code>{" "}
+          包共享同一份实例（重复副本会在入口加载时抛错）。
         </p>
         <CodeBlock src="./assets/snippets/hmr-install.sh" lang="shell" />
         <table>
@@ -423,6 +425,15 @@ render(
           配置端点与传输：
         </p>
         <CodeBlock src="./assets/snippets/hmr-client.ts" lang="ts" />
+        <p>
+          <code>connectHmr()</code> 的连接选项：<code>url</code>（默认 <code>/hmr</code>）、
+          <code>transport</code>（<code>"sse"</code> / <code>"ws"</code> / <code>"auto"</code>）、
+          <code>reconnect</code>、<code>minReconnectDelayMs</code> /{" "}
+          <code>maxReconnectDelayMs</code>； 另有 <code>cacheBust</code>（默认按{" "}
+          <code>isDevMode()</code>，开发期每次（重）连给连接 URL 带上时间戳参数，SSE 下的客户端 POST
+          声明 <code>cache: "no-store"</code>）与 <code>stamp</code>
+          （时间戳来源，测试可注入固定值）。
+        </p>
         <div class="note">
           模块胶水仅在没有 bundler HMR（<code>import.meta.hot</code>）时才按{" "}
           <code>import.meta.url</code> 重新导入模块；Bun 自带 HMR 时由 accept

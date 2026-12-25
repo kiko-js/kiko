@@ -115,6 +115,7 @@ const view = <Outlet keepAlive={{ max: 5 }} />
 - History 适配器：`createPathHistory` / `createHashHistory`（客户端专用，读 `window`）、`createMemoryHistory(initialPath)`（无 DOM 依赖）；`mode: "memory"` 为一等模式。传入 `history` 时 `mode` 取自 `history.kind`。
 - `defineRoutes(routes)` 保留字面量类型；`RoutePaths<typeof routes>` 得到导航路径联合，用 `declare module "@kikojs/router"` 合并 `RouterPaths`/`RouteMeta` 获得全库校验与 meta 类型。
 - 路径模式：`:param`、`:param?`、`:param(正则)`、`*`（段级通配存入 `params["*"]`）；嵌套 children 写相对路径。
+- **匹配优先级**：同一层路由按逐段特异性稳定排序（静态段 4 > 可选参数 2 > 必选参数 1 > 通配 0；「路由已结束」记 3），与声明顺序无关；特异性相同保留声明顺序。`/about` 恒优先于 `/:slug`，`/users/new` 优先于 `/users/:id`，`*` 永远最后。`/u/:id?` 匹配 `/u`、`/u/` 与 `/u/42`（可选段可在路径中间）。
 - `scrollBehavior` 配置后接管 `history.scrollRestoration`（引用计数，最后 dispose 时恢复）。
 
 ## SSR 与水合

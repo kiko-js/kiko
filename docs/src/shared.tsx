@@ -18,6 +18,7 @@ export const NAV_LINKS: PageLink[] = [
   { page: "dom", label: "dom" },
   { page: "router", label: "router" },
   { page: "hmr", label: "hmr" },
+  { page: "changelog", label: "更新" },
   { page: "examples", label: "示例" },
 ]
 

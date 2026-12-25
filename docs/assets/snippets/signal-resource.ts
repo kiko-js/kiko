@@ -16,4 +16,4 @@ user.data.get() // 当前数据（加载中为 initial / undefined）
 user.loading.get() // 是否有请求在途
 user.error.get() // 最近一次错误；无错误为 null
 user.refetch() // 手动重新拉取
-user.dispose() // 停止监听与在途请求（effect 内创建时自动清理）
+user.dispose() // 停止监听与在途请求（effect / 组件内创建时自动清理）

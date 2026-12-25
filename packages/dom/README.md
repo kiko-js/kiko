@@ -10,7 +10,7 @@ bun add @kikojs/dom
 npm install @kikojs/dom
 ```
 
-`signal-polyfill` 是 peer dependency，安装 `@kikojs/dom` 时会由包管理器自动带上；同一运行时只能有一份实例（入口加载时用 `globalThis[Symbol.for("kiko:signal-polyfill")]` 做单例检查，重复副本会让 watcher 静默失效，检测到即抛错）。
+`signal-polyfill` 是 peer dependency，安装 `@kikojs/dom` 时会由包管理器自动带上；同一运行时只能有一份实例（入口加载时用 `globalThis[Symbol.for("kiko:signal-polyfill")]` 做单例检查，重复副本会让 watcher 静默失效，检测到即抛错）。`@kikojs/hmr` 是可选 peer，仅在使用 `@kikojs/dom/hmr` 接线层（或 HMR 插件注入的运行时模块）时需要。
 
 ## 配置 JSX
 

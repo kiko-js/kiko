@@ -90,7 +90,7 @@ effect(on([() => a.get(), () => b.get()], prev => console.log(prev), { defer: tr
 
 ## 清理作用域：onCleanup
 
-在 effect 内调用，注册当前作用域的清理函数；在 effect 外（含 `computed` 内）调用是 **no-op**。
+在 effect 内调用，注册当前作用域的清理函数；不在 effect 内时，若处于渲染层建立的**组件 owner**（组件体直接调用）则随组件卸载 / 节点回收（For 条目移除、Show 函数 children 换出、路由切换）执行；两者都不在（纯 signal 顶层、`computed` 内）是 **no-op**（`computed` 求值期间显式抑制 owner 登记）。Show 静态 children 在换出期间保留绑定、换回复用。
 
 ```ts
 effect(() => {

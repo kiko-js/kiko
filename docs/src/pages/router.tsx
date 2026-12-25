@@ -51,6 +51,10 @@ render(
         <h2>安装与导入</h2>
         <Code code={"bun add @kikojs/router"} lang="shell" />
         <CodeBlock src="./assets/snippets/router-install.ts" lang="ts" />
+        <p class="note">
+          <code>signal-polyfill</code> 是 peer dependency，需与 <code>@kikojs/dom</code> /{" "}
+          <code>@kikojs/signal</code> 共享同一份实例；重复副本会在入口加载时直接抛错。
+        </p>
       </section>
 
       <section id="createrouter" class="api-section">
@@ -234,6 +238,18 @@ render(
           <a href="#createrouter">RouterOptions.routes</a>。kiko 只提供配置式路由——
           路由表是纯数据，便于测试、代码分割与未来的自动化路由（如文件路由）生成。
         </p>
+        <p>
+          <b>匹配优先级：</b>同一层路由按逐段特异性排序，与声明顺序无关——静态段 &gt; 可选参数 &gt;
+          必选参数 &gt; 通配（<code>*</code>），特异性相同时保留声明顺序。因此 <code>/about</code>{" "}
+          恒优先于 <code>/:slug</code>，<code>/users/new</code> 优先于 <code>/users/:id</code>，
+          <code>*</code> 永远最后作为 404 兜底。
+        </p>
+        <p>
+          <b>可选参数：</b>
+          <code>/u/:id?</code> 同时匹配 <code>/u</code>、<code>/u/</code> 与 <code>/u/42</code>；
+          可选段也可出现在路径中间（<code>/a/:x?/b</code> 匹配 <code>/a/b</code> 与{" "}
+          <code>/a/1/b</code>）。嵌套子路由在每一层各自按同样规则排序。
+        </p>
 
         <h3 id="link">Link</h3>
         <table>
@@ -365,6 +381,11 @@ render(
           路由组件里请用 hooks 的响应式访问器（放进 <code>computed</code> / effect / signal
           绑定），不要依赖一次性 props 快照——props.params / props.query 只在首次渲染时定格。
         </div>
+        <p>
+          路由组件体里直接创建的 <code>effect</code> / <code>createResource</code> /{" "}
+          <code>onCleanup</code> 归属当前路由分支持有的组件 owner：路由切走时释放，开启{" "}
+          <code>keepAlive</code> 时随离屏条目保留，LRU 淘汰或 <code>Outlet</code> 卸载时释放。
+        </p>
         <CodeBlock src="./assets/snippets/router-keepalive.tsx" lang="tsx" />
 
         <h3 id="navigate">Navigate</h3>

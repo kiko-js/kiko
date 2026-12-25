@@ -13,6 +13,7 @@ docs/
 ├── dom.html        @kikojs/dom API 参考
 ├── router.html     @kikojs/router API 参考
 ├── hmr.html        @kikojs/hmr API 参考（独立端点 / 传输 / 状态保留）
+├── changelog.html  更新说明：与上一次发布版本相比的破坏性变更 / 新功能 / 升级步骤
 ├── examples.html   示例：实时 demo + 代码 + 本地示例项目
 ├── api.html        旧链接重定向（→ guide.html）
 ├── build.ts        构建脚本（bun run docs/build.ts）

@@ -115,6 +115,8 @@ client.close()
 
 宿主可在模块脚本前设 `globalThis.__KIKO_HMR__ = { url: "/hmr", transport: "ws" }` 配置端点与传输。协议为带 `type` 的 JSON：服务端 → `connected`/`update`/`reload`/`ping`，客户端 → `hello`/`pong`（SSE 单向，客户端消息自动走 POST）。
 
+开发期缓存击穿：`connectHmr()` 的 SSE / WebSocket GET 默认按 `isDevMode()` 每次（重）连带 `?kiko-dev=<时间戳>`，SSE 下的客户端 POST 声明 `cache: "no-store"`，可用 `cacheBust: false` 关闭、`stamp` 注入测试时钟。根入口还导出 `devFetch` / `withNoCache` / `withDevCache` / `devCacheKind` / `devCacheHeaders` / `cacheBustUrl` / `noCacheHeaders` / `isDevMode`：开发模式 GET 追加时间戳 param 并 `no-store`，开发服务器 HTML `no-store`、未 hash 的 JS/CSS 回源校验、内容 hash 资源 `immutable`；生产（`NODE_ENV=production`）一律透传。HMR 端点（SSE / POST / 预检 / 405 / 400）以及 Bun/Node 适配器的错误响应也统一禁用缓存。
+
 ## 模块改写与状态保留
 
 `transformForHmr(path, source, moduleId, { bundler })` 基于 `oxc-parser` AST span 做文本拼接（`oxc-parser` 是可选 peer，首次调用时同步懒加载；未安装会报错并提示 `bun add -d oxc-parser`）：
