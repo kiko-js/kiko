@@ -9,7 +9,7 @@ Changesets are **automatically generated** from conventional commits. The `bun r
 1. Scans commits since the last release tag
 2. Parses [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `refactor:`, etc.)
 3. Maps changed files to packages (`packages/signal` → `@kikojs/signal`, etc.)
-4. Determines bump level (`feat` → minor, `fix` → patch, `BREAKING CHANGE` → major)
+4. Determines bump level (`feat` → minor, `fix` → patch; `BREAKING CHANGE` is clamped to minor while packages are 0.x)
 5. Generates a `.changeset/auto-*.md` file
 
 ### Commit message format
@@ -27,7 +27,13 @@ Types:
 - `feat` → minor bump
 - `fix` → patch bump
 - `refactor`, `perf`, `docs`, `style`, `test`, `chore`, `ci`, `build` → patch bump
-- `BREAKING CHANGE` in body or `!` after type → major bump
+- `BREAKING CHANGE` in body or `!` after type → minor bump (v0 policy; major once 1.x)
+
+`bun run version-packages` wraps `changeset version` to enforce the same
+policy on changesets' own peer-dependency rule: changesets promotes a
+dependent to major when a peer leaves range, which for 0.x peers (e.g.
+`@kikojs/dom`'s `@kikojs/hmr` peer) would jump it to 1.0.0. The wrapper
+clamps any 0.x major release to minor before applying the plan.
 
 ## Releasing
 
