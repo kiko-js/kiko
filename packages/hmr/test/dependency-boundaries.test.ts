@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs"
 
 interface Manifest {
   name?: string
+  version?: string
   dependencies?: Record<string, string>
   devDependencies?: Record<string, string>
   peerDependencies?: Record<string, string>
@@ -27,10 +28,15 @@ describe("dependency boundaries", () => {
 
   it("keeps @kikojs/dom's HMR wiring optional", () => {
     const dom = pkg("dom")
+    const { version } = pkg("hmr")
+    if (!version) throw new Error("@kikojs/hmr package.json is missing version")
+    // Derive the range from the workspace version: release bumps @kikojs/hmr
+    // and this peer/dev range together, so a hardcoded caret range goes stale.
+    const hmrRange = `^${version}`
     expect(dom.dependencies?.["@kikojs/hmr"]).toBeUndefined()
-    expect(dom.peerDependencies?.["@kikojs/hmr"]).toBe("^0.2.1")
+    expect(dom.peerDependencies?.["@kikojs/hmr"]).toBe(hmrRange)
     expect(dom.peerDependenciesMeta?.["@kikojs/hmr"]?.optional).toBe(true)
-    expect(dom.devDependencies?.["@kikojs/hmr"]).toBe("^0.2.1")
+    expect(dom.devDependencies?.["@kikojs/hmr"]).toBe(hmrRange)
   })
 
   it("keeps oxc-parser optional for @kikojs/hmr", () => {
