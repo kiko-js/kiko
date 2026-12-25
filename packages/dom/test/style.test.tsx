@@ -4,6 +4,7 @@ import { Style } from "../src/jsx-runtime"
 import { render } from "../src/render"
 import { Show, For } from "../src/flow"
 import { createSignal } from "../src/signal"
+import { captureConsoleWarn } from "./console-capture"
 
 beforeAll(async () => {
   await import("./setup")
@@ -158,14 +159,19 @@ describe("Style — constructable stylesheets", () => {
 
   it("re-adopts the sheet when Show remounts the subtree", async () => {
     const show = createSignal(true)
-    const el = (
-      <div>
-        <Show when={show}>
-          <Style>{`.item { color: red }`}</Style>
-        </Show>
-        <p class="item">x</p>
-      </div>
-    ) as HTMLElement
+    const { value: el, warnings } = captureConsoleWarn(
+      () =>
+        (
+          <div>
+            <Show when={show}>
+              <Style>{`.item { color: red }`}</Style>
+            </Show>
+            <p class="item">x</p>
+          </div>
+        ) as HTMLElement,
+    )
+    // The Show branch is a temporary fragment, not a fragment root: no warning.
+    expect(warnings).toEqual([])
     const first = scopeAttrIn(adoptedRules()[0]!)
     expect(el.hasAttribute(first)).toBe(true)
     show.set(false)

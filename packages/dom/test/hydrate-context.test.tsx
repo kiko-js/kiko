@@ -8,6 +8,7 @@ import { hydrate, isHydrating, onHydrateCleanup } from "../src/hydrate"
 import { createScopeAttr, reserveScopeIds } from "../src/style"
 import { createSignal } from "../src/signal"
 import type { HydrateMismatch } from "../src/hydrate"
+import { captureConsoleError } from "./console-capture"
 
 beforeAll(async () => {
   await import("./setup")
@@ -245,11 +246,14 @@ describe("失配恢复与 onMismatch", () => {
     const container = document.createElement("div")
     container.innerHTML = "<div>stale</div>"
     const seen: HydrateMismatch[] = []
-    const dispose = hydrate(() => jsx("span", { children: "fresh" }), container, {
-      recover: "client",
-      onMismatch: m => seen.push(m),
-    })
+    const { value: dispose, errors } = captureConsoleError(() =>
+      hydrate(() => jsx("span", { children: "fresh" }), container, {
+        recover: "client",
+        onMismatch: m => seen.push(m),
+      }),
+    )
     expect(container.innerHTML).toBe("<span>fresh</span>")
+    expect(errors.some(e => e.startsWith("[kiko hydrate] tag mismatch"))).toBe(true)
     expect(seen.length).toBe(1)
     const m = seen[0]!
     expect(m.kind).toBe("tag")
@@ -266,8 +270,11 @@ describe("失配恢复与 onMismatch", () => {
   it("recover: true 等价于 'client'", () => {
     const container = document.createElement("div")
     container.innerHTML = "<div>stale</div>"
-    const dispose = hydrate(() => jsx("b", { children: "fresh" }), container, { recover: true })
+    const { value: dispose, errors } = captureConsoleError(() =>
+      hydrate(() => jsx("b", { children: "fresh" }), container, { recover: true }),
+    )
     expect(container.innerHTML).toBe("<b>fresh</b>")
+    expect(errors.some(e => e.startsWith("[kiko hydrate] tag mismatch"))).toBe(true)
     dispose()
   })
 
@@ -275,11 +282,15 @@ describe("失配恢复与 onMismatch", () => {
     const container = document.createElement("div")
     container.innerHTML = "<p>5</p><b>extra</b>"
     const seen: HydrateMismatch[] = []
-    const dispose = hydrate(() => jsx("p", { children: 6 }), container, {
-      recover: "client",
-      onMismatch: m => seen.push(m),
-    })
+    const { value: dispose, errors } = captureConsoleError(() =>
+      hydrate(() => jsx("p", { children: 6 }), container, {
+        recover: "client",
+        onMismatch: m => seen.push(m),
+      }),
+    )
     expect(container.innerHTML).toBe("<p>6</p>")
+    expect(errors.some(e => e.startsWith("[kiko hydrate] text mismatch"))).toBe(true)
+    expect(errors.some(e => e.startsWith("[kiko hydrate] unmatched nodes remain"))).toBe(true)
     expect(seen.map(m => m.kind)).toEqual(["text", "extra"])
     const [text, extra] = seen
     expect(text!.expected).toBe("6")
@@ -295,15 +306,14 @@ describe("失配恢复与 onMismatch", () => {
     const container = document.createElement("div")
     container.innerHTML = "<div><span>a</span><i>stale</i></div>"
     const seen: HydrateMismatch[] = []
-    const dispose = hydrate(
-      () => jsx("div", { children: jsx("span", { children: "a" }) }),
-      container,
-      {
+    const { value: dispose, errors } = captureConsoleError(() =>
+      hydrate(() => jsx("div", { children: jsx("span", { children: "a" }) }), container, {
         recover: "client",
         onMismatch: m => seen.push(m),
-      },
+      }),
     )
     expect(container.innerHTML).toBe("<div><span>a</span></div>")
+    expect(errors.some(e => e.startsWith("[kiko hydrate] unmatched children remain"))).toBe(true)
     expect(seen.length).toBe(1)
     expect(seen[0]!.kind).toBe("extra")
     expect(seen[0]!.path).toBe("div")
@@ -316,16 +326,19 @@ describe("失配恢复与 onMismatch", () => {
     container.innerHTML = "<b>stale</b>"
     const show = createSignal(true)
     const seen: HydrateMismatch[] = []
-    const dispose = hydrate(
-      () =>
-        Show({
-          when: show,
-          fallback: "off",
-          children: jsx("b", { children: "on" }),
-        }),
-      container,
-      { recover: "client", onMismatch: m => seen.push(m) },
+    const { value: dispose, errors } = captureConsoleError(() =>
+      hydrate(
+        () =>
+          Show({
+            when: show,
+            fallback: "off",
+            children: jsx("b", { children: "on" }),
+          }),
+        container,
+        { recover: "client", onMismatch: m => seen.push(m) },
+      ),
     )
+    expect(errors.some(e => e.includes("expected show marker"))).toBe(true)
     expect(seen.length).toBe(1)
     expect(seen[0]!.kind).toBe("marker")
     expect(seen[0]!.recovered).toBe(true)
@@ -340,16 +353,19 @@ describe("失配恢复与 onMismatch", () => {
   it("recover: 'client' 在 marker 缺失且游标耗尽时追加控制流", () => {
     const container = document.createElement("div")
     const seen: HydrateMismatch[] = []
-    const dispose = hydrate(
-      () =>
-        Show({
-          when: true,
-          fallback: "off",
-          children: jsx("b", { children: "on" }),
-        }),
-      container,
-      { recover: "client", onMismatch: m => seen.push(m) },
+    const { value: dispose, errors } = captureConsoleError(() =>
+      hydrate(
+        () =>
+          Show({
+            when: true,
+            fallback: "off",
+            children: jsx("b", { children: "on" }),
+          }),
+        container,
+        { recover: "client", onMismatch: m => seen.push(m) },
+      ),
     )
+    expect(errors.some(e => e.includes("expected show marker"))).toBe(true)
     expect(seen[0]!.kind).toBe("marker")
     expect(seen[0]!.position).toBeNull()
     expect(container.innerHTML).toBe("<!--show--><b>on</b>")
@@ -361,11 +377,13 @@ describe("失配恢复与 onMismatch", () => {
     container.innerHTML = "<p><b>stale</b><i>tail</i></p>"
     const count = createSignal(7)
     const seen: HydrateMismatch[] = []
-    const dispose = hydrate(
-      () => jsx("p", { children: [jsx("b", { children: "stale" }), count] }),
-      container,
-      { recover: "client", onMismatch: m => seen.push(m) },
+    const { value: dispose, errors } = captureConsoleError(() =>
+      hydrate(() => jsx("p", { children: [jsx("b", { children: "stale" }), count] }), container, {
+        recover: "client",
+        onMismatch: m => seen.push(m),
+      }),
     )
+    expect(errors.some(e => e.includes("expected signal marker comment"))).toBe(true)
     // 信号子节点期待 <!----> 标记：错位节点被替换为锚点 + 客户端当前值
     expect(container.querySelector("p")!.innerHTML).toBe("<b>stale</b><!---->7")
     expect(seen.length).toBe(1)

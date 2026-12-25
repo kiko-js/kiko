@@ -10,6 +10,7 @@ import { hydrate } from "../src/hydrate"
 import { createSignal } from "../src/signal"
 import { startSignalCapture, stopSignalCapture, serializeSignals } from "../src/signal-serialize"
 import type { Component } from "../src/jsx-runtime"
+import { captureConsoleErrorAsync } from "./console-capture"
 
 beforeAll(async () => {
   await import("./setup")
@@ -180,18 +181,22 @@ describe("hydrate", () => {
     // 复刻：ref 在水合期把信号同步成新值，之后 Show 仍必须随信号切换。
     const container = document.createElement("div")
     const on = createSignal(false)
-    const dispose = await ssrThenHydrate(
-      () =>
-        jsx("button", {
-          ref: () => on.set(true),
-          children: Show({
-            when: on,
-            fallback: "off",
-            children: "on",
+    const { value: dispose, errors } = await captureConsoleErrorAsync(() =>
+      ssrThenHydrate(
+        () =>
+          jsx("button", {
+            ref: () => on.set(true),
+            children: Show({
+              when: on,
+              fallback: "off",
+              children: "on",
+            }),
           }),
-        }),
-      container,
+        container,
+      ),
     )
+    // SSR 渲染时 on=false，水合期 ref 改为 true → 文本失配后以客户端为准
+    expect(errors.some(e => e.includes('text mismatch: expected "on", found "off"'))).toBe(true)
     expect(container.textContent).toBe("on")
     on.set(false)
     await flush()

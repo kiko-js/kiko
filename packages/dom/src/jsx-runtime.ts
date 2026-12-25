@@ -166,7 +166,16 @@ export function applyScopeRoots(child: Node, parent: Node): void {
   }
   const attr = scopeAttrOf(child)
   if (attr === null || parent.nodeType !== Node.ELEMENT_NODE) {
-    if (attr !== null && parent.nodeType !== Node.ELEMENT_NODE) {
+    // A plain DocumentFragment is a temporary container (control-flow
+    // branches, Style's fallback fragment) that is later inserted into an
+    // element; the scope attribute is applied when that final insertion calls
+    // applyScopeRoots again. Only warn for real roots with no ancestor element
+    // (Document / ShadowRoot) so Show/For remounts don't emit false warnings.
+    // A ShadowRoot is a DocumentFragment with a `host`, but it IS a final
+    // scope root (has no ancestor element), so keep warning for it.
+    const isTemporaryFragment =
+      parent.nodeType === Node.DOCUMENT_FRAGMENT_NODE && !("host" in parent)
+    if (attr !== null && parent.nodeType !== Node.ELEMENT_NODE && !isTemporaryFragment) {
       console.warn(
         `[kiko] <Style> at fragment root has no ancestor element to scope; ` +
           `scoped CSS won't apply. Wrap <Style> in an element or use <Style global>.`,

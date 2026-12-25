@@ -5,6 +5,9 @@ const window = new Window({
     // happy-dom v20+ disables JS evaluation by default for security.
     // Enable it for tests (no untrusted code is executed).
     enableJavaScriptEvaluation: true,
+    // Test code is trusted, so silence happy-dom's insecure-environment warning
+    // that would otherwise be printed for every Window created by a test file.
+    suppressInsecureJavaScriptEnvironmentWarning: true,
   },
 })
 // @ts-ignore

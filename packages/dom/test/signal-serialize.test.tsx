@@ -16,6 +16,7 @@ import {
   isRestoring,
 } from "../src/signal-serialize"
 import { createSignal } from "../src/signal"
+import { captureConsoleError } from "./console-capture"
 beforeAll(async () => {
   await import("./setup")
   setSSRRuntime(ssrRuntime)
@@ -98,7 +99,9 @@ describe("信号序列化 — 恢复", () => {
     const a = createSignal(0)
     const b = createSignal("default")
     const c = createSignal("extra") // 超出序列化长度，用原初始值
-    stopSignalRestore()
+    // 客户端多建了一个信号，停止恢复时必须报告数量失配（测试捕获，避免污染输出）
+    const errors = captureConsoleError(() => stopSignalRestore()).errors
+    expect(errors.some(e => e.includes("server serialized 2 signals, client created 3"))).toBe(true)
     expect(a.get()).toBe(42)
     expect(b.get()).toBe("restored")
     expect(c.get()).toBe("extra")
@@ -368,7 +371,9 @@ describe("信号序列化 — 加固回归（#2 重入 / #5 有损补全 / #1 �
     restoreSignals({ v: 1, s: ["2026-01-01", "ok"] })
     expect(createSignal<unknown>(new Date(0)).get()).toBe("2026-01-01")
     createSignal("")
-    stopSignalRestore()
+    // 服务端字符串顶替客户端 Date → 停止恢复时报告类型指纹错位
+    const errors = captureConsoleError(() => stopSignalRestore()).errors
+    expect(errors.some(e => e.includes("signal state type mismatch"))).toBe(true)
   })
 
   it("codec encode 使类型化值不被标记;decode 在客户端还原类型", () => {
