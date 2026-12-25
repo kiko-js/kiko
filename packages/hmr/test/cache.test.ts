@@ -190,7 +190,7 @@ describe("withDevCache (dev static assets)", () => {
     expect(devCacheKind(html(), { url: "/" })).toBe("no-store")
     // 即使文件名像 hash，HTML 也不长缓存。
     expect(devCacheKind(html(), { url: "/index-9f8e7d6c.html" })).toBe("no-store")
-    const response = withDevCache(html(), { url: "/" })
+    const response = withDevCache(html(), { url: "/", dev: true })
     expect(response.headers.get("cache-control")).toContain("no-store")
     expect(response.headers.get("pragma")).toBe("no-cache")
   })
@@ -201,7 +201,7 @@ describe("withDevCache (dev static assets)", () => {
     expect(devCacheKind(js(), { url: "/node_modules/lit/index.js" })).toBe("revalidate")
     // 普通连字符命名不会被误判成内容 hash。
     expect(devCacheKind(js(), { url: "/src/my-component.js" })).toBe("revalidate")
-    const response = withDevCache(js(), { url: "/src/app.tsx" })
+    const response = withDevCache(js(), { url: "/src/app.tsx", dev: true })
     expect(response.headers.get("cache-control")).toBe("no-cache, must-revalidate, max-age=0")
   })
 
@@ -209,7 +209,7 @@ describe("withDevCache (dev static assets)", () => {
     expect(devCacheKind(js(), { url: "/_bun/client/index-00000000111d3582.js" })).toBe("immutable")
     expect(devCacheKind(css(), { url: "/vendor.a1b2c3d4e5.css" })).toBe("immutable")
     expect(devCacheKind(js(), { url: "/app-9f8e7d6c.js?x=1" })).toBe("immutable")
-    const response = withDevCache(js(), { url: "/app-9f8e7d6c.js" })
+    const response = withDevCache(js(), { url: "/app-9f8e7d6c.js", dev: true })
     expect(response.headers.get("cache-control")).toBe("public, max-age=31536000, immutable")
     // immutable 不该继承 no-cache 时代的 pragma / expires。
     expect(response.headers.get("pragma")).toBeNull()
@@ -236,7 +236,7 @@ describe("withDevCache (dev static assets)", () => {
         expires: "Wed, 21 Oct 2030 07:28:00 GMT",
       },
     })
-    const response = withDevCache(stale, { url: "/src/app.js" })
+    const response = withDevCache(stale, { url: "/src/app.js", dev: true })
     expect(response.headers.get("cache-control")).toBe("no-cache, must-revalidate, max-age=0")
     expect(response.headers.get("expires")).toBe("0")
     expect(response.headers.get("content-type")).toBe("text/javascript")

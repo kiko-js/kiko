@@ -46,8 +46,9 @@
   },
   "scripts": {
     "build": "bun build.ts",
+    "test": "bun test --isolate",
     "demo": "bun run examples/demo.tsx",
-    "prepublishOnly": "bun ../../scripts/check-publish.ts && bun ../../scripts/prebuild-deps.ts && bun run build && bun test",
+    "prepublishOnly": "bun ../../scripts/check-publish.ts && bun ../../scripts/prebuild-deps.ts && bun run build && bun run test",
     "prepack": "bun ../../scripts/prebuild-deps.ts && bun run build"
   },
   "devDependencies": {

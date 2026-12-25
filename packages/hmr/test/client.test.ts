@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from "bun:test"
+import { describe, it, expect, beforeEach, afterEach } from "bun:test"
 import {
   connectHmr,
   ensureHmrClient,
@@ -72,14 +72,24 @@ class FakeWebSocket implements HmrWebSocketLike {
   }
 }
 
+const realNodeEnv = process.env.NODE_ENV
+
 function tick(ms = 5): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
 beforeEach(() => {
+  // 这些用例断言开发默认行为；固定环境，避免外部 NODE_ENV=production
+  // 改变 isDevMode() 的默认值导致用例失败。
+  process.env.NODE_ENV = "test"
   FakeEventSource.instances = []
   FakeWebSocket.instances = []
   resetHmrClient()
+})
+
+afterEach(() => {
+  if (realNodeEnv === undefined) delete process.env.NODE_ENV
+  else process.env.NODE_ENV = realNodeEnv
 })
 
 describe("connectHmr", () => {

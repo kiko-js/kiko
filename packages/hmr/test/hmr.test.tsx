@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll } from "bun:test"
+import { describe, it, expect, beforeAll, afterAll } from "bun:test"
 // 接线后的运行时（`@kikojs/dom/hmr` 把 DOM 适配器注入 `@kikojs/hmr` 并安装）；
 // 刻意走包名导入，覆盖发布后的真实解析路径（dist 接线 + 单例共享）。
 import { installHmr } from "@kikojs/dom/hmr"
@@ -9,9 +9,19 @@ import { render } from "@kikojs/dom"
 import { jsx } from "@kikojs/dom/jsx-runtime"
 import { Signal } from "signal-polyfill"
 
+const realNodeEnv = process.env.NODE_ENV
+
 beforeAll(async () => {
+  // HMR 钩子只在非 production 下启用（生产构建会把整段 DCE 掉），
+  // 这些用例验证的是开发期行为，固定环境避免外部 NODE_ENV 干扰。
+  process.env.NODE_ENV = "test"
   await import("./setup")
   installHmr()
+})
+
+afterAll(() => {
+  if (realNodeEnv === undefined) delete process.env.NODE_ENV
+  else process.env.NODE_ENV = realNodeEnv
 })
 
 function flushMicro(): Promise<void> {

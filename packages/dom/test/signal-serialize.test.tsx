@@ -25,14 +25,18 @@ beforeAll(async () => {
  * 调试开关由服务端 `NODE_ENV` 驱动（isDevMode）。测试需在"开发模式"下验证
  * 无损 gate / `l` 标记产出，因此临时把 NODE_ENV 置为 development，结束还原。
  */
-function withDevMode(run: () => void): void {
+function withNodeEnv(value: string, run: () => void): void {
   const prev = process.env.NODE_ENV
   try {
-    process.env.NODE_ENV = "development"
+    process.env.NODE_ENV = value
     run()
   } finally {
     process.env.NODE_ENV = prev
   }
+}
+
+function withDevMode(run: () => void): void {
+  withNodeEnv("development", run)
 }
 
 describe("信号序列化 — 捕获与序列化", () => {
@@ -251,25 +255,27 @@ describe("信号序列化 — envelope 与安全", () => {
   })
 
   it("非调试模式（非开发 env）:默认只做纯 JSON,不校验不标记不报错", () => {
-    startSignalCapture()
-    createSignal(new Date(0))
-    createSignal(undefined)
-    createSignal({ a: 1 })
-    const errors: string[] = []
-    const orig = console.error
-    console.error = (m: unknown) => errors.push(String(m))
-    let payload: { l?: number[]; s: unknown[] }
-    try {
-      payload = JSON.parse(serializeSignals()) as { l?: number[]; s: unknown[] }
-    } finally {
-      console.error = orig
-      stopSignalCapture()
-    }
-    // 无 l 标记、无报错;Date 降级为 ISO 字符串、undefined → null
-    expect(payload.l).toBeUndefined()
-    expect(errors).toHaveLength(0)
-    expect(payload.s[0]).toBe("1970-01-01T00:00:00.000Z")
-    expect(payload.s[1]).toBeNull()
+    withNodeEnv("test", () => {
+      startSignalCapture()
+      createSignal(new Date(0))
+      createSignal(undefined)
+      createSignal({ a: 1 })
+      const errors: string[] = []
+      const orig = console.error
+      console.error = (m: unknown) => errors.push(String(m))
+      let payload: { l?: number[]; s: unknown[] }
+      try {
+        payload = JSON.parse(serializeSignals()) as { l?: number[]; s: unknown[] }
+      } finally {
+        console.error = orig
+        stopSignalCapture()
+      }
+      // 无 l 标记、无报错;Date 降级为 ISO 字符串、undefined → null
+      expect(payload.l).toBeUndefined()
+      expect(errors).toHaveLength(0)
+      expect(payload.s[0]).toBe("1970-01-01T00:00:00.000Z")
+      expect(payload.s[1]).toBeNull()
+    })
   })
 })
 

@@ -47,8 +47,8 @@
   },
   "scripts": {
     "build": "bun build.ts",
-    "test": "bun test",
-    "prepublishOnly": "bun ../../scripts/check-publish.ts && bun ../../scripts/prebuild-deps.ts && bun run build && bun test",
+    "test": "bun test --isolate",
+    "prepublishOnly": "bun ../../scripts/check-publish.ts && bun ../../scripts/prebuild-deps.ts && bun run build && bun run test",
     "prepack": "bun ../../scripts/prebuild-deps.ts && bun run build"
   },
   "devDependencies": {

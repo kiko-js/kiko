@@ -368,7 +368,13 @@ describe("hydrate", () => {
     try {
       // SSR: <b>42</b>;客户端渲染 <b>43</b> → b 内文本错位
       container.innerHTML = "<div><b>42</b></div>"
-      const dispose = hydrate(() => jsx("div", { children: jsx("b", { children: 43 }) }), container)
+      const dispose = hydrate(
+        () => jsx("div", { children: jsx("b", { children: 43 }) }),
+        container,
+        {
+          recover: "warn",
+        },
+      )
       dispose()
     } finally {
       console.error = orig
@@ -836,7 +842,7 @@ describe("水合边界", () => {
     const errors: string[] = []
     const orig = console.error
     console.error = (m: unknown) => errors.push(String(m))
-    const dispose = hydrate(() => jsx("p", { children: client }), container)
+    const dispose = hydrate(() => jsx("p", { children: client }), container, { recover: "warn" })
     console.error = orig
     expect(errors.some(e => e.startsWith("[kiko hydrate] text mismatch"))).toBe(true)
     // 客户端为准回填，避免静默保留过期的 SSR 内容

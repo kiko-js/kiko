@@ -32,16 +32,21 @@ async function ssrHtml(root: () => unknown): Promise<string> {
   }
 }
 
-/** 临时把 process.env.NODE_ENV 设为 production，结束后精确还原。 */
-function withProduction<T>(fn: () => T): T {
+/** 临时把 process.env.NODE_ENV 设为指定值，结束后精确还原。 */
+function withNodeEnv<T>(value: string, fn: () => T): T {
   const prev = process.env.NODE_ENV
-  process.env.NODE_ENV = "production"
+  process.env.NODE_ENV = value
   try {
     return fn()
   } finally {
     if (prev === undefined) delete process.env.NODE_ENV
     else process.env.NODE_ENV = prev
   }
+}
+
+/** 临时把 process.env.NODE_ENV 设为 production，结束后精确还原。 */
+function withProduction<T>(fn: () => T): T {
+  return withNodeEnv("production", fn)
 }
 
 describe("HydrateContext — 多根与嵌套隔离", () => {
@@ -82,8 +87,9 @@ describe("HydrateContext — 多根与嵌套隔离", () => {
         strict: true,
         onMismatch: m => seenA.push(m),
       })
-      // a 的 strict 不泄漏到 b:b 在默认 warn 模式下报告并采纳,不抛错
+      // a 的 strict 不泄漏到 b:b 在 warn 模式下报告并采纳,不抛错
       const disposeB = hydrate(() => jsx("b", { children: "a" }), b, {
+        recover: "warn",
         onMismatch: m => seenB.push(m),
       })
       expect(seenA).toEqual([])
@@ -379,6 +385,7 @@ describe("失配恢复与 onMismatch", () => {
     expect(() =>
       hydrate(() => jsx("b", { children: "y" }), container, {
         strict: true,
+        recover: "warn",
         onMismatch: m => seen.push(m),
       }),
     ).toThrow(/tag mismatch/)
@@ -446,9 +453,13 @@ describe("失配恢复与 onMismatch", () => {
     const orig = console.error
     console.error = (m: unknown) => errors.push(String(m))
     try {
-      const dispose = hydrate(() => jsx("p", { children: 6 }), container, {
-        onMismatch: m => seen.push(m),
-      })
+      // 默认恢复策略随 NODE_ENV 变化（生产=client）；显式固定为测试环境，
+      // 避免发布流程带着 NODE_ENV=production 时把默认行为误测成生产策略。
+      const dispose = withNodeEnv("test", () =>
+        hydrate(() => jsx("p", { children: 6 }), container, {
+          onMismatch: m => seen.push(m),
+        }),
+      )
       expect(container.textContent).toBe("6")
       expect(seen.length).toBe(1)
       expect(seen[0]!.kind).toBe("text")
