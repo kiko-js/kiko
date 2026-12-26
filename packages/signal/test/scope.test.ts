@@ -63,24 +63,34 @@ describe("onCleanup", () => {
     expect(() => onCleanup(() => {})).not.toThrow()
   })
 
-  it("survives a cleanup that throws", async () => {
+  it("survives a cleanup that throws and reports the error", async () => {
     const count = createSignal(0)
     const log: string[] = []
-    effect(() => {
-      const c = count.get()
-      onCleanup(() => {
-        log.push(`first:${c}`)
+    const reported: unknown[] = []
+    const prevReport = globalThis.reportError
+    globalThis.reportError = (e: unknown) => reported.push(e)
+    try {
+      effect(() => {
+        const c = count.get()
+        onCleanup(() => {
+          log.push(`first:${c}`)
+        })
+        onCleanup(() => {
+          throw new Error("boom")
+        })
+        onCleanup(() => {
+          log.push(`third:${c}`)
+        })
       })
-      onCleanup(() => {
-        throw new Error("boom")
-      })
-      onCleanup(() => {
-        log.push(`third:${c}`)
-      })
-    })
-    count.set(1)
-    await waitForMicrotask()
-    // third then first (reverse order); the throwing cleanup does not abort siblings
-    expect(log).toEqual(["third:0", "first:0"])
+      count.set(1)
+      await waitForMicrotask()
+      // third then first (reverse order); the throwing cleanup does not abort siblings
+      expect(log).toEqual(["third:0", "first:0"])
+      // 清理异常上报给宿主的错误钩子，而不是静默消失。
+      expect(reported.length).toBe(1)
+      expect((reported[0] as Error).message).toBe("boom")
+    } finally {
+      globalThis.reportError = prevReport
+    }
   })
 })

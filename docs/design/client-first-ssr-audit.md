@@ -3,7 +3,9 @@
 - **日期**：2026-12-12
 - **状态**：审计完成；第一批修复已落地（2026-12-12）；第二批组件生命周期
   owner 已落地（2026-12-24）；第三批水合上下文 / scope ID / 失配恢复与
-  peer 依赖已落地（2026-12-24）
+  peer 依赖已落地（2026-12-24）；第四批流式 Suspense fallback + 流式整页
+  状态脚本、打包/导出面与 CI 门禁已落地（2026-12-26）；signal / router /
+  hmr 的 P0/P1 缺陷修复已落地（2026-12-26）
 - **范围**：`packages/dom`、`packages/signal`、`packages/router`、`packages/hmr`；
   `docs/`、`examples/`、CI 只做路线图结论，不在本批改动
 - **原则**：客户端渲染是主路径（组件只执行一次、无 vdom、细粒度更新）；
@@ -267,3 +269,34 @@ resource 重构——这些需要单独设计评审，按第 7 节顺序推进�
   scope ID 对齐、失配恢复与生产静默）、`packages/dom/test/production-build.test.ts`、
   `packages/signal/test/signal-instance.test.ts`、`packages/hmr/test/oxc-loader.test.ts`、
   `packages/hmr/test/dependency-boundaries.test.ts`。
+
+## 11. 第四批落地：流式 Suspense、打包/导出面与 P0/P1 缺陷修复
+
+- **流式 Suspense fallback**：`ssr-engine.ts` 的 `controlSuspend` 在流式运行时
+  产出 `suspense` 块（fallback 与迟到内容分离）；`ssr-stream.ts` 先输出完整的
+  fallback 区段（`<!--suspend--><!--suspend-fallback[:id]-->…<!--/suspend-fallback--><!--/suspend-->`）
+  再继续 flush 同步骨架，迟到内容在流末尾以 `<template data-kiko-suspend="id">` +
+  内联替换脚本追加（按 id 原位替换，嵌套边界保留 `<!--suspend-->` 边界标记）。
+  `renderToStreamPage`（`ssr-page.ts`）在流末尾追加 `kiko-state` 状态脚本；
+  `hydrate.ts` 采纳 fallback 区段并剥离流动传输标记与状态脚本，不计为多余节点。
+- **打包/导出面**：`scripts/build-lib.ts` 在 emit 后把 `.d.ts` 相对说明符补
+  `.js` 扩展名（NodeNext 消费方不再报 TS2834/TS2835）；各包 `exports` 增加
+  `import` 条件与 `./package.json`；CI 增加 `docs:typecheck`，根 `typecheck` 覆盖
+  benchmark。
+- **signal P0/P1**：store 数组 `length`/索引写入与联动通知、非索引 key 与原生
+  mutator 明确拒绝、computed 内 store 写入统一在提交前拒绝、快照冻结缓存、
+  裁剪后代理失效、`get`/apply/迭代器/`toJSON`/描述符修复；`watchValue` 可释放、
+  `isSignal` 收紧、`ref(null)` 安全读、`on()` 异常恢复、`createResource`
+  `AbortSignal` 与 fetcher untrack、清理异常上报、`batch` 仅同步文档化。
+- **router P0/P1**：首屏重定向链复用 commit 递归并在整链落定后 resolve `ready`；
+  matcher 回溯避免父前缀遮蔽兄弟；popstate 拦截补偿改用位置键不泄漏；守卫顺序
+  对齐 Vue Router；SSR `<Router>` 压帧并物化 children；`Link` 外部/下载/`rel`
+  不拦截；路由组件 props 改为 `ReactiveSnapshot`；R5 共享 router 引用计数；
+  无 component 布局路由透传；typed routes、base 归一化与参数 decode。
+- **hmr P0/P1**：`updating` 状态泄漏与旧实现挂载修复；未知模块更新兜底整页
+  reload；Hub/集成层 Origin 校验（`allowedOrigins`）；transform 保留函数提升、
+  识别匿名默认导出、以 JSX 使用为组件判据、语法错误经 `onParseError` 暴露；
+  watcher 文件 root 映射与 `.d.ts`/测试排除；协议 payload 校验；client
+  对未知模块触发 reload。
+- **回归测试**：832 pass / 0 fail（`bun test --isolate`），`bun run typecheck`
+  与 `bun run docs:typecheck` 通过。

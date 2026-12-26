@@ -4,8 +4,8 @@ const userId = createSignal(1)
 
 // source 中的信号依赖变化时自动重新拉取；并发安全（旧请求迟到结果不覆盖新请求）
 const user = createResource(
-  async id => {
-    const res = await fetch(`/api/users/${id}`)
+  async (id, { signal }) => {
+    const res = await fetch(`/api/users/${id}`, { signal })
     return res.json()
   },
   { source: () => userId.get() },

@@ -607,3 +607,58 @@ describe("NoSSR — 静态页抠洞", () => {
     )
   })
 })
+
+describe("renderToStreamPage — 流式整页 + 状态脚本", () => {
+  it("先输出骨架，末尾追加与信号快照一致的状态脚本", async () => {
+    const { renderToStreamPage } = await import("../src/ssr-page")
+    const stream = renderToStreamPage(() => {
+      const count = createSignal(7)
+      return jsx("div", {
+        children: [
+          jsx("p", { children: count }),
+          jsx(Suspend, {
+            fallback: jsx("span", { children: "loading" }),
+            children: new Promise(resolve =>
+              setTimeout(() => resolve(jsx("b", { children: "late" })), 15),
+            ),
+          }),
+        ],
+      })
+    })
+    const reader = stream.getReader()
+    let html = ""
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      html += value
+    }
+    expect(html).toContain("<p><!---->7</p>")
+    expect(html).toContain("<span>loading</span>")
+    expect(html).toContain("<template data-kiko-suspend=")
+    expect(html).toContain("<b>late</b></template>")
+    expect(html).toContain('<script id="kiko-state" type="application/json">')
+    expect(html).toContain('{"v":1,"s":[7]}')
+  })
+
+  it("流被取消时停止信号捕获，后续渲染不受污染", async () => {
+    const { renderToStreamPage } = await import("../src/ssr-page")
+    const stream = renderToStreamPage(() => {
+      createSignal("captured")
+      return jsx(Suspend, {
+        fallback: "wait",
+        children: new Promise(() => {}),
+      })
+    })
+    const reader = stream.getReader()
+    await reader.read()
+    await reader.cancel("gone")
+    // 捕获已停止：下一次独立渲染/捕获不应看到上一个流的信号
+    const serial = await import("../src/signal-serialize")
+    serial.startSignalCapture()
+    try {
+      expect(serial.serializeSignals()).toBe('{"v":1,"s":[]}')
+    } finally {
+      serial.stopSignalCapture()
+    }
+  })
+})

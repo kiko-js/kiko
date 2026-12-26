@@ -516,6 +516,13 @@ render(
           <code>string</code>（重定向路径）或 <code>RedirectDescriptor</code>；支持异步（
           <code>Promise</code>）。
         </p>
+        <p>
+          执行顺序与 Vue Router 一致：全局 <code>beforeEach</code> → 离开守卫{" "}
+          <code>beforeLeave</code>（最深子路由向父路由）→ 目标路由的 <code>redirect</code> →
+          进入守卫 <code>beforeEnter</code>（父路由向子路由）。重定向目标会重新完整跑一遍
+          守卫链与重定向（受重定向深度上限保护），首屏渲染的 <code>router.ready</code> 在整条
+          链落定后才 resolve。
+        </p>
         <table>
           <thead>
             <tr>

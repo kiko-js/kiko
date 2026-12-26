@@ -2,6 +2,7 @@ import "./setup"
 import { describe, it, expect, beforeEach } from "bun:test"
 import { effect } from "@kikojs/signal"
 import { createRouter } from "../src/router"
+import { createMemoryHistory } from "../src/history"
 import type { RouteRecord } from "../src/types"
 
 function flushMicrotasks(): Promise<void> {
@@ -75,6 +76,14 @@ describe("createRouter path mode", () => {
     await flushMicrotasks()
     expect(router.params.get()).toEqual({ id: "42" })
     expect(router.currentRoute.get()?.path).toBe("/users/:id")
+    router.dispose()
+  })
+
+  it("decodes percent-encoded route params", async () => {
+    const router = createRouter({ mode: "path", routes: createRoutes() })
+    router.push("/users/a%20b%2Fc")
+    await flushMicrotasks()
+    expect(router.params.get()).toEqual({ id: "a b/c" })
     router.dispose()
   })
 
@@ -698,5 +707,353 @@ describe("popstate redirect re-runs guards on the target", () => {
     expect(guardTargets).toContain("/secret")
     expect(router.location.get().path).toBe("/about")
     router.dispose()
+  })
+})
+
+describe("initial redirect chain", () => {
+  it("runs the redirect target's beforeEnter guard and does not enter a blocked target", async () => {
+    window.history.replaceState(null, "", "/admin")
+    const router = createRouter({
+      mode: "path",
+      routes: [
+        { path: "/admin", redirect: "/secret", component: () => document.createTextNode("admin") },
+        {
+          path: "/secret",
+          beforeEnter: () => false,
+          component: () => document.createTextNode("secret"),
+        },
+      ],
+    })
+    const ready = await router.ready
+    expect(ready.path).toBe("/admin")
+    expect(router.location.get().path).toBe("/admin")
+    // The blocked redirect target must not have replaced the initial entry.
+    expect(window.location.pathname).toBe("/admin")
+    router.dispose()
+  })
+
+  it("follows a chain of redirects and settles ready on the final location", async () => {
+    window.history.replaceState(null, "", "/admin")
+    const router = createRouter({
+      mode: "path",
+      routes: [
+        { path: "/admin", redirect: "/login", component: () => document.createTextNode("admin") },
+        { path: "/login", redirect: "/denied", component: () => document.createTextNode("login") },
+        { path: "/denied", component: () => document.createTextNode("denied") },
+      ],
+    })
+    const ready = await router.ready
+    expect(ready.path).toBe("/denied")
+    expect(router.location.get().path).toBe("/denied")
+    expect(window.location.pathname).toBe("/denied")
+    router.dispose()
+  })
+
+  it("applies the redirect target's own redirect guard chain", async () => {
+    window.history.replaceState(null, "", "/old")
+    const guardCalls: string[] = []
+    const router = createRouter({
+      mode: "path",
+      routes: [
+        { path: "/old", redirect: "/secret" },
+        {
+          path: "/secret",
+          beforeEnter: to => {
+            guardCalls.push(to.path)
+            return "/login"
+          },
+        },
+        { path: "/login", component: () => document.createTextNode("login") },
+      ],
+    })
+    const ready = await router.ready
+    expect(guardCalls).toEqual(["/secret"])
+    expect(ready.path).toBe("/login")
+    expect(router.location.get().path).toBe("/login")
+    router.dispose()
+  })
+
+  it("stops an infinite initial redirect chain with the redirect-depth error", async () => {
+    window.history.replaceState(null, "", "/a")
+    const reported: unknown[] = []
+    const prevReport = globalThis.reportError
+    globalThis.reportError = (e: unknown) => reported.push(e)
+    try {
+      const router = createRouter({
+        mode: "path",
+        routes: [
+          { path: "/a", redirect: "/b" },
+          { path: "/b", redirect: "/a" },
+        ],
+      })
+      await router.ready
+      expect(reported.length).toBeGreaterThan(0)
+      expect((reported[0] as Error).message).toMatch(/Too many redirects/)
+      router.dispose()
+    } finally {
+      globalThis.reportError = prevReport
+    }
+  })
+})
+
+describe("guard ordering", () => {
+  beforeEach(() => {
+    window.history.replaceState(null, "", "/")
+  })
+
+  it("runs global beforeEach → beforeLeave (child→parent) → beforeEnter (parent→child)", async () => {
+    const order: string[] = []
+    const router = createRouter({
+      history: createMemoryHistory("/a/child"),
+      routes: [
+        {
+          path: "/a",
+          beforeLeave: () => {
+            order.push("leave:parent")
+            return true
+          },
+          children: [
+            {
+              path: "child",
+              beforeLeave: () => {
+                order.push("leave:child")
+                return true
+              },
+              component: () => document.createTextNode("a-child"),
+            },
+          ],
+        },
+        {
+          path: "/b",
+          beforeEnter: () => {
+            order.push("enter:parent")
+            return true
+          },
+          children: [
+            {
+              path: "child",
+              beforeEnter: () => {
+                order.push("enter:child")
+                return true
+              },
+              component: () => document.createTextNode("b-child"),
+            },
+          ],
+        },
+      ],
+      beforeEach: () => {
+        order.push("global")
+        return true
+      },
+    })
+    await router.ready
+    order.length = 0
+    await router.navigate("/b/child")
+    expect(router.location.get().path).toBe("/b/child")
+    expect(order).toEqual(["global", "leave:child", "leave:parent", "enter:parent", "enter:child"])
+    router.dispose()
+  })
+
+  it("runs beforeLeave before a redirecting target's guards", async () => {
+    const order: string[] = []
+    const router = createRouter({
+      history: createMemoryHistory("/a"),
+      routes: [
+        {
+          path: "/a",
+          beforeLeave: () => {
+            order.push("leave:a")
+            return true
+          },
+          component: () => document.createTextNode("a"),
+        },
+        {
+          path: "/old",
+          redirect: "/new",
+        },
+        {
+          path: "/new",
+          beforeEnter: () => {
+            order.push("enter:new")
+            return true
+          },
+          component: () => document.createTextNode("new"),
+        },
+      ],
+    })
+    await router.ready
+    order.length = 0
+    await router.navigate("/old")
+    expect(router.location.get().path).toBe("/new")
+    // The leave guard runs before the redirect is followed; the redirected
+    // target then runs its own entry guards.
+    expect(order).toEqual(["leave:a", "enter:new"])
+    router.dispose()
+  })
+
+  it("does not run beforeLeave on the initial navigation", async () => {
+    const leaves: string[] = []
+    const router = createRouter({
+      history: createMemoryHistory("/a"),
+      routes: [
+        {
+          path: "/a",
+          beforeLeave: () => {
+            leaves.push("/a")
+            return true
+          },
+          component: () => document.createTextNode("a"),
+        },
+      ],
+    })
+    await router.ready
+    expect(leaves).toEqual([])
+    router.dispose()
+  })
+})
+
+describe("blocked popstate compensation at the first history entry", () => {
+  it("does not leak the suppression and still syncs the next external navigation", async () => {
+    const history = createMemoryHistory("/blocked")
+    const router = createRouter({
+      history,
+      routes: [
+        { path: "/blocked", component: () => document.createTextNode("blocked") },
+        { path: "/about", component: () => document.createTextNode("about") },
+        { path: "/other", component: () => document.createTextNode("other") },
+      ],
+      beforeEach: to => to.path !== "/blocked",
+    })
+    await router.ready
+    expect(router.location.get().path).toBe("/blocked")
+
+    // External navigation to /about succeeds.
+    history.push("/about")
+    await waitFor(() => router.location.get().path === "/about")
+    expect(router.location.get().path).toBe("/about")
+
+    // Going back to entry 0 (/blocked) is blocked; history.go(-1) at entry 0
+    // produces no event (memory clamps), so a counter-based suppression
+    // would leak and swallow the next external navigation.
+    history.back()
+    await waitFor(() => history.location.get().path === "/blocked")
+    await drainMicrotasks()
+    expect(router.location.get().path).toBe("/about")
+
+    // The next external push must be processed normally.
+    history.push("/other")
+    await waitFor(() => router.location.get().path === "/other")
+    expect(router.location.get().path).toBe("/other")
+    router.dispose()
+  })
+})
+
+describe("global hook registration details", () => {
+  beforeEach(() => {
+    window.history.replaceState(null, "", "/")
+  })
+
+  it("accepts a single afterEach function", async () => {
+    const visited: string[] = []
+    const router = createRouter({
+      mode: "path",
+      routes: createRoutes(),
+      afterEach: to => visited.push(to.path),
+    })
+    router.push("/about")
+    await flushMicrotasks()
+    expect(visited).toEqual(["/about"])
+    router.dispose()
+  })
+
+  it("iterates a snapshot when a beforeEach removes itself", async () => {
+    const calls: string[] = []
+    const router = createRouter({ mode: "path", routes: createRoutes() })
+    const removeFirst = router.beforeEach(() => {
+      calls.push("first")
+      removeFirst()
+      return true
+    })
+    router.beforeEach(() => {
+      calls.push("second")
+      return true
+    })
+    router.push("/about")
+    await flushMicrotasks()
+    expect(calls).toEqual(["first", "second"])
+    calls.length = 0
+    router.push("/search")
+    await flushMicrotasks()
+    expect(calls).toEqual(["second"])
+    router.dispose()
+  })
+
+  it("iterates a snapshot when a beforeEach registers another guard", async () => {
+    const calls: string[] = []
+    const router = createRouter({ mode: "path", routes: createRoutes() })
+    let added = false
+    router.beforeEach(() => {
+      calls.push("first")
+      if (!added) {
+        added = true
+        router.beforeEach(() => {
+          calls.push("late")
+          return true
+        })
+      }
+      return true
+    })
+    router.push("/about")
+    await flushMicrotasks()
+    expect(calls).toEqual(["first"])
+    calls.length = 0
+    router.push("/search")
+    await flushMicrotasks()
+    expect(calls).toEqual(["first", "late"])
+    router.dispose()
+  })
+
+  it("does not mutate the caller's beforeEach/afterEach arrays", async () => {
+    const before = [() => true]
+    const after = [() => {}]
+    const router = createRouter({
+      mode: "path",
+      routes: createRoutes(),
+      beforeEach: before,
+      afterEach: after,
+    })
+    const stop = router.beforeEach(() => true)
+    stop()
+    expect(before.length).toBe(1)
+    expect(after.length).toBe(1)
+    router.dispose()
+  })
+})
+
+describe("applyScroll error isolation", () => {
+  it("reports a throwing scrollTo and keeps navigating", async () => {
+    const reported: unknown[] = []
+    const prevReport = globalThis.reportError
+    globalThis.reportError = (e: unknown) => reported.push(e)
+    const prevScrollTo = window.scrollTo
+    window.scrollTo = (() => {
+      throw new Error("scroll failed")
+    }) as unknown as typeof window.scrollTo
+    try {
+      const router = createRouter({
+        mode: "path",
+        routes: createRoutes(),
+        scrollBehavior: () => ({ top: 10 }),
+      })
+      await router.navigate("/about")
+      for (let i = 0; i < 10; i++) await flushMicrotasks()
+      expect(router.location.get().path).toBe("/about")
+      expect(reported.length).toBeGreaterThan(0)
+      expect((reported[0] as Error).message).toBe("scroll failed")
+      router.dispose()
+    } finally {
+      globalThis.reportError = prevReport
+      window.scrollTo = prevScrollTo
+    }
   })
 })

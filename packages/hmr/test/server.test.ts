@@ -127,3 +127,45 @@ function extractData(frame: string): string {
   const line = frame.split("\n").find(l => l.startsWith("data: "))
   return line ? line.slice("data: ".length) : ""
 }
+
+describe("createHmrHub origin validation", () => {
+  it("rejects cross-origin requests by default and allows same-origin/no-origin", async () => {
+    const { isHmrOriginAllowed } = await import("../src/server")
+    const hub = createHmrHub({ heartbeatMs: 0 })
+    const cross = await hub.handle(
+      new Request("http://localhost:3000/hmr", { headers: { origin: "http://evil.test" } }),
+    )
+    expect(cross.status).toBe(403)
+    const same = await hub.handle(
+      new Request("http://localhost:3000/hmr", { headers: { origin: "http://localhost:3000" } }),
+    )
+    expect(same.status).toBe(200)
+    await same.body?.cancel()
+    const noOrigin = await hub.handle(new Request("http://localhost:3000/hmr"))
+    expect(noOrigin.status).toBe(200)
+    await noOrigin.body?.cancel()
+    expect(
+      isHmrOriginAllowed({
+        url: "http://localhost:3000/hmr",
+        headers: new Headers({ origin: "http://localhost:3000" }),
+      }),
+    ).toBe(true)
+    expect(
+      isHmrOriginAllowed({
+        url: "http://localhost:3000/hmr",
+        headers: new Headers({ origin: "http://evil.test" }),
+      }),
+    ).toBe(false)
+    hub.close()
+  })
+
+  it("honors an explicit allowedOrigins list", async () => {
+    const hub = createHmrHub({ heartbeatMs: 0, allowedOrigins: ["http://allowed.test"] })
+    const ok = await hub.handle(
+      new Request("http://localhost:3000/hmr", { headers: { origin: "http://allowed.test" } }),
+    )
+    expect(ok.status).toBe(200)
+    await ok.body?.cancel()
+    hub.close()
+  })
+})

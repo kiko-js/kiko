@@ -91,6 +91,8 @@ declare module "@kikojs/router" {
 
 路由记录的 `path` 传显式字面量泛型时，组件 props 的 `params` 按模式精确类型化：`RouteRecord<"/users/:id">` 的组件里 `params.id` 为 `string` 且拼错报错。`meta` 同样可通过扩展 `RouteMeta` 接口获得项目级类型。
 
+路由组件的 `props.params` / `props.query` / `props.location` 是响应式快照（`ReactiveSnapshot`）：可直接读字段（`props.params.id`）、调用 `()` 或 `.get()`，放进 `computed` / effect / 模板绑定即可随参数变化更新——同一路由身份下组件实例复用，不会因参数变化重建。
+
 ### 可注入的响应式 history
 
 history 是独立的响应式事实源（`location` 为信号），三种实现接口完全一致：

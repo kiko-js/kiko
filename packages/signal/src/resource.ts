@@ -1,6 +1,7 @@
 import { Signal } from "signal-polyfill"
 import { effect } from "./effect"
 import { onCleanup } from "./scope"
+import { untrack } from "./scheduler"
 
 /**
  * 异步数据的信号封装：把一次（或依赖驱动的多次）异步拉取映射为
@@ -20,6 +21,11 @@ export interface ResourceOptions<T> {
   source?: () => unknown
 }
 
+/** 传给 fetcher 的请求上下文：`signal` 在中止/新请求/refetch/dispose 时触发。 */
+export interface ResourceFetchContext {
+  readonly signal: AbortSignal
+}
+
 export interface Resource<T> {
   /** 当前数据（加载中为 initial / undefined） */
   data: Signal.State<T | undefined>
@@ -34,7 +40,7 @@ export interface Resource<T> {
 }
 
 export function createResource<T>(
-  fetcher: (source: unknown) => Promise<T>,
+  fetcher: (source: unknown, context: ResourceFetchContext) => Promise<T>,
   options: ResourceOptions<T> = {},
 ): Resource<T> {
   const data = new Signal.State<T | undefined>(options.initial)
@@ -43,9 +49,14 @@ export function createResource<T>(
 
   let seq = 0
   let disposed = false
+  let controller: AbortController | null = null
   async function run(): Promise<void> {
     if (disposed) return
     const mySeq = ++seq
+    // 新请求开始前中止上一笔在途请求（fetcher 可用 context.signal 取消）。
+    controller?.abort()
+    const ac = new AbortController()
+    controller = ac
     loading.set(true)
     error.set(null)
     // source 在 run 内求值（而非调用点）：抛错时落入 error 态并复位
@@ -60,11 +71,15 @@ export function createResource<T>(
       return
     }
     try {
-      const value = await fetcher(source)
+      // fetcher 在 untrack 内调用：它内部同步读取的信号不应成为本 effect 的
+      // 依赖（否则 fetcher 里的任意读取都会触发整笔重新拉取）。source
+      // getter 的读取发生在 untrack 之外，依赖仍然保留。
+      const value = await untrack(() => fetcher(source, { signal: ac.signal }))
       if (disposed || mySeq !== seq) return
       data.set(value)
     } catch (err) {
       if (disposed || mySeq !== seq) return
+      if (ac.signal.aborted) return
       error.set(err)
     } finally {
       if (!disposed && mySeq === seq) loading.set(false)
@@ -78,6 +93,8 @@ export function createResource<T>(
   function dispose(): void {
     if (disposed) return
     disposed = true
+    controller?.abort()
+    controller = null
     // 在途请求的结果会被丢弃（disposed 守卫），但 loading 必须复位——
     // 否则界面永远停留在"加载中"。
     loading.set(false)

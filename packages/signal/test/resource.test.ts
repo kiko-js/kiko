@@ -201,3 +201,45 @@ describe("createResource", () => {
     expect(resource.loading.get()).toBe(false)
   })
 })
+
+describe("createResource — abort support", () => {
+  it("passes an AbortSignal and aborts previous requests on refetch/dispose", async () => {
+    const signals: AbortSignal[] = []
+    let calls = 0
+    const resource = createResource(async (_source, ctx) => {
+      calls++
+      signals.push(ctx.signal)
+      return new Promise<string>((resolve, reject) => {
+        ctx.signal.addEventListener("abort", () => reject(new Error("aborted")))
+        setTimeout(() => resolve("v"), 20)
+      })
+    })
+    await new Promise(r => setTimeout(r, 30))
+    expect(calls).toBe(1)
+    expect(signals[0]!.aborted).toBe(false)
+    resource.refetch()
+    expect(signals[0]!.aborted).toBe(true)
+    resource.dispose()
+    expect(signals[1]!.aborted).toBe(true)
+  })
+
+  it("does not treat signal reads inside the fetcher as effect dependencies", async () => {
+    const source = createSignal(1)
+    const extra = createSignal(0)
+    let calls = 0
+    const resource = createResource(
+      async () => {
+        calls++
+        extra.get()
+        return "x"
+      },
+      { source: () => source.get() },
+    )
+    await new Promise(r => setTimeout(r, 10))
+    expect(calls).toBe(1)
+    extra.set(1)
+    await new Promise(r => setTimeout(r, 10))
+    expect(calls).toBe(1)
+    resource.dispose()
+  })
+})

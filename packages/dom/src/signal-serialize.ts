@@ -310,9 +310,12 @@ function isLosslessJson(value: unknown, seen: Set<object>, label: string): boole
   return lossless
 }
 
+/** 水合状态脚本块的固定 id（`hydrate()` 自动查找）。 */
+export const SIGNAL_STATE_SCRIPT_ID = "kiko-state"
+
 /** 把序列化状态包成可直接嵌入页面的水合状态脚本块（`hydrate()` 自动恢复）。 */
 export function signalStateScript(): string {
-  return `<script id="kiko-state" type="application/json">${serializeSignals()}</script>`
+  return `<script id="${SIGNAL_STATE_SCRIPT_ID}" type="application/json">${serializeSignals()}</script>`
 }
 
 /**

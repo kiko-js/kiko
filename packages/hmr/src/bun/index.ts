@@ -88,6 +88,13 @@ export function kikoHmr(options: KikoHmrOptions = {}): BunPlugin {
           runtimeModule: options.runtimeModule,
           clientModule: options.clientModule,
           bundler: "bun",
+          onParseError: (file, messages) => {
+            // 语法错误时改写器返回 null：宿主不能把它当成「无需改写」而静默
+            // 当作普通模块提供。显式告警，便于排查 HMR 失效原因。
+            console.warn(
+              `[kiko hmr] could not parse ${file}, serving it unchanged: ${messages.join("; ")}`,
+            )
+          },
         })
         return { contents: result ? result.code : source, loader: loaderOf(args.path) }
       })

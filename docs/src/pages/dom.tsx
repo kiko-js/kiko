@@ -647,6 +647,26 @@ render(<Card ref={node => console.log(node)} />, container)`}
                 <code>renderToFragment</code>。
               </td>
             </tr>
+            <tr>
+              <td>
+                <code>renderToStream(() =&gt; …): ReadableStream&lt;string&gt;</code>
+              </td>
+              <td>
+                流式片段：同步骨架立即 flush；pending 的 <code>Suspend</code> 先输出 fallback
+                区段，迟到内容以模板 + 内联脚本在流末尾原位替换，不阻塞后续同步内容。
+                <code>options.signal</code> 可中止渲染，<code>options.nonce</code> 传给替换脚本。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>renderToStreamPage(() =&gt; …): ReadableStream&lt;string&gt;</code>
+              </td>
+              <td>
+                流式整页：与 <code>renderToPage</code> 同样的作用域 / 信号捕获，流末尾追加
+                <code>kiko-state</code> 状态脚本供 <code>hydrate()</code> 自动恢复；取消流时
+                停止捕获。
+              </td>
+            </tr>
           </tbody>
         </table>
         <p class="note">
@@ -716,7 +736,9 @@ render(<Card ref={node => console.log(node)} />, container)`}
           </li>
           <li>
             <strong>Suspend / lazy：</strong>模块内容在客户端构建后整体换入，内部绑定随之
-            生效；未加载完前保留 SSR 内容（无闪烁）。
+            生效；未加载完前保留 SSR 内容（无闪烁）。流式 SSR 落在 fallback 区段时，
+            水合剥离区段标记并忽略流式传输的 <code>&lt;template data-kiko-suspend&gt;</code> /
+            替换脚本，再按同样的客户端逻辑换入内容。
           </li>
           <li>
             <strong>Style：</strong>保留 SSR 输出的 <code>&lt;style&gt;</code> 元素与 祖先上的 scope

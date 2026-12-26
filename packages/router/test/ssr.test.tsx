@@ -88,7 +88,7 @@ describe("router SSR", () => {
   it("withSSRRouter resolves Link href per request scope (no setActiveRouter)", async () => {
     const router = createRouter({
       base: "/app",
-      history: createMemoryHistory("/app/users"),
+      history: createMemoryHistory("/users"),
       routes: [
         { path: "/", component: Home, children: [{ path: "users", component: () => <p>U</p> }] },
       ],
@@ -145,5 +145,77 @@ describe("router SSR", () => {
     const [a, b] = await Promise.all([renderA, renderB])
     expect(a).toBe('<a href="/a/about">About</a>')
     expect(b).toBe('<a href="/b/about">About</a>')
+  })
+
+  it("Router propagates its router to direct children (Outlet/Link/hooks)", async () => {
+    let seenPath = ""
+    const Users = (): Node => {
+      seenPath = useRouter().location.get().path
+      return <p>users</p>
+    }
+    const Layout = (): Node => (
+      <main>
+        <Outlet />
+      </main>
+    )
+    const router = createRouter({
+      base: "/app",
+      history: createMemoryHistory("/users"),
+      routes: [
+        {
+          path: "/",
+          component: Layout,
+          children: [{ path: "users", component: Users }],
+        },
+      ],
+    })
+    const html = await renderToFragment(() => (
+      <Router router={router}>
+        <Outlet />
+        <Link to="/about">About</Link>
+      </Router>
+    ))
+    expect(html).toBe('<main><p>users</p></main><a href="/app/about">About</a>')
+    expect(seenPath).toBe("/users")
+  })
+
+  it("Router propagates its router to nested layout children", async () => {
+    const Layout = (): Node => (
+      <main>
+        <Link to="/users">Users</Link>
+        <Outlet />
+      </main>
+    )
+    const router = createRouter({
+      history: createMemoryHistory("/users"),
+      routes: [
+        { path: "/", component: Layout, children: [{ path: "users", component: () => <p>U</p> }] },
+      ],
+    })
+    const html = await renderToFragment(() => (
+      <Router router={router}>
+        <Outlet />
+      </Router>
+    ))
+    expect(html).toBe('<main><a href="/users">Users</a><p>U</p></main>')
+  })
+
+  it("component-less layout routes pass through to the child route", async () => {
+    const router = createRouter({
+      history: createMemoryHistory("/admin/users"),
+      routes: [
+        {
+          path: "/",
+          children: [
+            {
+              path: "admin",
+              children: [{ path: "users", component: () => <p>admin users</p> }],
+            },
+          ],
+        },
+      ],
+    })
+    const html = await renderToFragment(() => <Outlet router={router} />)
+    expect(html).toBe("<p>admin users</p>")
   })
 })

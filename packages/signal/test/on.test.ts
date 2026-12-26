@@ -202,3 +202,24 @@ describe("on", () => {
     expect(prevs).toEqual([1])
   })
 })
+
+describe("on error recovery", () => {
+  it("advances prev when the callback throws", () => {
+    let first = true
+    const seen: unknown[] = []
+    const fn = on(
+      () => 1,
+      prev => {
+        if (first) {
+          first = false
+          throw new Error("boom")
+        }
+        seen.push(prev)
+      },
+    )
+    expect(() => fn()).toThrow("boom")
+    fn()
+    // 回调抛错后 prev 仍推进为上一轮依赖值 1，而不是停留在 undefined。
+    expect(seen).toEqual([1])
+  })
+})

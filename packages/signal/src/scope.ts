@@ -7,12 +7,17 @@
  */
 
 import { getCurrentOwner } from "./owner"
+import { reportError } from "./report"
 
 export type CleanupFn = () => void
 
 let currentScope: CleanupFn[] | null = null
 // computed 求值期间禁止把 onCleanup 泄漏到外层 effect / 组件 owner
 let scopeSuppressed = 0
+// 清理回调执行期间禁止 onCleanup 注册到任何作用域（含外层 owner）：清理中
+// 再注册的清理应当随当前清理一起释放，而不是挂到错误的生命周期上。
+// 计数器支持嵌套清理（外层 cleanup 里释放内层 effect，内层再 flushScope）。
+let flushing = 0
 
 /**
  * Register a cleanup callback for the currently running effect. Outside an
@@ -20,6 +25,7 @@ let scopeSuppressed = 0
  * `onCleanup` runs when the component subtree is torn down. No-op outside both.
  */
 export function onCleanup(fn: CleanupFn): void {
+  if (flushing > 0) return
   if (currentScope !== null) {
     currentScope.push(fn)
     return
@@ -64,14 +70,22 @@ export function runInScope<T>(scope: CleanupFn[], fn: () => T): T {
   }
 }
 
-/** Run all cleanups in `scope` (reverse order), clearing the scope. Swallows errors. */
+/**
+ * Run all cleanups in `scope` (reverse order), clearing the scope. A throwing
+ * cleanup is reported through the host error hook and must not abort the rest.
+ */
 export function flushScope(scope: CleanupFn[]): void {
-  while (scope.length > 0) {
-    const fn = scope.pop()!
-    try {
-      fn()
-    } catch {
-      // A single cleanup failure must not abort the rest.
+  flushing++
+  try {
+    while (scope.length > 0) {
+      const fn = scope.pop()!
+      try {
+        fn()
+      } catch (err) {
+        reportError(err)
+      }
     }
+  } finally {
+    flushing--
   }
 }

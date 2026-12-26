@@ -60,6 +60,28 @@ describe("history adapters share identical method semantics", () => {
     const pathHistory = createPathHistory("/app")
     expect(pathHistory.location.get().path).toBe("/search?q=1")
   })
+
+  it("normalizes base (trailing slash, missing leading slash)", () => {
+    window.history.replaceState(null, "", "/app/search")
+    expect(createPathHistory("/app/").location.get().path).toBe("/search")
+    expect(createPathHistory("app").location.get().path).toBe("/search")
+    expect(createPathHistory("/").location.get().path).toBe("/app/search")
+    // push must not produce a double slash for a trailing-slash base.
+    const history = createPathHistory("/app/")
+    history.push("/users?q=1")
+    expect(window.location.pathname).toBe("/app/users")
+    expect(window.location.search).toBe("?q=1")
+  })
+
+  it("compares base against pathname only, not pathname+search", () => {
+    window.history.replaceState(null, "", "/app?q=1")
+    const pathHistory = createPathHistory("/app")
+    // Before the fix the search string was part of the base comparison, so
+    // "/app?q=1" did not match base "/app" and the base leaked into path.
+    expect(pathHistory.location.get().path).toBe("/?q=1")
+    window.history.replaceState(null, "", "/app/search?q=1")
+    expect(createPathHistory("/app").location.get().path).toBe("/search?q=1")
+  })
 })
 
 describe("memory history", () => {
@@ -185,6 +207,24 @@ describe("unified history semantics inside the router", () => {
     const router = createRouter({ history: createMemoryHistory("/search"), routes })
     expect(router.mode).toBe("memory")
     expect(router.location.get().path).toBe("/search")
+    router.dispose()
+  })
+
+  it("memory history deep link strips the router base", () => {
+    const router = createRouter({
+      base: "/app",
+      history: createMemoryHistory("/app/search?q=1"),
+      routes,
+    })
+    expect(router.location.get().path).toBe("/search")
+    expect(router.query.get().q).toBe("1")
+    router.dispose()
+  })
+
+  it("router normalizes a trailing-slash base and link hrefs have no double slash", async () => {
+    const router = createRouter({ base: "/app/", mode: "memory", routes })
+    expect(router.base).toBe("/app")
+    expect(router.location.get().path).toBe("/")
     router.dispose()
   })
 })

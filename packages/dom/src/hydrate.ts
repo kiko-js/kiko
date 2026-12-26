@@ -3,6 +3,7 @@ import { KikoLazy, isLazy, realizeLazy, takePendingOwners } from "./lazy-node"
 import { isSignal, reportError, watchSignal } from "./signal"
 import type { WatchableSignal } from "./signal"
 import {
+  SIGNAL_STATE_SCRIPT_ID,
   freshSerializeState,
   restoreSignals,
   stopSignalRestore,
@@ -37,8 +38,12 @@ import {
   FOR_MARKER,
   NOSSR_MARKER,
   SHOW_MARKER,
+  SUSPEND_APPLY_ATTR,
   SUSPEND_END_MARKER,
+  SUSPEND_FALLBACK_END_MARKER,
   SUSPEND_MARKER,
+  SUSPEND_TEMPLATE_ATTR,
+  isSuspendFallbackStartMarker,
 } from "./markers"
 import { reserveDocumentScopeIds, reserveScopeIds } from "./style"
 import type { AsyncComponent, Component, Props, StyleProps } from "./jsx-runtime"
@@ -538,6 +543,19 @@ function sameNodeShape(client: Node, server: Node): boolean {
   return true
 }
 
+/** 流式 SSR 的迟到内容传输节点（`<template data-kiko-suspend>` 与其后的
+ *  替换 `<script data-kiko-suspend-apply>`），以及信号状态脚本（`kiko-state`）。
+ *  它们不是渲染内容：浏览器解析流时替换脚本会自行删掉，状态脚本会被
+ *  `hydrate()` 读取；水合时直接丢弃且不计为多余节点。 */
+function isHydrationMetadataNode(node: Node): boolean {
+  if (node.nodeType !== Node.ELEMENT_NODE) return false
+  const el = node as Element
+  const tag = el.tagName.toLowerCase()
+  if (tag === "template" && el.hasAttribute(SUSPEND_TEMPLATE_ATTR)) return true
+  if (tag === "script" && el.hasAttribute(SUSPEND_APPLY_ATTR)) return true
+  return tag === "script" && el.id === SIGNAL_STATE_SCRIPT_ID
+}
+
 function describeNode(node: Node): string {
   if (node.nodeType === Node.ELEMENT_NODE) return `<${(node as Element).tagName.toLowerCase()}>`
   return node.nodeName
@@ -573,15 +591,25 @@ function hydrateElement(el: Node, tag: string, props: Props): void {
     hydrateValue(props.children)
     if (ctx.cursorPos < ctx.cursor.length) {
       const leftover = ctx.cursor.slice(ctx.cursorPos)
-      const recovered = ctx.recover === "client"
-      reportMismatch({
-        kind: "extra",
-        message: `unmatched children remain in <${tag}> (${ctx.cursor.length - ctx.cursorPos})`,
-        recovered,
-      })
-      if (recovered) {
-        for (const n of leftover) {
+      const extra: Node[] = []
+      for (const n of leftover) {
+        if (isHydrationMetadataNode(n)) {
           if (n.parentNode === el) el.removeChild(n)
+        } else {
+          extra.push(n)
+        }
+      }
+      if (extra.length > 0) {
+        const recovered = ctx.recover === "client"
+        reportMismatch({
+          kind: "extra",
+          message: `unmatched children remain in <${tag}> (${extra.length})`,
+          recovered,
+        })
+        if (recovered) {
+          for (const n of extra) {
+            if (n.parentNode === el) el.removeChild(n)
+          }
         }
       }
     }
@@ -1098,8 +1126,13 @@ export function hydrateSuspend(props: { fallback?: unknown; children: unknown })
           found: describeFound(marker),
         })
       }
-      // 采纳 SSR 内容直到 <!--/suspend-->
+      // 采纳 SSR 内容直到 <!--/suspend-->；流式 SSR 的 pending 边界在 fallback
+      // 区段 `<!--suspend-fallback[:id]-->…<!--/suspend-fallback-->` 之间输出
+      // fallback。采纳时去掉这对外层区段标记（保留其内容），与客户端
+      // Suspense（无 fallback 区段）的输出对齐；迟到内容由流内联脚本/水合后的
+      // 客户端加载各自换入。
       const adopted: Node[] = []
+      let fallbackDepth = 0
       while (suspendCtx.cursorPos < suspendCtx.cursor.length) {
         const node = take()
         if (
@@ -1108,6 +1141,17 @@ export function hydrateSuspend(props: { fallback?: unknown; children: unknown })
           (node as Comment).data === SUSPEND_END_MARKER
         ) {
           break
+        }
+        if (node && node.nodeType === Node.COMMENT_NODE) {
+          const data = (node as Comment).data
+          if (isSuspendFallbackStartMarker(data)) {
+            fallbackDepth++
+            continue
+          }
+          if (data === SUSPEND_FALLBACK_END_MARKER && fallbackDepth > 0) {
+            fallbackDepth--
+            continue
+          }
         }
         if (node) adopted.push(node)
       }
@@ -1232,8 +1276,10 @@ export function hydrate(
     statePayload = options.state
   } else {
     const script =
-      container.querySelector('script[id="kiko-state"]') ??
-      (typeof document !== "undefined" ? document.querySelector('script[id="kiko-state"]') : null)
+      container.querySelector(`script[id="${SIGNAL_STATE_SCRIPT_ID}"]`) ??
+      (typeof document !== "undefined"
+        ? document.querySelector(`script[id="${SIGNAL_STATE_SCRIPT_ID}"]`)
+        : null)
     if (script?.textContent) statePayload = script.textContent
   }
 
@@ -1278,16 +1324,28 @@ export function hydrate(
         hydrateValue(root())
         if (ctx.cursorPos < ctx.cursor.length) {
           const leftover = ctx.cursor.slice(ctx.cursorPos)
-          const recovered = ctx.recover === "client"
-          reportMismatch({
-            kind: "extra",
-            message: `unmatched nodes remain in container (${ctx.cursor.length - ctx.cursorPos})`,
-            recovered,
-          })
-          // 客户端重建模式下多余的服务端节点会被移除，DOM 以客户端为准。
-          if (recovered) {
-            for (const n of leftover) {
+          // 流式 Suspense 传输节点（模板/替换脚本）不是未匹配内容：先移除，
+          // 只对其余真正多余的节点报告/恢复。
+          const extra: Node[] = []
+          for (const n of leftover) {
+            if (isHydrationMetadataNode(n)) {
               if (n.parentNode === container) container.removeChild(n)
+            } else {
+              extra.push(n)
+            }
+          }
+          if (extra.length > 0) {
+            const recovered = ctx.recover === "client"
+            reportMismatch({
+              kind: "extra",
+              message: `unmatched nodes remain in container (${extra.length})`,
+              recovered,
+            })
+            // 客户端重建模式下多余的服务端节点会被移除，DOM 以客户端为准。
+            if (recovered) {
+              for (const n of extra) {
+                if (n.parentNode === container) container.removeChild(n)
+              }
             }
           }
         }

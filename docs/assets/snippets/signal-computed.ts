@@ -9,4 +9,3 @@ console.log(doubled.get()) // 2
 count.set(5)
 console.log(doubled.get()) // 10
 
-// derived(fn) 是 computed 的别名，已弃用——新代码请直接使用 computed

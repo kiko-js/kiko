@@ -43,6 +43,7 @@ export type {
   PathParams,
   ParamsOf,
   RoutePaths,
+  ResolveNavPath,
   NavPath,
   RouterPaths,
   RouteMeta,

@@ -28,9 +28,8 @@ export function App() {
     { id: 2, text: "水合后可增删" },
     { id: 3, text: "keyed For 就地更新" },
   ])
-  // 服务端生成的时间：字符串模式（/）随信号状态嵌入页面，hydrate
-  // 恢复后显示的仍是服务端快照；流式模式（/stream）不嵌状态，水合后被客户端
-  // 初始值替换——两条路由的可见差异，演示状态序列化的作用。
+  // 服务端生成的时间：两条路由都由 renderToPage / renderToStreamPage 随页面
+  // 嵌入信号状态，hydrate 恢复后显示的仍是服务端快照。
   const renderedAt = createSignal(new Date().toLocaleTimeString("zh-CN"))
   const doubled = computed(() => count.get() * 2)
 
@@ -115,10 +114,7 @@ export function App() {
         <p>
           服务端渲染时间：<strong>{renderedAt}</strong>
         </p>
-        <p class="muted">
-          字符串路由嵌入了 kiko-state
-          快照，水合后仍显示服务端时间；流式路由不嵌状态，水合后变为客户端时间。
-        </p>
+        <p class="muted">两条路由都在页面末尾嵌入 kiko-state 快照，水合后仍显示服务端时间。</p>
       </section>
     </main>
   )

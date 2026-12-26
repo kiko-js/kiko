@@ -164,8 +164,13 @@ describe("renderToStream — 异步 Suspend", () => {
 
     const chunks = await streamToChunks(stream)
     const html = chunks.join("")
-    // 最终输出包含同步头部 + suspend 标记 + 异步内容
-    expect(html).toBe("<div><h1>Sync Header</h1><!--suspend--><p>loaded</p><!--/suspend--></div>")
+    // 同步头部 + fallback 区段（骨架先 flush），迟到内容以模板 + 替换脚本追加，
+    // 流末尾由脚本原位替换 fallback。
+    expect(html).toContain("<div><h1>Sync Header</h1><!--suspend--><!--suspend-fallback:")
+    expect(html).toContain("<p>loading</p><!--/suspend-fallback--><!--/suspend--></div>")
+    expect(html).toContain("<template data-kiko-suspend=")
+    expect(html).toContain("> <p>loaded</p></template>".replace("> ", ">"))
+    expect(html).toContain("<script")
   })
   it("同步内容在异步 resolve 前已 flush（TTFB 优势）", async () => {
     const asyncContent = wait(30).then(() => jsx("p", { children: "loaded" }))
@@ -189,10 +194,11 @@ describe("renderToStream — 异步 Suspend", () => {
       const { done, value } = await reader.read()
       if (done) break
       syncParts.push(value)
-      // 一旦收到 suspend 标记，说明同步骨架已完整输出
-      if (syncParts.join("").includes("<!--suspend-->")) break
+      // 收到 fallback 内容，说明同步骨架（含 Suspense 骨架）已完整输出
+      if (syncParts.join("").includes("<p>loading</p>")) break
     }
-    expect(syncParts.join("")).toBe("<div><h1>Sync</h1><!--suspend-->")
+    expect(syncParts.join("")).toContain("<div><h1>Sync</h1><!--suspend--><!--suspend-fallback:")
+    expect(syncParts.join("")).toContain("<p>loading</p>")
 
     // 等待剩余内容（异步 resolve 后）
     const rest: string[] = []
@@ -201,7 +207,9 @@ describe("renderToStream — 异步 Suspend", () => {
       if (done) break
       rest.push(value)
     }
-    expect(rest.join("")).toBe("<p>loaded</p><!--/suspend--></div>")
+    expect(rest.join("")).toContain("<!--/suspend-fallback--><!--/suspend--></div>")
+    expect(rest.join("")).toContain("<template data-kiko-suspend=")
+    expect(rest.join("")).toContain("<p>loaded</p></template>")
   })
 })
 
@@ -218,9 +226,11 @@ describe("renderToStream — 异步 Suspend reject", () => {
           children: Promise.reject(new Error("boom")),
         }),
       )
-      expect((await streamToChunks(stream)).join("")).toBe(
-        "<!--suspend--><p>load failed</p><!--/suspend-->",
-      )
+      const html = (await streamToChunks(stream)).join("")
+      expect(html).toContain("<!--suspend--><!--suspend-fallback:")
+      expect(html).toContain("<p>load failed</p><!--/suspend-fallback--><!--/suspend-->")
+      expect(html).toContain("<template data-kiko-suspend=")
+      expect(html).toContain("<p>load failed</p></template>")
       expect(reported).toHaveLength(1)
     } finally {
       // @ts-ignore
@@ -239,9 +249,10 @@ describe("renderToStream — 异步 Suspend reject", () => {
           children: [Promise.resolve("fine"), Promise.reject(new Error("boom"))],
         }),
       )
-      expect((await streamToChunks(stream)).join("")).toBe(
-        "<!--suspend-->load failed<!--/suspend-->",
-      )
+      const html = (await streamToChunks(stream)).join("")
+      expect(html).toContain("<!--suspend--><!--suspend-fallback:")
+      expect(html).toContain("load failed<!--/suspend-fallback--><!--/suspend-->")
+      expect(html).toContain("<template data-kiko-suspend=")
     } finally {
       // @ts-ignore
       globalThis.reportError = original
@@ -330,5 +341,168 @@ describe("renderToStream — NoSSR 抠洞", () => {
     const html = (await streamToChunks(stream)).join("")
     expect(html).toBe("<!--nossr--><p>骨架屏</p>")
     expect(invoked).toBe(false)
+  })
+})
+
+describe("renderToStream — 流式 Suspense fallback 协议", () => {
+  it("fallback 立即可见（resolve 前已 flush），迟到内容在流末尾以模板+脚本追加", async () => {
+    const asyncContent = wait(30).then(() => jsx("p", { children: "loaded" }))
+    const stream = renderToStream(() =>
+      jsx("div", {
+        children: jsx(Suspend, {
+          fallback: jsx("p", { children: "loading" }),
+          children: asyncContent,
+        }),
+      }),
+    )
+    const reader = stream.getReader()
+    let syncHtml = ""
+    const deadline = Date.now() + 10
+    while (Date.now() < deadline) {
+      const chunk = await Promise.race([
+        reader.read(),
+        new Promise<{ done: boolean; value?: string }>(resolve =>
+          setTimeout(() => resolve({ done: true }), 5),
+        ),
+      ])
+      if (chunk.value) syncHtml += chunk.value
+      if (syncHtml.includes("<!--/suspend-->")) break
+    }
+    expect(syncHtml).toContain("<!--suspend-->")
+    expect(syncHtml).toContain("<!--suspend-fallback:")
+    expect(syncHtml).toContain("<p>loading</p><!--/suspend-fallback--><!--/suspend-->")
+    expect(syncHtml).not.toContain("<p>loaded</p>")
+
+    let rest = ""
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      rest += value
+    }
+    expect(rest).toContain("<template data-kiko-suspend=")
+    expect(rest).toContain("<p>loaded</p></template>")
+    expect(rest).toContain("data-kiko-suspend-apply")
+  })
+
+  it("异步边界不阻塞后续同步内容", async () => {
+    const late = wait(50).then(() => jsx("p", { children: "late" }))
+    const stream = renderToStream(() =>
+      jsx("div", {
+        children: [
+          jsx(Suspend, { fallback: "wait", children: late }),
+          jsx("footer", { children: "after" }),
+        ],
+      }),
+    )
+    const reader = stream.getReader()
+    let first = ""
+    const deadline = Date.now() + 10
+    while (Date.now() < deadline) {
+      const chunk = await Promise.race([
+        reader.read(),
+        new Promise<{ done: boolean; value?: string }>(resolve =>
+          setTimeout(() => resolve({ done: true }), 5),
+        ),
+      ])
+      if (chunk.value) first += chunk.value
+      if (first.includes("<footer>after</footer>")) break
+    }
+    expect(first).toContain("wait<!--/suspend-fallback-->")
+    expect(first).toContain("<footer>after</footer>")
+    expect(first).not.toContain("<p>late</p>")
+    await reader.cancel()
+  })
+
+  it("嵌套 Suspense：内层先替换、外层完成后整体换入最终内容", async () => {
+    const inner = wait(20).then(() => jsx("span", { children: "inner" }))
+    const outer = wait(40).then(() => jsx("b", { children: "outer" }))
+    const stream = renderToStream(() =>
+      jsx("div", {
+        children: jsx(Suspend, {
+          fallback: jsx("i", { children: "outer-fb" }),
+          children: outer,
+        }),
+      }),
+    )
+    const html = (await streamToChunks(stream)).join("")
+    expect(html).toContain("<i>outer-fb</i>")
+    expect(html).toContain("<b>outer</b></template>")
+    expect((html.match(/data-kiko-suspend="/g) ?? []).length).toBe(1)
+    void inner
+  })
+
+  it("内层 Suspense 位于外层内容里：外层迟到模板保留内层边界标记", async () => {
+    const inner = wait(10).then(() => jsx("span", { children: "inner" }))
+    const outer = wait(40).then(() =>
+      jsx("div", {
+        children: jsx(Suspend, {
+          fallback: jsx("i", { children: "inner-fb" }),
+          children: inner,
+        }),
+      }),
+    )
+    const html = (
+      await streamToChunks(
+        renderToStream(() =>
+          jsx("div", {
+            children: jsx(Suspend, {
+              fallback: jsx("i", { children: "outer-fb" }),
+              children: outer,
+            }),
+          }),
+        ),
+      )
+    ).join("")
+    // 首屏只显示外层 fallback；内层随外层内容一起只在迟到模板里出现
+    expect(html).toContain("<i>outer-fb</i>")
+    expect(html).toContain("<template data-kiko-suspend=")
+    // 外层模板内联内层的最终内容，并保留内层 `<!--suspend-->...<!--/suspend-->` 边界
+    expect(html).toContain(
+      '<template data-kiko-suspend="10"><div><!--suspend--><span>inner</span><!--/suspend--></div></template>',
+    )
+  })
+})
+
+describe("renderToStream — 替换脚本实际执行", () => {
+  it("浏览器执行替换脚本后 fallback 原位换为迟到内容，模板与脚本自删", async () => {
+    const html = await new Promise<string>((resolve, reject) => {
+      const stream = renderToStream(() =>
+        jsx("div", {
+          children: jsx(Suspend, {
+            fallback: jsx("p", { children: "loading" }),
+            children: Promise.resolve(jsx("section", { children: "loaded" })),
+          }),
+        }),
+      )
+      let out = ""
+      ;(async () => {
+        try {
+          const reader = stream.getReader()
+          for (;;) {
+            const { done, value } = await reader.read()
+            if (done) break
+            out += value
+          }
+          resolve(out)
+        } catch (e) {
+          reject(e)
+        }
+      })()
+    })
+    // 只保留脚本末尾（document 解析结果），在 happy-dom 文档中执行替换脚本。
+    const holder = document.createElement("div")
+    holder.innerHTML = html
+    const scripts = Array.from(holder.querySelectorAll("script[data-kiko-suspend-apply]"))
+    expect(scripts.length).toBe(1)
+    // 把节点放进文档，脚本用 document.currentScript/querySelector 定位；直接 eval 注入。
+    document.body.appendChild(holder)
+    for (const script of scripts) {
+      new Function(script.textContent ?? "")()
+    }
+    expect(holder.textContent).not.toContain("loading")
+    expect(holder.textContent).toContain("loaded")
+    expect(holder.querySelector("template[data-kiko-suspend]")).toBeNull()
+    expect(holder.querySelector("script[data-kiko-suspend-apply]")).toBeNull()
+    holder.remove()
   })
 })

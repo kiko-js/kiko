@@ -18,7 +18,7 @@ const TOC: TocItem[] = [
     id: "derive",
     label: "派生计算",
     children: [
-      { id: "computed", label: "computed / derived" },
+      { id: "computed", label: "computed" },
       { id: "watch", label: "toSignalValue / watchValue" },
     ],
   },
@@ -126,7 +126,7 @@ render(
       <section id="derive" class="api-section">
         <h2>派生计算</h2>
 
-        <h3 id="computed">computed / derived</h3>
+        <h3 id="computed">computed</h3>
         <table>
           <thead>
             <tr>
@@ -144,17 +144,6 @@ render(
                 <code>computed&lt;T&gt;(fn: () =&gt; T): Signal.Computed&lt;T&gt;</code>
               </td>
               <td>创建只读派生信号，自动追踪依赖；依赖变化时按需重算。</td>
-            </tr>
-            <tr>
-              <td>
-                <code>derived</code>
-              </td>
-              <td>
-                <code>derived&lt;T&gt;(fn: () =&gt; T): Signal.Computed&lt;T&gt;</code>
-              </td>
-              <td>
-                已弃用：<code>computed</code> 的别名。请直接使用 <code>computed</code>。
-              </td>
             </tr>
           </tbody>
         </table>
@@ -396,6 +385,13 @@ render(
             <strong>旧引用保持有效：</strong>读取始终经过实时根节点，父级替换后旧引用读到新值。
           </li>
         </ul>
+        <p class="note">
+          store 的快照是深冻结的（缓存复用，重复读取同一版本直接命中）。数组按索引或{" "}
+          <code>store.items.length.set(n)</code> 写入会联动 <code>length</code>{" "}
+          与受影响的索引信号；非索引 key 与 <code>push()</code> 等原生 mutator 会明确抛错。在{" "}
+          <code>computed</code> 内写 store 会被拒绝（冷热路径一致），
+          不会留下半提交状态。旧代理在其路径被裁剪失效后会拒绝读写。
+        </p>
         <CodeBlock src="./assets/snippets/signal-store.ts" lang="ts" />
       </section>
 
@@ -447,6 +443,15 @@ render(
             </tr>
           </tbody>
         </table>
+        <p class="note">
+          fetcher 的第二个参数是 <code>{"{ signal: AbortSignal }"}</code>：新请求、
+          <code>refetch()</code> 或 <code>dispose()</code> 会中止在途请求。传给{" "}
+          <code>
+            fetch(url, {"{"} signal {"}"})
+          </code>{" "}
+          即可取消网络请求。<code>source</code> getter 里读取的信号会被追踪，fetcher
+          内部的信号读取不会成为重新拉取的依赖。
+        </p>
         <CodeBlock src="./assets/snippets/signal-resource.ts" lang="ts" />
       </section>
 

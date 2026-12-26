@@ -17,6 +17,21 @@ export const ERROR_BOUNDARY_MARKER = "error-boundary"
 export const SUSPEND_MARKER = "suspend"
 /** Suspend 内容结束标记(水合对齐的右边界) */
 export const SUSPEND_END_MARKER = "/suspend"
+/** 流式 Suspend 的 fallback 区段标记前缀：fallback 立即可见，迟到内容以
+ *  `<!--/suspend-fallback-->` 关闭（原位替换由流内联脚本完成）。带 `:id`
+ *  后缀的起始标记与该 id 的迟到 `<template>` 对应。 */
+export const SUSPEND_FALLBACK_MARKER = "suspend-fallback"
+export const SUSPEND_FALLBACK_END_MARKER = "/suspend-fallback"
+
+/** 带 id 的流式 fallback 起始标记文本（`suspend-fallback:<id>`） */
+export function suspendFallbackStartMarker(id: string): string {
+  return `${SUSPEND_FALLBACK_MARKER}:${id}`
+}
+
+/** 是否为流式 fallback 起始标记（带或不带 id） */
+export function isSuspendFallbackStartMarker(data: string): boolean {
+  return data === SUSPEND_FALLBACK_MARKER || data.startsWith(`${SUSPEND_FALLBACK_MARKER}:`)
+}
 /** NoSSR 抠洞锚：SSR 只输出 fallback（骨架），水合后客户端填充真实内容 */
 export const NOSSR_MARKER = "nossr"
 
@@ -33,6 +48,11 @@ export const STYLE_ANCHOR_TEXT = "kiko-style"
 /** SSR 端 scoped-style 内嵌标记:由最近的序列化祖先元素提取并挂到自身 attrs */
 export const SCOPE_MARKER_PREFIX = "<!--kiko-scope:"
 export const SCOPE_MARKER_SUFFIX = "-->"
+
+/** 流式 Suspense 迟到内容 `<template>` 的属性名（脚本按它找到模板）。 */
+export const SUSPEND_TEMPLATE_ATTR = "data-kiko-suspend"
+/** 流式 Suspense 替换脚本的属性名（水合端据此识别并丢弃传输节点）。 */
+export const SUSPEND_APPLY_ATTR = "data-kiko-suspend-apply"
 
 /** 控制流标记的 SSR HTML 形式(`<!--text-->`) */
 export function markerHtml(text: string): string {

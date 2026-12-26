@@ -16,7 +16,13 @@ export {
   type HmrHelloMessage,
   type HmrPongMessage,
 } from "./protocol"
-export { createHmrHub, type HmrHub, type HmrHubOptions, type HmrSink } from "./server"
+export {
+  createHmrHub,
+  isHmrOriginAllowed,
+  type HmrHub,
+  type HmrHubOptions,
+  type HmrSink,
+} from "./server"
 export {
   DEV_CACHE_PARAM,
   DEV_HASHED_ASSET,

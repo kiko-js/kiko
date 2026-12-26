@@ -169,3 +169,29 @@ describe("bindHmrSocket", () => {
     hub.close()
   })
 })
+
+describe("watcher file roots", () => {
+  it("maps a file root to its own module id instead of doubling the basename", async () => {
+    const { createPathWatcher } = await import("../src/watcher")
+    const dir = await mkdtemp(join(tmpdir(), "kiko-hmr-file-root-"))
+    const file = join(dir, "counter.tsx")
+    await writeFile(file, "export const x = 1\n")
+    const changed: string[][] = []
+    const stop = createPathWatcher({
+      roots: [file],
+      cwd: dir,
+      debounceMs: 5,
+      onChange: modules => changed.push(modules),
+    })
+    try {
+      await writeFile(file, "export const x = 2\n")
+      const start = Date.now()
+      while (changed.length === 0 && Date.now() - start < 2000) {
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+      expect(changed.flat()).toEqual(["counter.tsx"])
+    } finally {
+      stop()
+    }
+  })
+})

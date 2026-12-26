@@ -115,8 +115,8 @@ createServer(toNodeListener(hmr)).listen(3000)
 
 ```bash
 bun install          # 安装依赖（workspaces：packages/*、examples/*、docs）
-bun run build        # 构建三个包到 dist/（JS + .d.ts 声明）
-bun run test         # 全量测试（会先自动构建）
+bun run build        # 构建四个包到 dist/（JS + .d.ts 声明）
+bun run test         # 全量测试（先 `bun run build`）
 bun run lint         # oxlint
 bun run fmt          # oxfmt 格式化
 bun run site:build   # 构建文档站（会先自动构建）

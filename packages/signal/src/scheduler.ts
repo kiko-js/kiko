@@ -85,6 +85,10 @@ function flushEffects(): void {
  * Run `fn` with effect flushing deferred until it returns. Multiple signal
  * writes inside `fn` produce a single effect run per scheduled effect.
  * Nestable; only the outermost batch triggers the flush.
+ *
+ * Synchronous only: the batch ends when `fn` returns. An async `fn` is NOT
+ * awaited — signal writes after the first `await` flush as usual. Await inside
+ * `fn` and call `batch` again around later writes if they must coalesce.
  */
 export function batch<T>(fn: () => T): T {
   batchDepth++

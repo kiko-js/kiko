@@ -297,3 +297,40 @@ describe("hmr registry", () => {
     expect(container.querySelectorAll("div").length).toBe(0)
   })
 })
+
+describe("hmr registry — stale-instance regressions", () => {
+  it("a fresh render after initial load does not claim the old instance", () => {
+    const { hmr, container } = setup()
+    const App = (props: { init: number }) => {
+      const n = createSignal(props.init)
+      return jsx("div", { children: n })
+    }
+    hmr.beginModule("fresh.tsx")
+    const wrapper = hmr.ref("fresh.tsx", "App", App) as never
+    hmr.endModule("fresh.tsx")
+    render(jsx(wrapper, { init: 5 }), container)
+    expect(container.textContent).toBe("5")
+    render(jsx(wrapper, { init: 999 }), container)
+    expect(container.textContent).toBe("999")
+  })
+
+  it("an old wrapper mounts the latest implementation after an update", async () => {
+    const { hmr, container } = setup()
+    const other = document.createElement("div")
+    document.body.appendChild(other)
+    const v1 = () => jsx("p", { children: "v1" })
+    const v2 = () => jsx("p", { children: "v2" })
+    hmr.beginModule("stale.tsx")
+    const wrapper = hmr.ref("stale.tsx", "C", v1) as never
+    hmr.endModule("stale.tsx")
+    render(jsx(wrapper, {}), container)
+    hmr.beginModule("stale.tsx")
+    hmr.ref("stale.tsx", "C", v2)
+    hmr.endModule("stale.tsx")
+    hmr.moduleUpdated("stale.tsx", null)
+    await flushMicro()
+    render(jsx(wrapper, {}), other)
+    expect(other.textContent).toBe("v2")
+    other.remove()
+  })
+})

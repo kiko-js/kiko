@@ -1,6 +1,12 @@
 import { noCacheHeaders } from "../cache"
 import { decodeHmrMessage, encodeHmrMessage, HMR_PROTOCOL_VERSION } from "../protocol"
-import { createHmrHub, type HmrHub, type HmrHubOptions, type HmrSink } from "../server"
+import {
+  createHmrHub,
+  isHmrOriginAllowed,
+  type HmrHub,
+  type HmrHubOptions,
+  type HmrSink,
+} from "../server"
 import { createPathWatcher, DEFAULT_HMR_INCLUDE, resolveWatchRoots } from "../watcher"
 
 /**
@@ -43,7 +49,10 @@ export interface BunHmrSocket {
   close(code?: number, reason?: string): void
 }
 
-export interface BunHmrOptions extends Pick<HmrHubOptions, "heartbeatMs" | "onMessage"> {
+export interface BunHmrOptions extends Pick<
+  HmrHubOptions,
+  "heartbeatMs" | "onMessage" | "allowedOrigins"
+> {
   /** 端点路径；默认 `/hmr`。 */
   path?: string
   /** 复用已有 Hub；不传则新建。 */
@@ -118,6 +127,9 @@ export function createBunHmr(options: BunHmrOptions = {}): BunHmr {
     const upgrade = request.headers.get("upgrade")
     if (upgrade?.toLowerCase() === "websocket") {
       const headers = noCacheHeaders({ "content-type": "text/plain; charset=utf-8" })
+      if (!isHmrOriginAllowed(request, options.allowedOrigins)) {
+        return new Response("Forbidden", { status: 403, headers })
+      }
       if (!server) return new Response("WebSocket upgrade unsupported", { status: 426, headers })
       const upgraded = server.upgrade(request, { data: { kikoHmr: path } })
       if (upgraded) return undefined

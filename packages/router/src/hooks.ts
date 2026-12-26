@@ -5,27 +5,23 @@ import {
 } from "./context"
 import { isActivePath } from "./components"
 import { createMatcher } from "./matcher"
+import { toReactive, type ReactiveSnapshot } from "./reactive"
 import { navigateFrom } from "./utils"
 import { Signal } from "signal-polyfill"
 import type { NavPath, RouteLocation, RouteParams, RouteQuery, Router } from "./types"
 
-/** A live snapshot: call it like an accessor, read `.get()`, or access fields directly. */
-export type ReactiveSnapshot<T> = T & {
-  (): T
-  get(): T
-}
+export type { ReactiveSnapshot }
 
-function toReactive<T>(signal: Signal.State<T> | Signal.Computed<T>): ReactiveSnapshot<T> {
-  const accessor = (() => signal.get()) as unknown as ReactiveSnapshot<T>
-  return new Proxy(accessor, {
-    apply: () => signal.get(),
-    get: (_target, prop) => {
-      if (prop === "get") return () => signal.get()
-      if (prop === "then" || prop === "catch" || prop === "finally") return undefined
-      return (signal.get() as Record<PropertyKey, unknown>)[prop]
-    },
-    has: (_target, prop) => prop === "get" || prop in (signal.get() as object),
-  })
+// useMatch 的 matcher 按 pattern 缓存：同一 pattern 的重复渲染/多组件共享
+// 编译结果，避免每次 hook 调用都重新编译正则。
+const matcherCache = new Map<string, ReturnType<typeof createMatcher>>()
+function matcherFor(pattern: string): ReturnType<typeof createMatcher> {
+  let matcher = matcherCache.get(pattern)
+  if (!matcher) {
+    matcher = createMatcher([{ path: pattern }])
+    matcherCache.set(pattern, matcher)
+  }
+  return matcher
 }
 
 /** 获取当前活动的 router */
@@ -97,7 +93,7 @@ export function useIsActive(to: string, opts?: { exact?: boolean }): ReactiveSna
  */
 export function useMatch(pattern: string): ReactiveSnapshot<RouteParams | null> {
   const router = useRouter()
-  const matcher = createMatcher([{ path: pattern }])
+  const matcher = matcherFor(pattern)
   const signal = new Signal.Computed(() => {
     const matches = matcher.matchAll(router.path.get())
     return matches.length > 0 ? matches[matches.length - 1]!.params : null

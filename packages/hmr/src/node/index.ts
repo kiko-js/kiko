@@ -1,7 +1,13 @@
 import type { IncomingMessage, ServerResponse } from "node:http"
 import { noCacheHeaders } from "../cache"
 import { encodeHmrMessage, HMR_PROTOCOL_VERSION } from "../protocol"
-import { createHmrHub, type HmrHub, type HmrHubOptions, type HmrSink } from "../server"
+import {
+  createHmrHub,
+  isHmrOriginAllowed,
+  type HmrHub,
+  type HmrHubOptions,
+  type HmrSink,
+} from "../server"
 import { createPathWatcher, DEFAULT_HMR_INCLUDE, resolveWatchRoots } from "../watcher"
 
 /**
@@ -29,7 +35,10 @@ export interface NodeSocketLike {
   off?(event: string, listener: (...args: unknown[]) => void): unknown
 }
 
-export interface NodeHmrOptions extends Pick<HmrHubOptions, "heartbeatMs" | "onMessage"> {
+export interface NodeHmrOptions extends Pick<
+  HmrHubOptions,
+  "heartbeatMs" | "onMessage" | "allowedOrigins"
+> {
   /** 端点路径；默认 `/hmr`。 */
   path?: string
   /** 复用已有 Hub；不传则新建。 */
@@ -51,8 +60,11 @@ export interface NodeHmr {
   readonly hub: HmrHub
   /** 非本端点返回 `undefined`，可交给上层框架继续处理。 */
   fetch(request: Request): Response | Promise<Response> | undefined
-  /** 把 EventEmitter 风格 WebSocket 接进 Hub，返回解绑函数。 */
-  bindSocket(socket: NodeSocketLike): () => void
+  /**
+   * 把 EventEmitter 风格 WebSocket 接进 Hub，返回解绑函数。传入原始升级
+   * 请求（含 Origin 头）时会先做 Origin 校验，拒绝时直接关闭 socket。
+   */
+  bindSocket(socket: NodeSocketLike, request?: Pick<IncomingMessage, "headers">): () => void
   /** 广播模块更新（watcher 之外也可手动调用）。 */
   publish(modules: string | string[]): void
   /** 广播整页重载。 */
@@ -92,7 +104,24 @@ export function createNodeHmr(options: NodeHmrOptions = {}): NodeHmr {
     path,
     hub,
     fetch,
-    bindSocket: socket => bindHmrSocket(hub, socket),
+    bindSocket: (socket, request) => {
+      if (!request) return bindHmrSocket(hub, socket)
+      const origin = request.headers.origin
+      if (
+        typeof origin === "string" &&
+        !isHmrOriginAllowed(
+          {
+            url: `http://${request.headers.host ?? "localhost"}`,
+            headers: new Headers({ origin }),
+          },
+          options.allowedOrigins,
+        )
+      ) {
+        socket.close(1008, "Forbidden origin")
+        return () => {}
+      }
+      return bindHmrSocket(hub, socket)
+    },
     publish: modules => hub.publish(modules),
     reload: reason => hub.reload(reason),
     close() {

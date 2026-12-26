@@ -204,3 +204,18 @@ describe("createBunHmr", () => {
     }
   })
 })
+
+describe("createBunHmr origin validation", () => {
+  it("rejects a cross-origin WebSocket upgrade with 403", async () => {
+    const hmr = createBunHmr({ heartbeatMs: 0 })
+    const server = { upgrade: () => true, timeout: () => {} }
+    const response = await hmr.fetch(
+      new Request("http://localhost:3000/hmr", {
+        headers: { upgrade: "websocket", origin: "http://evil.test" },
+      }),
+      server,
+    )
+    expect(response?.status).toBe(403)
+    hmr.close()
+  })
+})

@@ -1,5 +1,5 @@
 /** @jsxImportSource @kikojs/dom */
-import { renderToPage, renderToStream, withSSRScope } from "@kikojs/dom/server"
+import { renderToPage, renderToStreamPage } from "@kikojs/dom/server"
 import { withDevCache } from "@kikojs/hmr"
 import { App } from "./src/App"
 
@@ -68,40 +68,37 @@ Bun.serve({
         { url: url.pathname },
       )
     }
-    // 流式不嵌入信号状态：hydrate() 找不到 kiko-state 脚本块时
-    // 自动按客户端初始值水合。
+    // 流式整页：renderToStreamPage 内部包了 withSSRScope + 信号捕获，流末尾
+    // 追加 kiko-state 状态脚本；客户端 hydrate() 同样自动恢复服务端快照。
+    // 流式 Suspense 先输出 fallback 区段，迟到内容后补（见 @kikojs/dom 文档）。
     if (url.pathname === "/stream") {
-      return withSSRScope(() => {
-        const content = renderToStream(() => <App />, { signal: req.signal })
-        // 流式只能追加、无法回溯：骨架 head 立即 flush（低 TTFB），组件树流
-        // 接在其后，收尾补 tail。断开时 cancel 透传给渲染器停止渲染。
-        const shell = new ReadableStream<string>({
-          async start(controller) {
-            controller.enqueue(pageHead())
-            try {
-              const reader = content.getReader()
-              for (;;) {
-                const { done, value } = await reader.read()
-                if (done) break
-                controller.enqueue(value)
-              }
-              controller.enqueue(pageTail())
-              controller.close()
-            } catch (e) {
-              controller.error(e)
+      const content = renderToStreamPage(() => <App />, { signal: req.signal })
+      const shell = new ReadableStream<string>({
+        async start(controller) {
+          controller.enqueue(pageHead())
+          try {
+            const reader = content.getReader()
+            for (;;) {
+              const { done, value } = await reader.read()
+              if (done) break
+              controller.enqueue(value)
             }
-          },
-          cancel(reason) {
-            content.cancel(reason)
-          },
-        })
-        return withDevCache(
-          new Response(shell, {
-            headers: { "content-type": "text/html; charset=utf-8" },
-          }),
-          { url: url.pathname },
-        )
+            controller.enqueue(pageTail())
+            controller.close()
+          } catch (e) {
+            controller.error(e)
+          }
+        },
+        cancel(reason) {
+          content.cancel(reason)
+        },
       })
+      return withDevCache(
+        new Response(shell, {
+          headers: { "content-type": "text/html; charset=utf-8" },
+        }),
+        { url: url.pathname },
+      )
     }
 
     return new Response("Not found", { status: 404 })
@@ -110,4 +107,4 @@ Bun.serve({
 
 console.log(`SSR demo running at http://localhost:${PORT}`)
 console.log("  /       字符串模式：全量渲染 + 信号状态嵌入（kiko-state）")
-console.log("  /stream 流式模式：同步骨架先发，Suspend 内容 resolve 后补发")
+console.log("  /stream 流式模式：同步骨架 + Suspend fallback 先发，迟到内容原位替换，状态随流发送")

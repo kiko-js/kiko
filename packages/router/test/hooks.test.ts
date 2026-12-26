@@ -239,4 +239,43 @@ describe("router hooks", () => {
 
     router.dispose()
   })
+
+  it("reactive snapshots are safe for null/primitive values and support object introspection", async () => {
+    window.history.replaceState(null, "", "/users/42?tab=a&tag=x&tag=y")
+    const router = createRouter({ mode: "path", routes })
+
+    const params = withRouter(router, () => useParams())
+    expect(Object.keys(params)).toEqual(["id"])
+    const spread: Record<string, unknown> = { ...params }
+    expect(spread).toEqual({ id: "42" })
+    expect(JSON.stringify(params)).toBe('{"id":"42"}')
+    expect("id" in params).toBe(true)
+    expect("missing" in params).toBe(false)
+
+    // useMatch miss returns null: reading fields / spreading must not throw.
+    const miss = withRouter(router, () => useMatch("/nope/:id"))
+    expect(miss.get()).toBeNull()
+    expect((miss as Record<string, unknown>).id).toBeUndefined()
+    const missSpread: Record<string, unknown> = { ...miss }
+    expect(missSpread).toEqual({})
+    expect(JSON.stringify(miss)).toBe("null")
+
+    // useIsActive returns a primitive: reading fields is safe too.
+    const active = withRouter(router, () => useIsActive("/users"))
+    expect(active.get()).toBe(true)
+    expect((active as unknown as Record<string, unknown>).foo).toBeUndefined()
+    expect("length" in active).toBe(false)
+
+    router.dispose()
+  })
+
+  it("useMatch caches its compiled matcher per pattern", () => {
+    const router = createRouter({ mode: "path", routes })
+    const first = withRouter(router, () => useMatch("/users/:id"))
+    const second = withRouter(router, () => useMatch("/users/:id"))
+    expect(first).not.toBe(second)
+    // Both snapshots read the same router signal and stay in sync.
+    expect(first.get()).toEqual(second.get())
+    router.dispose()
+  })
 })

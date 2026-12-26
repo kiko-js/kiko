@@ -37,6 +37,33 @@ export interface HmrHubOptions {
   heartbeatMs?: number
   /** 收到客户端消息时回调（如 hello / pong）。 */
   onMessage?(message: HmrClientMessage, sink: HmrSink | null): void
+  /**
+   * 允许连接/发送消息的 Origin 白名单；默认只允许同源（请求 URL 的 origin）。
+   * 传 `"*"` 关闭校验（仅建议本地可信网络使用）。无 Origin 头（curl / 非浏览器
+   * 客户端）默认放行——浏览器跨源请求一定带 Origin。
+   */
+  allowedOrigins?: readonly string[] | "*"
+}
+
+/**
+ * 校验一个 HMR 请求的 Origin 是否允许。默认策略：无 Origin 放行；有 Origin
+ * 时必须与请求 URL 同源（或显式列在 allowedOrigins 中）。WebSocket 不受
+ * 浏览器 CORS 保护，宿主在升级前应调用本函数（Bun 接入已内置，Node 的
+ * `bindSocket` 可传原始 IncomingMessage 自动校验）。
+ */
+export function isHmrOriginAllowed(
+  request: Pick<Request, "url" | "headers">,
+  allowedOrigins?: readonly string[] | "*",
+): boolean {
+  const origin = request.headers.get("origin")
+  if (!origin) return true
+  if (allowedOrigins === "*") return true
+  if (allowedOrigins?.includes(origin)) return true
+  try {
+    return origin === new URL(request.url).origin
+  } catch {
+    return false
+  }
 }
 
 export interface HmrHub {
@@ -162,6 +189,9 @@ export function createHmrHub(options: HmrHubOptions = {}): HmrHub {
   }
 
   const handle = async (request: Request): Promise<Response> => {
+    if (!isHmrOriginAllowed(request, options.allowedOrigins)) {
+      return endpointResponse("Forbidden", { status: 403 })
+    }
     const method = request.method.toUpperCase()
     if (method === "OPTIONS") {
       return endpointResponse(null, { status: 204, headers: { allow: METHODS } })

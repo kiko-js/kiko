@@ -101,14 +101,19 @@ export function createPathHistory(
   base = "",
   env: BrowserHistoryEnv = getBrowserEnv(),
 ): HistoryAdapter {
-  const normalizedBase = base.replace(/\/$/, "")
+  // 与 router 的 base 规范化一致：去尾斜杠、补前导斜杠、"/" 视为无 base。
+  const normalizedBase =
+    !base || base === "/" ? "" : (base.startsWith("/") ? base : "/" + base).replace(/\/+$/, "")
 
   const read = (): HistoryLocation => {
-    const full = env.location.pathname + env.location.search
-    const path =
-      normalizedBase && (full === normalizedBase || full.startsWith(normalizedBase + "/"))
-        ? full.slice(normalizedBase.length) || "/"
-        : full || "/"
+    // base 只与 pathname 比较：把 search 拼进 path 再比会因 "?q=1" 导致
+    // "/app?q=1" 匹配不上 base "/app"，base 被静默忽略。
+    const pathname = env.location.pathname
+    const matchedBase =
+      normalizedBase !== "" &&
+      (pathname === normalizedBase || pathname.startsWith(normalizedBase + "/"))
+    const stripped = matchedBase ? pathname.slice(normalizedBase.length) || "/" : pathname || "/"
+    const path = stripped + env.location.search
     return { path, hash: env.location.hash.slice(1), state: unwrapState(env.history.state) }
   }
 

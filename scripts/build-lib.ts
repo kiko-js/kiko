@@ -21,7 +21,7 @@
  * .d.ts declarations with tsc.
  */
 
-import { rm, writeFile } from "node:fs/promises"
+import { readdir, readFile, rm, writeFile } from "node:fs/promises"
 import { execFileSync } from "node:child_process"
 import { createRequire } from "node:module"
 import { dirname, resolve } from "node:path"
@@ -88,8 +88,9 @@ export async function buildPackage(opts: BuildOptions): Promise<void> {
 
   const outputs = result.metafile ? result.metafile.outputs : {}
   for (const path of Object.keys(outputs).sort()) {
-    const bytes = outputs[path].bytes
-    console.log("  " + path + "  " + (bytes / 1024).toFixed(2) + " KB")
+    const output = outputs[path]
+    if (!output) continue
+    console.log("  " + path + "  " + (output.bytes / 1024).toFixed(2) + " KB")
   }
 
   // Runtime-safe tsconfig for the built output. Bun resolves a module's bare
@@ -118,5 +119,36 @@ export async function buildPackage(opts: BuildOptions): Promise<void> {
     execFileSync(host, [tscBin, "-p", "tsconfig.build.json"], { stdio: "inherit" })
   } catch (err) {
     process.exit((err as { status?: number }).status || 1)
+  }
+
+  // NodeNext consumers require explicit file extensions in relative declaration
+  // specifiers (TS2834/TS2835). The repo itself compiles with
+  // `moduleResolution: bundler`, so tsc emits `./signal` instead of `./signal.js`.
+  // Rewrite them after emit — only relative specifiers, only when no extension
+  // (or a directory import) is already present.
+  await rewriteDeclarationExtensions(resolve("dist"))
+}
+
+const DTS_SPECIFIER = /(from\s+|import\s*\(\s*)(["'])(\.{1,2}\/[^"']+)(["'])/g
+
+/** Recursively add `.js` to extensionless relative specifiers in emitted .d.ts/.d.mts files. */
+export async function rewriteDeclarationExtensions(dir: string): Promise<void> {
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const full = resolve(dir, entry.name)
+    if (entry.isDirectory()) {
+      await rewriteDeclarationExtensions(full)
+      continue
+    }
+    if (!entry.name.endsWith(".d.ts") && !entry.name.endsWith(".d.mts")) continue
+    const source = await readFile(full, "utf8")
+    const next = source.replace(
+      DTS_SPECIFIER,
+      (match, prefix: string, quote: string, spec: string, endQuote: string) => {
+        if (/\.(?:[cm]?js|json|d\.[cm]?ts)$/.test(spec)) return match
+        const withExt = spec.endsWith("/") ? `${spec}index.js` : `${spec}.js`
+        return `${prefix}${quote}${withExt}${endQuote}`
+      },
+    )
+    if (next !== source) await writeFile(full, next)
   }
 }

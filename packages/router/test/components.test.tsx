@@ -6,6 +6,7 @@ import { computed, createSignal } from "@kikojs/signal"
 import { cleanupWatchers } from "@kikojs/dom/jsx-runtime"
 import { createRouter } from "../src/router"
 import { Router, Link, Outlet, Navigate } from "../src/components"
+import { createMemoryHistory } from "../src/history"
 import { setActiveRouter, withFrame } from "../src/context"
 import type { RouteRecord } from "../src/types"
 
@@ -334,6 +335,85 @@ describe("Router components", () => {
     router.dispose()
   })
 
+  it("Link to an absolute URL is not intercepted", async () => {
+    const router = createRouter({ mode: "path", routes: createRoutes() })
+    const link = withFrame({ router, depth: 0 }, () =>
+      Link({ to: "https://example.com/x", children: "ext" }),
+    ) as HTMLAnchorElement
+    expect(link.getAttribute("href")).toBe("https://example.com/x")
+    const before = router.location.get().path
+    const event = new MouseEvent("click", { bubbles: true, cancelable: true })
+    link.dispatchEvent(event)
+    await flushMicrotasks()
+    expect(event.defaultPrevented).toBe(false)
+    expect(router.location.get().path).toBe(before)
+    router.dispose()
+  })
+
+  it("Link to a protocol-relative URL is not intercepted", async () => {
+    const router = createRouter({ mode: "path", routes: createRoutes() })
+    const link = withFrame({ router, depth: 0 }, () =>
+      Link({ to: "//cdn.example.com/x", children: "cdn" }),
+    ) as HTMLAnchorElement
+    expect(link.getAttribute("href")).toBe("//cdn.example.com/x")
+    const event = new MouseEvent("click", { bubbles: true, cancelable: true })
+    link.dispatchEvent(event)
+    await flushMicrotasks()
+    expect(event.defaultPrevented).toBe(false)
+    router.dispose()
+  })
+
+  it("Link with download is not intercepted", async () => {
+    const router = createRouter({ mode: "path", routes: createRoutes() })
+    const link = withFrame({ router, depth: 0 }, () =>
+      Link({ to: "/about", download: "report.html", children: "dl" }),
+    ) as HTMLAnchorElement
+    const before = router.location.get().path
+    const event = new MouseEvent("click", { bubbles: true, cancelable: true })
+    link.dispatchEvent(event)
+    await flushMicrotasks()
+    expect(event.defaultPrevented).toBe(false)
+    expect(router.location.get().path).toBe(before)
+    router.dispose()
+  })
+
+  it("Link with rel=external is not intercepted", async () => {
+    const router = createRouter({ mode: "path", routes: createRoutes() })
+    const link = withFrame({ router, depth: 0 }, () =>
+      Link({ to: "/about", rel: "external", children: "ext" }),
+    ) as HTMLAnchorElement
+    const before = router.location.get().path
+    const event = new MouseEvent("click", { bubbles: true, cancelable: true })
+    link.dispatchEvent(event)
+    await flushMicrotasks()
+    expect(event.defaultPrevented).toBe(false)
+    expect(router.location.get().path).toBe(before)
+    router.dispose()
+  })
+
+  it("Link with target=_self still intercepts the click", async () => {
+    const router = createRouter({ mode: "path", routes: createRoutes() })
+    const container = document.createElement("div")
+    document.body.appendChild(container)
+    const dispose = render(
+      <Router router={router}>
+        <Link to="/about" target="_self">
+          go
+        </Link>
+      </Router>,
+      container,
+    )
+    const link = container.querySelector("a")!
+    const event = new window.MouseEvent("click", { bubbles: true, cancelable: true })
+    link.dispatchEvent(event)
+    await flushMicrotasks()
+    expect(event.defaultPrevented).toBe(true)
+    expect(router.location.get().path).toBe("/about")
+    dispose()
+    router.dispose()
+    container.remove()
+  })
+
   it("R9: catch-all route renders 404 for unmatched paths", async () => {
     const router = createRouter({
       mode: "path",
@@ -577,6 +657,44 @@ describe("Router components", () => {
     router.dispose()
   })
 
+  it("route component props are reactive across param/query changes", async () => {
+    window.history.replaceState(null, "", "/users/1?tab=a")
+    let runs = 0
+    const User: RouteRecord["component"] = props => {
+      runs++
+      // Direct field reads still give the current snapshot (existing tests rely
+      // on this); putting the snapshot in a computed makes it reactive.
+      expect(props.params.id).toBe("1")
+      return jsx("div", {
+        children: [
+          computed(() => props.params.id),
+          ":",
+          computed(() => String(props.query.tab)),
+          "@",
+          computed(() => props.location.path),
+        ],
+      })
+    }
+    const router = createRouter({
+      mode: "path",
+      routes: [{ path: "/users/:id", component: User }],
+    })
+    const outlet = withFrame({ router, depth: 0 }, () => Outlet({}))
+    await drainMicrotasks()
+    expect(outlet.textContent).toBe("1:a@/users/1")
+    expect(runs).toBe(1)
+
+    router.push("/users/2?tab=b")
+    await drainMicrotasks()
+    // Same route identity: the component instance is reused, and the reactive
+    // props snapshot drives the bindings to the new params/query/location.
+    expect(runs).toBe(1)
+    expect(outlet.textContent).toBe("2:b@/users/2")
+
+    cleanupWatchers(outlet)
+    router.dispose()
+  })
+
   it("Outlet keyBy can split instances per param when needed", async () => {
     window.history.replaceState(null, "", "/users/1")
     let runs = 0
@@ -745,6 +863,79 @@ describe("JSX composition (children evaluate before Router)", () => {
     label.set("Início")
     await drainMicrotasks()
     expect(link.textContent).toBe("Início")
+    router.dispose()
+  })
+
+  it("Link href respects a normalized trailing-slash base", async () => {
+    const router = createRouter({ base: "/app/", mode: "memory", routes: createRoutes() })
+    const link = withFrame({ router, depth: 0 }, () =>
+      Link({ to: "/about", children: "go" }),
+    ) as HTMLAnchorElement
+    expect(link.getAttribute("href")).toBe("/app/about")
+    router.dispose()
+  })
+
+  it("layout route without a component passes through to its child route", async () => {
+    const routes: RouteRecord[] = [
+      {
+        path: "/",
+        children: [{ path: "users", component: () => jsx("p", { children: "users" }) }],
+      },
+    ]
+    const router = createRouter({ history: createMemoryHistory("/users"), routes })
+    const tree = realize(
+      <Router router={router}>
+        <Outlet />
+      </Router>,
+    ) as DocumentFragment
+    await drainMicrotasks()
+    expect(tree.textContent).toBe("users")
+    cleanupWatchers(tree)
+    router.dispose()
+  })
+
+  it("component-less layout passes through multiple levels and keeps nested Outlets working", async () => {
+    const routes: RouteRecord[] = [
+      {
+        path: "/",
+        children: [
+          {
+            path: "admin",
+            children: [{ path: "users", component: () => jsx("p", { children: "admin users" }) }],
+          },
+        ],
+      },
+    ]
+    const router = createRouter({ history: createMemoryHistory("/admin/users"), routes })
+    const tree = realize(
+      <Router router={router}>
+        <Outlet />
+      </Router>,
+    ) as DocumentFragment
+    await drainMicrotasks()
+    expect(tree.textContent).toBe("admin users")
+    cleanupWatchers(tree)
+    router.dispose()
+  })
+
+  it("layout with component still renders its own Outlet", async () => {
+    const Layout = (): Node => jsx("main", { children: ["L:", Outlet({})] })
+    const routes: RouteRecord[] = [
+      {
+        path: "/",
+        component: Layout,
+        children: [{ path: "users", component: () => jsx("p", { children: "users" }) }],
+      },
+    ]
+    const router = createRouter({ history: createMemoryHistory("/users"), routes })
+    const tree = realize(
+      <Router router={router}>
+        <Outlet />
+      </Router>,
+    ) as DocumentFragment
+    await drainMicrotasks()
+    expect(tree.textContent).toBe("L:users")
+    cleanupWatchers(tree)
     router.dispose()
   })
 })

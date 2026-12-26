@@ -33,8 +33,12 @@ count.set(1) // count = 1, doubled = 2
 - **派生**：`computed`、`toSignalValue`、`watchValue`
 - **副作用**：`effect`（批处理、错误隔离、清理作用域）、`onCleanup`、`on`（显式依赖）。在组件体（不在 effect 内）直接调用 `onCleanup` / `effect` / `createResource` 时，由渲染层建立的组件 owner 持有，组件卸载、节点回收（For 条目移除、Show 函数 children 换出）或路由切换时自动释放
 - **调度**：`batch`（合并写入）、`untrack`（不订阅读取）
-- **Store**：`createStore`（代理式细粒度状态）、`ref` / `isRef` / `REF`
-- **资源**：`createResource`（异步数据加载）
+- **Store**：`createStore`（代理式细粒度状态）、`ref` / `isRef` / `REF`。读取返回深冻结快照（保留对象身份并缓存，重复读取不重走子树）；
+  store 不可变：`store.a.set(...)` / `store.a.b.c.set(...)` 或 `store.items.set([...])`。数组支持索引写入与
+  `store.items.length.set(n)`（截断/扩展并联动 `length` 与索引信号）；非索引 key、`push()` 等原生 mutator 会明确抛错。
+  `computed` 内写 store 会在提交 root 前被拒绝（冷热路径一致）。
+- **资源**：`createResource`（异步数据加载）。`fetcher(source, { signal })` 收到 `AbortSignal`：新请求 / `refetch()` / `dispose()`
+  会中止在途请求；`source` getter 的依赖会被追踪，而 fetcher 内部的信号读取不会成为重新拉取的依赖。
 - **事件**：`createEmitter`（类型化事件管道）
 
 ## 文档

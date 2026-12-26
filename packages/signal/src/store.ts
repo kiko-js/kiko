@@ -1,4 +1,5 @@
 import { Signal } from "signal-polyfill"
+import { assertSignalWriteAllowed } from "./write-guard"
 
 export const REF = Symbol("ref")
 /** Escape hatch for reading the raw store root when a data key collides with the store API. */
@@ -40,13 +41,47 @@ interface SignalTrieNode {
   entry?: SignalEntry<unknown>
   children: Map<PathKey, SignalTrieNode>
   proxy?: Store<unknown>
+  /** 该路径节点已被裁剪（数据结构里不再存在）：持有旧代理的调用方失效。 */
+  detached?: boolean
 }
 
 interface StoreContext {
   root: unknown
   signals: SignalTrieNode
-  /** Objects already frozen as read-only snapshots by `get()`. */
-  frozen: WeakSet<object>
+}
+
+/**
+ * 已深冻结的 store 快照集合：get()/apply() 返回同一个冻结对象（保留对象身份，
+ * 现有 API 的 `toBe` 语义）。已冻结对象直接跳过递归，避免每次读取重走整棵
+ * 子树；对象在首次读取时冻结并登记。
+ */
+const frozenObjects = new WeakSet<object>()
+
+const ARRAY_INDEX_PATTERN = /^(0|[1-9]\d*)$/
+
+/** 数组索引 key（数字或规范数字字符串）转 index；其他返回 null。 */
+function toArrayIndex(key: PathKey): number | null {
+  if (typeof key === "number") {
+    return Number.isInteger(key) && key >= 0 && key < 4294967295 ? key : null
+  }
+  if (typeof key === "string" && ARRAY_INDEX_PATTERN.test(key)) {
+    const n = Number(key)
+    return n < 4294967295 ? n : null
+  }
+  return null
+}
+
+/** 深冻结对象（原地冻结，保留对象身份）；已冻结对象直接跳过。 */
+function deepFreeze<T>(value: T): T {
+  if (value === null || typeof value !== "object") return value
+  if (isRef(value) || !isPlainObject(value)) return value
+  if (frozenObjects.has(value)) return value
+  frozenObjects.add(value)
+  Object.freeze(value)
+  for (const key of Reflect.ownKeys(value)) {
+    deepFreeze((value as Record<PropertyKey, unknown>)[key])
+  }
+  return value
 }
 
 export function ref<T>(value: T): Ref<T> {
@@ -84,6 +119,11 @@ function readPath(
       // reading through them must stay raw and never be signal-tracked.
       underRef = true
     }
+    if (current === null || current === undefined) {
+      // ref 包裹 null 等：解包后已无容器可下钻，直接返回 undefined，不能
+      // 继续索引 null（会抛 TypeError）。
+      return { value: undefined, isRef: false, underRef }
+    }
     current = (current as Record<PathKey, unknown>)[key]
   }
   if (current !== null && current !== undefined && isRef(current)) {
@@ -97,18 +137,42 @@ function setValueAtPath(root: unknown, path: PathKey[], value: unknown, i = 0): 
     return value
   }
   const key = path[i] as PathKey
+  if (Array.isArray(root)) {
+    if (key === "length") {
+      const nextLength = value
+      if (
+        typeof nextLength !== "number" ||
+        !Number.isInteger(nextLength) ||
+        nextLength < 0 ||
+        nextLength >= 4294967296
+      ) {
+        throw new TypeError(`[kiko store] invalid array length ${String(nextLength)}`)
+      }
+      if (nextLength === root.length) return root
+      const next = root.slice()
+      next.length = nextLength
+      return next
+    }
+    const idx = toArrayIndex(key)
+    if (idx === null) {
+      throw new TypeError(
+        `[kiko store] cannot set key ${String(key)} on an array; ` +
+          `use an array index or "length" (update the whole array for other changes)`,
+      )
+    }
+    const currentValue = root[idx]
+    const nextChild = setValueAtPath(currentValue, path, value, i + 1)
+    if (Object.is(currentValue, nextChild)) return root
+    const next = root.slice()
+    next[idx] = nextChild
+    return next
+  }
   const currentValue =
     root !== null && typeof root === "object" ? (root as Record<PathKey, unknown>)[key] : undefined
   // Index cursor (no per-level path.slice allocation → avoids O(depth²) memory).
   const nextChild = setValueAtPath(currentValue, path, value, i + 1)
   if (Object.is(currentValue, nextChild)) {
     return root
-  }
-  if (Array.isArray(root)) {
-    const next = root.slice()
-    const idx = typeof key === "number" ? key : Number(key)
-    next[idx] = nextChild
-    return next
   }
   if (root !== null && typeof root === "object") {
     return { ...root, [key]: nextChild }
@@ -117,18 +181,6 @@ function setValueAtPath(root: unknown, path: PathKey[], value: unknown, i = 0): 
     typeof key === "number" ? ([] as unknown as Record<PathKey, unknown>) : {}
   container[key] = nextChild
   return container
-}
-
-function deepFreeze<T>(value: T, seen: WeakSet<object>): T {
-  if (value === null || typeof value !== "object") return value
-  if (isRef(value) || !isPlainObject(value)) return value
-  if (seen.has(value)) return value
-  seen.add(value)
-  Object.freeze(value)
-  for (const key of Reflect.ownKeys(value)) {
-    deepFreeze((value as Record<PropertyKey, unknown>)[key], seen)
-  }
-  return value
 }
 
 function getTrieNode(root: SignalTrieNode, path: PathKey[], create: true): SignalTrieNode
@@ -171,6 +223,27 @@ function collectAffected(root: SignalTrieNode, path: PathKey[]): SignalEntry<unk
     for (const child of n.children.values()) stack.push(child)
   }
   return affected
+}
+
+/** 某节点及其全部后代的所有 signal entry（数组 length/索引联动通知用）。 */
+function collectSubtreeEntries(node: SignalTrieNode): SignalEntry<unknown>[] {
+  const out: SignalEntry<unknown>[] = []
+  const stack: SignalTrieNode[] = [node]
+  while (stack.length > 0) {
+    const n = stack.pop()!
+    if (n.entry) out.push(n.entry)
+    for (const child of n.children.values()) stack.push(child)
+  }
+  return out
+}
+
+/** 标记整棵已被裁剪的子树为 detached（旧代理随之失效）。 */
+function markDetached(node: SignalTrieNode): void {
+  if (node.detached) return
+  node.detached = true
+  node.entry = undefined
+  node.proxy = undefined
+  for (const child of node.children.values()) markDetached(child)
 }
 
 /**
@@ -218,8 +291,7 @@ function pruneSubtree(node: SignalTrieNode, value: unknown, seen: WeakSet<object
     // Primitive / opaque terminal / cycle: nothing below this path is
     // reachable — detach the whole subtree in one step.
     for (const [key, child] of node.children) {
-      child.entry = undefined
-      child.proxy = undefined
+      markDetached(child)
       node.children.delete(key)
     }
     return
@@ -229,14 +301,28 @@ function pruneSubtree(node: SignalTrieNode, value: unknown, seen: WeakSet<object
   for (const [childKey, child] of Array.from(node.children.entries())) {
     if (!Object.hasOwn(container, childKey)) {
       // Key vanished from data: entry, proxy and everything below are dead.
-      child.entry = undefined
-      child.proxy = undefined
+      markDetached(child)
       node.children.delete(childKey)
       continue
     }
     pruneSubtree(child, container[childKey], seen)
   }
 }
+
+const MUTATING_ARRAY_METHODS = new Set([
+  "push",
+  "pop",
+  "shift",
+  "unshift",
+  "splice",
+  "sort",
+  "reverse",
+  "fill",
+  "copyWithin",
+])
+
+const DETACHED_PROXY_MESSAGE =
+  "[kiko store] this store proxy was detached because its path no longer exists"
 
 function createProxyNode<T>(context: StoreContext, path: PathKey[]): Store<T> {
   const trieNode = getTrieNode(context.signals, path, true)
@@ -255,23 +341,35 @@ function createProxyNode<T>(context: StoreContext, path: PathKey[]): Store<T> {
     }
     return trieNode.entry.signal as Signal.State<S>
   }
+  /**
+   * 读取当前值（订阅路径）：underRef 按引用透传不订阅；当前节点自身是 ref
+   * 时订阅但返回原始引用；其余返回深冻结快照（保留对象身份）。
+   */
+  function readSnapshot(): unknown {
+    const { value, underRef, isRef: atRef } = readPath(context.root, path)
+    if (underRef) return value
+    const current = entrySignal().get()
+    if (!atRef && current !== null && typeof current === "object") deepFreeze(current)
+    return current
+  }
   // 箭头函数作为 callable target：没有非可配置的 `prototype`，因此 `ownKeys`
   // 可以安全地只返回数据键，`Object.keys(store)` 不会触发 Proxy invariant 错误。
   const node = new Proxy((() => {}) as unknown as StoreNode<T>, {
     get(_target, prop) {
+      if (trieNode.detached) {
+        if (prop === "get") return () => undefined
+        if (prop === "set") {
+          return (): void => {
+            throw new TypeError(DETACHED_PROXY_MESSAGE)
+          }
+        }
+        return undefined
+      }
       if (prop === STORE_RAW) {
         return context.root
       }
       if (prop === "get") {
-        return (): T => {
-          const { value, underRef, isRef } = readPath(context.root, path)
-          if (underRef) return value as T
-          const current = entrySignal<T>().get()
-          if (!isRef && current !== null && typeof current === "object") {
-            deepFreeze(current, context.frozen)
-          }
-          return current
-        }
+        return (): T => readSnapshot() as T
       }
       if (prop === "set") {
         return (value: T): void => {
@@ -284,6 +382,16 @@ function createProxyNode<T>(context: StoreContext, path: PathKey[]): Store<T> {
         const { underRef } = readPath(context.root, path)
         if (underRef) return undefined
         return entrySignal<T>()
+      }
+      if (prop === "toJSON") {
+        return () => readSnapshot()
+      }
+      if (prop === Symbol.iterator) {
+        const value = readPath(context.root, path).value
+        if (Array.isArray(value)) {
+          return () => (readSnapshot() as unknown[])[Symbol.iterator]()
+        }
+        return undefined
       }
       if (prop === Symbol.toPrimitive) {
         // Honor the coercion hint: "number"/"default" yield a Number for
@@ -312,8 +420,18 @@ function createProxyNode<T>(context: StoreContext, path: PathKey[]): Store<T> {
             typeof childVal === "function" &&
             (childVal as unknown as Record<symbol, unknown>)[STORE_RAW] === undefined
           ) {
+            if (Array.isArray(container) && MUTATING_ARRAY_METHODS.has(prop)) {
+              // 数组原生 mutator 与不可变 store 模型冲突：无论此前是否读过
+              // 快照，都统一明确拒绝（不能让行为取决于 get() 是否被调用过）。
+              return (): never => {
+                throw new TypeError(
+                  `[kiko store] mutating array method "${prop}()" is not supported; ` +
+                    `update the array via store.items.set([...]) instead`,
+                )
+              }
+            }
             return (...args: unknown[]): unknown => {
-              const live = entrySignal().get() as Record<string, unknown>
+              const live = readSnapshot() as Record<string, unknown>
               return (live[prop] as (...a: unknown[]) => unknown)(...args)
             }
           }
@@ -324,7 +442,6 @@ function createProxyNode<T>(context: StoreContext, path: PathKey[]): Store<T> {
       // 走 thenable 协议永不 resolve（挂起），`isPromiseLike(store)` 也误判为
       // true。用户数据仍可能以 symbol 为 key，必须走代理路径。
       if (
-        prop === Symbol.iterator ||
         prop === Symbol.asyncIterator ||
         prop === Symbol.toStringTag ||
         prop === "then" ||
@@ -339,9 +456,9 @@ function createProxyNode<T>(context: StoreContext, path: PathKey[]): Store<T> {
       return false
     },
     apply() {
-      const { value, underRef } = readPath(context.root, path)
-      if (underRef) return value
-      return entrySignal<T>().get()
+      const { underRef } = readPath(context.root, path)
+      if (underRef) return readPath(context.root, path).value
+      return readSnapshot()
     },
     ownKeys() {
       const { value } = readPath(context.root, path)
@@ -352,7 +469,17 @@ function createProxyNode<T>(context: StoreContext, path: PathKey[]): Store<T> {
       const { value } = readPath(context.root, path)
       if (value === null || value === undefined || typeof value !== "object") return undefined
       const desc = Reflect.getOwnPropertyDescriptor(value, prop)
-      if (desc) desc.configurable = true
+      if (!desc) return undefined
+      desc.configurable = true
+      // 嵌套对象/数组属性返回代理节点，避免把内部 raw 对象泄漏给调用方。
+      if (
+        "value" in desc &&
+        desc.value !== null &&
+        typeof desc.value === "object" &&
+        isPlainObject(desc.value)
+      ) {
+        desc.value = createProxyNode(context, [...path, prop])
+      }
       return desc
     },
     has(_target, prop) {
@@ -368,10 +495,29 @@ function createProxyNode<T>(context: StoreContext, path: PathKey[]): Store<T> {
 function setNodeValue(context: StoreContext, path: PathKey[], value: unknown): void {
   const { underRef } = readPath(context.root, path)
   if (underRef) return
+  // 写许可检查在提交 root 之前：computed 内的 store 写入必须冷热一致地
+  // 抛错且不留下“root 已改、子信号未同步”的半提交状态。
+  assertSignalWriteAllowed()
+  const parentPath = path.length > 0 ? path.slice(0, -1) : []
+  const oldParent = path.length > 0 ? readPath(context.root, parentPath).value : undefined
+  const oldArrayLength = Array.isArray(oldParent) ? oldParent.length : null
   const nextRoot = setValueAtPath(context.root, path, value)
   if (Object.is(context.root, nextRoot)) return
   context.root = nextRoot
-  for (const entry of collectAffected(context.signals, path)) {
+  const affected = collectAffected(context.signals, path)
+  // 数组索引越界写入 / length 截断扩展会改变 length 信号与受影响索引信号：
+  // collectAffected 不含兄弟节点，这里补上父数组节点整棵子树的 entry。
+  if (oldArrayLength !== null) {
+    const newParent = readPath(context.root, parentPath).value
+    if (Array.isArray(newParent) && newParent.length !== oldArrayLength) {
+      const parentNode = getTrieNode(context.signals, parentPath, false)
+      if (parentNode) affected.push(...collectSubtreeEntries(parentNode))
+    }
+  }
+  const seen = new Set<Signal.State<unknown>>()
+  for (const entry of affected) {
+    if (seen.has(entry.signal as Signal.State<unknown>)) continue
+    seen.add(entry.signal as Signal.State<unknown>)
     // raw set (not StoreSignal.set) so this does not re-enter setNodeValue
     rawSetSignal(entry.signal as Signal.State<unknown>, readPath(context.root, entry.path).value)
   }
@@ -380,13 +526,25 @@ function setNodeValue(context: StoreContext, path: PathKey[], value: unknown): v
   // can be reclaimed instead of leaking for the store's lifetime.
   const node = getTrieNode(context.signals, path, false)
   if (node) pruneSubtree(node, value, new WeakSet())
+  // 数组 length 收缩后，超出新长度的索引条目也不可达：按新的父数组值再裁剪
+  // 一次，让旧索引代理失效、不再泄漏信号。
+  if (oldArrayLength !== null) {
+    const newParent = readPath(context.root, parentPath).value
+    if (
+      Array.isArray(newParent) &&
+      newParent.length !== oldArrayLength &&
+      newParent.length < oldArrayLength
+    ) {
+      const parentNode = getTrieNode(context.signals, parentPath, false)
+      if (parentNode) pruneSubtree(parentNode, newParent, new WeakSet())
+    }
+  }
 }
 
 export function createStore<T>(initialState: T): Store<T> {
   const context: StoreContext = {
     root: initialState,
     signals: { children: new Map() },
-    frozen: new WeakSet(),
   }
   return createProxyNode<T>(context, [])
 }

@@ -1,6 +1,6 @@
 /** @jsxImportSource @kikojs/dom */
 import { computed, createWatcher, effect, untrack } from "@kikojs/signal"
-import { getSSRRuntime, isHydrating, jsx } from "@kikojs/dom"
+import { getSSRRuntime, isHydrating, isLazy, jsx, realize } from "@kikojs/dom"
 import {
   createHydrateAnchor,
   hydrateFragment,
@@ -24,6 +24,8 @@ import {
   currentRouter,
   popFrame,
   pushFrame,
+  releaseRouter,
+  retainRouter,
   setActiveRouter,
   withFrame,
 } from "./context"
@@ -38,11 +40,13 @@ interface RouterProps {
 export function Router(props: RouterProps): Node {
   const router = props.router
   if (getSSRRuntime()) {
-    // SSR 字符串模式：无 DOM、无 effect。children 在 JSX 求值期就已被序列化
-    // 成字符串，这里直接透传。服务端不压渲染帧——ssr-stream 的异步 chunkify
-    // 会让并发请求的组件执行交错在同一微任务链里，同步帧栈会跨请求串扰；
-    // 服务端解析走 withSSRRouter 的 AsyncLocalStorage 请求作用域（见 README「SSR」）。
-    return (resolveChildren(props.children) ?? null) as Node
+    // SSR 字符串模式：无 DOM、无 effect。压帧让直接 children 里的
+    // <Outlet/> / <Link/> / hooks 能拿到 router 与 base；帧只覆盖同步物化
+    // 窗口（不 await），因此不会与 ssr-stream 的异步 chunkify 跨请求串扰。
+    // 服务端异步组件仍走 withSSRRouter 的 AsyncLocalStorage 请求作用域。
+    return withFrame({ router, depth: 0 }, () =>
+      realizeSSRChildren(resolveChildren(props.children)),
+    ) as unknown as Node
   }
 
   if (isHydrating()) {
@@ -52,9 +56,10 @@ export function Router(props: RouterProps): Node {
     // 水合根：路由内容会被 Outlet 的分支交换移出初始位置，挂在子树节点上
     // 的 cleanup 会随交换丢失。
     setActiveRouter(router)
+    retainRouter(router)
     onHydrateCleanup(() => {
       clearActiveRouter(router)
-      router.dispose()
+      if (releaseRouter(router)) router.dispose()
     })
     return withFrame({ router, depth: 0 }, () =>
       hydrateFragment(resolveChildren(props.children)),
@@ -64,6 +69,7 @@ export function Router(props: RouterProps): Node {
   // 创建的组件精确捕获帧内 router）；作为 JSX children 早创建的组件由信号
   // 在挂载后补跑并一次性绑定。卸载出栈恢复上一个活动 router。
   setActiveRouter(router)
+  retainRouter(router)
   const container = document.createDocumentFragment()
   pushFrame({ router, depth: 0 })
   try {
@@ -81,7 +87,7 @@ export function Router(props: RouterProps): Node {
   container.appendChild(marker)
   trackCleanup(marker, () => {
     clearActiveRouter(router)
-    router.dispose()
+    if (releaseRouter(router)) router.dispose()
   })
 
   return container
@@ -95,6 +101,18 @@ export function Router(props: RouterProps): Node {
  */
 function resolveChildren(children: unknown): unknown {
   return typeof children === "function" ? (children as () => unknown)() : children
+}
+
+/**
+ * SSR 下组件 JSX 是 KikoLazy 占位、在消费点才物化；Router 的 children 在
+ * Router 体返回后才被消费，若此时才物化就脱离了 Router 的渲染帧。在帧内
+ * 递归物化 children，保证子组件/Outlet/Link/hooks 创建时能解析到本 router。
+ * 数组逐项处理（不把信号当普通值解包，保留 SSR 信号快照标记）。
+ */
+function realizeSSRChildren(value: unknown): unknown {
+  if (isLazy(value)) return realizeSSRChildren(realize(value))
+  if (Array.isArray(value)) return value.map(item => realizeSSRChildren(item))
+  return value
 }
 
 interface LinkProps {
@@ -119,11 +137,16 @@ export function isActivePath(path: string, to: string, exact: boolean): boolean 
 /** Build an href that works with the active router mode/base for middle-click,
  *  new-tab, and copy-link. Absolute URLs pass through unchanged. */
 function resolveHref(router: Router | null, to: string): string {
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(to) || to.startsWith("//")) return to
+  if (isExternalTarget(to)) return to
   if (!router) return to
   const normalized = to.startsWith("/") ? to : "/" + to
   if (router.mode === "hash") return "#" + normalized
   return router.base + normalized
+}
+
+/** 是否应交给浏览器原生处理：带 scheme 的绝对 URL 或协议相对 URL（//）。 */
+function isExternalTarget(to: string): boolean {
+  return /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(to) || to.startsWith("//")
 }
 
 export function Link(props: LinkProps): Node {
@@ -149,8 +172,14 @@ export function Link(props: LinkProps): Node {
     userClickHandler?.(e)
     if (e.defaultPrevented) return
     if (e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return
-    const target = (e.currentTarget as HTMLAnchorElement).getAttribute("target")
+    // 外部目标 / 下载 / 显式新窗口链接交给浏览器原生行为，不拦截。
+    if (isExternalTarget(to)) return
+    const anchor = e.currentTarget as HTMLAnchorElement
+    const target = anchor.getAttribute("target")
     if (target && target !== "_self") return
+    if (anchor.hasAttribute("download")) return
+    const rel = anchor.getAttribute("rel")
+    if (rel && rel.split(/\s+/).includes("external")) return
     e.preventDefault()
     // 点击时惰性补绑（JSX children 先于 Router 体创建，槽位此刻可能仍空）
     const router = resolve()
@@ -267,6 +296,23 @@ interface OutletSnapshot {
   component: NonNullable<RouteRecord["component"]> | null
   key: string | null
   keep: ResolvedKeepAlive | null
+  /** 渲染该组件时应压入的帧深度（跳过无 component 的布局层级后 +1） */
+  frameDepth: number
+}
+
+/**
+ * 找到从 `depth` 起第一个有 component 的匹配项。没有 component 但有 children
+ * 的布局路由直接透传：由下一层 Outlet 渲染子路由组件，帧深度按实际索引推进。
+ */
+function findRenderable(
+  matched: RouteMatch[],
+  depth: number,
+): { entry: RouteMatch; index: number } | null {
+  for (let i = depth; i < matched.length; i++) {
+    const entry = matched[i]!
+    if (entry.route.component) return { entry, index: i }
+  }
+  return null
 }
 
 export function Outlet(props: OutletProps): Node {
@@ -279,10 +325,10 @@ export function Outlet(props: OutletProps): Node {
     // SSR 边界：无 router / 无匹配组件时输出空（客户端同语义）；类型层面
     // Node 在 SSR 下实际为序列化字符串，空即空串。
     if (!staticRouter) return null as unknown as Node
-    const entry = staticRouter.matched.get()[depth]
-    const component = entry?.route?.component
-    if (!component) return null as unknown as Node
-    pushFrame({ router: staticRouter, depth: depth + 1 })
+    const found = findRenderable(staticRouter.matched.get(), depth)
+    const component = found?.entry.route.component
+    if (!found || !component) return null as unknown as Node
+    pushFrame({ router: staticRouter, depth: found.index + 1 })
     try {
       return component(getRouteProps(staticRouter)) as unknown as Node
     } finally {
@@ -301,12 +347,12 @@ export function Outlet(props: OutletProps): Node {
     return hydratePendingGroup(() => {
       const router = resolve()
       if (!router) return []
-      const entry = router.matched.get()[depth]
-      const component = entry?.route?.component
-      if (!entry || !component) return []
+      const found = findRenderable(router.matched.get(), depth)
+      const component = found?.entry.route.component
+      if (!found || !component) return []
       let adopted: Node[]
       let ownerDispose: (() => void) | null = null
-      pushFrame({ router, depth: depth + 1 })
+      pushFrame({ router, depth: found.index + 1 })
       try {
         // 路由组件体建立 owner（水合期同样）：组件返回 null/空内容时
         // 没有节点可挂，owner 由 Outlet 循环按分支持有。
@@ -377,18 +423,22 @@ function attachOutletLoop(
   // query/hash 变化不会让它重算，自然也不会触发渲染函数。
   const snapshot = computed<OutletSnapshot>(() => {
     const router = resolve()
-    if (!router) return { router: null, component: null, key: null, keep: null }
+    if (!router)
+      return { router: null, component: null, key: null, keep: null, frameDepth: depth + 1 }
     const matched = router.matched.get()
-    const entry = matched[depth]
+    const found = findRenderable(matched, depth)
+    const entry = found?.entry
     const route = entry?.route
     const component = route?.component ?? null
     const keep = resolveKeepAlive(matched, depth, props.keepAlive)
-    if (!entry || !component) return { router, component: null, key: null, keep }
+    if (!found || !entry || !component) {
+      return { router, component: null, key: null, keep, frameDepth: depth + 1 }
+    }
     // 稳定键：默认只有路由身份（route.path）。params/query 都是“数据”，
     // query/hash/参数变化都不重建组件——页面通过 useParams/useQuery 等
     // hook 响应式消费；需要按参数区分实例时用 Outlet 的 keyBy。
     const key = props.keyBy ? String(props.keyBy(entry, router)) : entry.route.path
-    return { router, component, key, keep }
+    return { router, component, key, keep, frameDepth: found.index + 1 }
   })
 
   const evict = (max: number): void => {
@@ -466,7 +516,7 @@ function attachOutletLoop(
     try {
       // untrack：props 快照一次性读取，不让 Outlet 订阅 params/query/location
       const routeProps = untrack(() => getRouteProps(router))
-      pushFrame({ router, depth: depth + 1 })
+      pushFrame({ router, depth: snap.frameDepth })
       try {
         // 路由组件体建立 owner：组件内 effect/createResource/onCleanup 在
         // 路由切走（或 keepAlive 淘汰 / Outlet 卸载）时随分支一起释放。

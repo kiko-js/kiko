@@ -10,7 +10,8 @@ export function createAuthGuard(
     if (_to.fullPath === target) return true
     const ok = await predicate()
     if (ok) return true
-    return typeof redirectTo === "string" ? { path: redirectTo } : redirectTo
+    // 字符串目标直接返回（normalizeGuardResult 会包装成 descriptor）。
+    return redirectTo
   }
 }
 

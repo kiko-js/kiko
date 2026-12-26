@@ -99,6 +99,11 @@ interface ModuleEntry {
   keys: Map<string, KeyEntry>
   fresh: boolean
   pending: boolean
+  /**
+   * 是否已经完成过一次模块求值（`endModule`）。用于区分「首次加载」与
+   * 「模块热重求值」：只有后者才允许在模块体里 render() 时认领旧实例。
+   */
+  evaluated: boolean
 }
 
 interface InstanceScope {
@@ -127,7 +132,7 @@ function kindOf(value: unknown): string {
 function moduleEntry(moduleId: string): ModuleEntry {
   let m = modules.get(moduleId)
   if (!m) {
-    m = { keys: new Map(), fresh: false, pending: false }
+    m = { keys: new Map(), fresh: false, pending: false, evaluated: false }
     modules.set(moduleId, m)
   }
   return m
@@ -194,10 +199,64 @@ function runUnderInstance(inst: Instance, run: () => unknown): unknown {
 /** 本轮更新批次内已被父级 remount 认领的实例：跳过独立 remount。 */
 const claimed = new Set<Instance>()
 let updating = false
+/** 正在热重求值（曾经求值过、再次 beginModule）的模块：其中的 render() 可认领旧实例。 */
+const hotEvaluating = new Set<string>()
+/** performUpdate 批次深度。 */
+let updateBatchDepth = 0
+let claimWaveTimer: ReturnType<typeof setTimeout> | null = null
 /** render() 物化期间声明的容器：认领只作用于同一容器内的旧实例。 */
 let renderContainer: Element | null = null
 /** performUpdate 驱动的 remount 深度：此上下文中的 realize 允许认领。 */
 let remountDepth = 0
+
+/**
+ * `updating` 的唯一判定：只在 performUpdate 批次内，或热重求值窗口内为真。
+ * 首次加载的 beginModule 不置位——否则 updating 会一直为 true，后续全新
+ * render 到同一容器时就会认领旧实例（状态泄漏）。
+ */
+function syncUpdating(): void {
+  updating = updateBatchDepth > 0 || hotEvaluating.size > 0
+}
+
+function cancelClaimCleanup(): void {
+  if (claimWaveTimer !== null) {
+    clearTimeout(claimWaveTimer)
+    claimWaveTimer = null
+  }
+}
+
+/**
+ * 没有活跃批次 / 热求值时，claimed 只可能残留于「入口模块热重求值后没有
+ * 随后更新通知」的场景（模块体没有 accept 回调）。延迟一个宏任务清掉，
+ * 让正常路径下随后排队的 performUpdate 微任务先消费掉它们。
+ */
+function scheduleClaimCleanup(): void {
+  if (updateBatchDepth > 0 || hotEvaluating.size > 0) return
+  cancelClaimCleanup()
+  claimWaveTimer = setTimeout(() => {
+    claimWaveTimer = null
+    if (updateBatchDepth === 0 && hotEvaluating.size === 0 && scheduled.size === 0) claimed.clear()
+  }, 0)
+}
+
+/** 一次批次或热求值结束：syncing 后若不再有活跃上下文，安排 claimed 清理。 */
+function settleUpdateContext(): void {
+  syncUpdating()
+  if (updateBatchDepth === 0 && hotEvaluating.size === 0) scheduleClaimCleanup()
+}
+
+/**
+ * 无法热替换时的兜底：请求整页 reload。浏览器 / DOM 宿主里直接调用
+ * `location.reload()`；非浏览器宿主没有 location 时退化为告警。
+ */
+function requestReload(reason: string): void {
+  const location = (globalThis as { location?: { reload?: () => void } }).location
+  if (typeof location?.reload === "function") {
+    location.reload()
+    return
+  }
+  console.warn(`[kiko hmr] ${reason}; reload required`)
+}
 
 /**
  * render() 在物化根节点前调用（见 render.ts）。入口模块重求值会重跑
@@ -244,12 +303,12 @@ function realize(
   impl: Component,
   props: Props,
 ): unknown {
+  // 包装闭包可能来自热更新前那次求值：始终优先取注册表里的当前实现。
+  const current = mod.keys.get(name)?.impl ?? impl
   if (updating) {
     const claimedInst = claimInstance(mod, name)
     if (claimedInst) {
       claimedInst.props = props
-      // 必须用注册表里的当前实现：包装闭包捕获的是其求值时的旧实现
-      const current = mod.keys.get(name)?.impl ?? impl
       const { out, promise, nodes, dispose } = invokeInstance(() =>
         runUnderInstance(claimedInst, () => current(props)),
       )
@@ -269,7 +328,7 @@ function realize(
     ownerDispose: null,
   }
   const { out, promise, nodes, dispose } = invokeInstance(() =>
-    runUnderInstance(inst, () => impl(props)),
+    runUnderInstance(inst, () => current(props)),
   )
   if (promise) return out
   inst.nodes = nodes
@@ -344,10 +403,16 @@ function unmountInstance(inst: Instance): void {
 
 function performUpdate(moduleId: string): void {
   scheduled.delete(moduleId)
-  updating = true
+  cancelClaimCleanup()
+  updateBatchDepth++
+  syncUpdating()
   try {
     const mod = modules.get(moduleId)
-    if (!mod) return
+    if (!mod) {
+      // 更新通知指向一个从未注册过的模块：热替换无法完成，兜底整页 reload。
+      requestReload(`unknown module update: ${moduleId}`)
+      return
+    }
     for (const [name, entry] of mod.keys) {
       if (!entry.live) {
         // 组件在本次模块求值中消失：卸载其实例并删除注册项
@@ -362,9 +427,15 @@ function performUpdate(moduleId: string): void {
       }
     }
   } finally {
-    updating = false
+    updateBatchDepth--
     // 批次（所有排队模块）结束才清空认领集
-    if (scheduled.size === 0) claimed.clear()
+    if (updateBatchDepth === 0 && scheduled.size === 0) {
+      syncUpdating()
+      // 还有热求值窗口时保留 claimed（同一波次），否则立即清空。
+      if (hotEvaluating.size === 0) claimed.clear()
+    } else {
+      syncUpdating()
+    }
   }
 }
 
@@ -387,17 +458,26 @@ const registry: KikoHmrRegistry = {
   },
 
   beginModule(moduleId) {
-    // 模块重求值属于更新批次的一部分：入口模块求值中的 render() 重渲染
-    // 必须能认领现存实例，否则入口热更新会丢失全部组件状态。
-    updating = true
+    // 只有「曾经求值过的模块再次求值」才是热重求值：入口模块求值中的
+    // render() 重渲染必须能认领现存实例，否则入口热更新会丢失全部组件
+    // 状态。首次加载不能开启认领窗口，否则后续全新 render 会抢走旧实例
+    // （updating 一旦置位却只在 performUpdate 里复位，就会永久泄漏）。
     const mod = moduleEntry(moduleId)
+    const reEvaluate = mod.evaluated
+    if (reEvaluate) {
+      hotEvaluating.add(moduleId)
+      syncUpdating()
+    }
     mod.fresh = false
     for (const entry of mod.keys.values()) entry.live = false
     moduleScope = { moduleId, index: 0 }
     // 模块体是同步求值的：显式 endModule 之外，微任务兜底清除作用域，
-    // 防止求值中途抛错后作用域泄漏到后续的信号创建。
+    // 防止求值中途抛错后作用域 / 认领窗口泄漏到后续的信号创建与渲染。
     queueMicrotask(() => {
-      if (moduleScope?.moduleId === moduleId) moduleScope = null
+      if (moduleScope?.moduleId === moduleId) {
+        moduleScope = null
+        if (hotEvaluating.delete(moduleId)) settleUpdateContext()
+      }
     })
   },
 
@@ -406,6 +486,10 @@ const registry: KikoHmrRegistry = {
     const mod = modules.get(moduleId)
     if (!mod) return
     mod.fresh = true
+    mod.evaluated = true
+    // 首次加载时 hotEvaluating 里没有该模块，这里是 no-op；热重求值则
+    // 结束认领窗口，但 claimed 要留到随后到达的模块更新批次消费。
+    if (hotEvaluating.delete(moduleId)) settleUpdateContext()
     if (mod.pending) {
       mod.pending = false
       scheduleUpdate(moduleId)
@@ -419,12 +503,17 @@ const registry: KikoHmrRegistry = {
     const existing = mod.keys.get(name)
     if (existing) entry.instances = existing.instances
     mod.keys.set(name, entry)
-    return (props: Props) => dom().defer(() => realize(mod, moduleId, name, entry.impl, props))
+    return (props: Props) =>
+      dom().defer(() => realize(mod, moduleId, name, mod.keys.get(name)?.impl ?? entry.impl, props))
   },
 
   moduleUpdated(moduleId) {
     const mod = modules.get(moduleId)
-    if (!mod) return
+    if (!mod) {
+      // 未注册模块（如纯工具模块）：无法原位热替换，整页 reload 兜底。
+      requestReload(`unknown module update: ${moduleId}`)
+      return
+    }
     if (mod.fresh) {
       scheduleUpdate(moduleId)
     } else {

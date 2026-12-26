@@ -114,3 +114,31 @@ export function bindRouter(slot: { router: Router | null }): Router | null {
   slot.router = currentRouter()
   return slot.router
 }
+
+// ---------------------------------------------------------------------------
+// Router 生命周期引用计数
+//
+// 一个 router 实例可以同时被多棵 <Router> 树（或水合根）挂载。卸载任一
+// 树不应销毁其他树仍在使用的 router：按挂载数引用计数，只有最后一个持有
+// 者释放时才真正 dispose。
+
+const routerRefs = new WeakMap<Router, number>()
+
+/** 挂载一棵树时登记持有；与 releaseRouter 成对调用。 */
+export function retainRouter(router: Router): void {
+  routerRefs.set(router, (routerRefs.get(router) ?? 0) + 1)
+}
+
+/**
+ * 释放一次持有。返回 true 表示这是最后一个持有者，调用方应 dispose router；
+ * 未登记过的 router（手工挂载等）按最后一个持有者处理，保持既有卸载语义。
+ */
+export function releaseRouter(router: Router): boolean {
+  const count = routerRefs.get(router) ?? 0
+  if (count <= 1) {
+    routerRefs.delete(router)
+    return true
+  }
+  routerRefs.set(router, count - 1)
+  return false
+}

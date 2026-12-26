@@ -38,10 +38,16 @@ export interface NavigateOptions {
  * Extract `:param` names from a path pattern into a params object type.
  * `"*"` and parameter-less paths yield `{}`.
  */
+type ParamName<S extends string> = S extends `${infer Name}(${string})`
+  ? ParamName<Name>
+  : S extends `${infer Name}?`
+    ? ParamName<Name>
+    : S
+
 export type PathParams<T extends string> = T extends `${string}:${infer Head}/${infer Tail}`
-  ? { [K in Head]: string } & PathParams<Tail>
+  ? { [K in ParamName<Head>]: string } & PathParams<Tail>
   : T extends `${string}:${infer Head}`
-    ? { [K in Head]: string }
+    ? { [K in ParamName<Head>]: string }
     : {}
 
 /** Params type for a record: literal paths get extracted params; plain `string` stays permissive. */
@@ -94,21 +100,73 @@ export interface RouteMeta {}
  */
 export interface RouterPaths {}
 
-/** 解析后的导航目标类型；未增强 `RouterPaths` 时退化为 `string`（行为不变）。 */
+/**
+ * 解析后的导航目标类型；未增强 `RouterPaths` 时退化为 `string`（行为不变）。
+ * 增强后既接受路由模式（`"/users/:id"`），也接受其任意实例化路径
+ * （`"/users/42"`）。
+ */
 export type NavPath = RouterPaths extends { paths: infer P }
   ? P extends string
-    ? P
+    ? ResolveNavPath<P>
     : string
   : string
+
+/**
+ * 由模式联合解析出的导航目标：模式本身 + 实例化路径模板。
+ * 例如 `"/users/:id"` → `"/users/:id" | \`/users/${string}\``。
+ * 供 `NavPath` 使用；也可单独用于类型测试（不依赖模块增强）。
+ */
+export type ResolveNavPath<Paths extends string> = Paths | ConcretePath<Paths>
+
+/**
+ * 把路径模式里的 `:param` / `:param?` / `*` 段实例化为 `${string}` 模板：
+ * `"/users/:id"` → `\`/users/${string}\``；可选段可省略；通配段吞掉剩余
+ * 路径。这样已实例化路径（`navigate("/users/42")`）也能通过类型检查。
+ * 模板额外允许追加 `?query` / `#hash` 后缀。
+ */
+type WithQueryHash<P extends string> =
+  | P
+  | `${P}?${string}`
+  | `${P}#${string}`
+  | `${P}?${string}#${string}`
+
+type ConcretePath<P extends string> = WithQueryHash<
+  P extends "/" ? "/" : P extends `/${infer Rest}` ? ConcreteSegments<Rest> : P
+>
+
+type ConcreteSegments<Rest extends string> = Rest extends `${infer Head}/${infer Tail}`
+  ? ConcreteSegment<Head, ConcreteSegments<Tail>>
+  : ConcreteSegment<Rest, "">
+
+type ConcreteSegment<Head extends string, Tail extends string> = Head extends "*"
+  ? `/${string}`
+  : Head extends `:${infer Name}`
+    ? Name extends `${string}?`
+      ? Tail | `/${string}${Tail}`
+      : `/${string}${Tail}`
+    : `/${Head}${Tail}`
+
+/** 拼接父/子路径：根 "/" 不再产生 "//users"。 */
+type JoinPaths<A extends string, B extends string> = A extends "/"
+  ? B extends "/"
+    ? "/"
+    : B extends `/${infer R}`
+      ? `/${R}`
+      : `/${B}`
+  : B extends "/"
+    ? A
+    : B extends `/${infer R}`
+      ? `${A}/${R}`
+      : `${A}/${B}`
 
 type SubPaths<P extends string, C> = C extends readonly [infer H, ...infer T]
   ? H extends { path: infer CP extends string }
     ?
         | (H extends { children: infer CC }
             ? CC extends readonly unknown[]
-              ? RoutePathsOf<`${P}/${CP}`, CC>
+              ? RoutePathsOf<JoinPaths<P, CP>, CC>
               : never
-            : `${P}/${CP}`)
+            : JoinPaths<P, CP>)
         | SubPaths<P, T>
     : SubPaths<P, T>
   : never
@@ -133,19 +191,33 @@ export type RoutePaths<R> = R extends readonly [infer H, ...infer T]
 
 /** 路由组件 props */
 export interface RouteComponentProps<P extends RouteParams = RouteParams> {
-  params: P
-  query: RouteQuery
-  location: RouteLocation
+  /**
+   * 响应式快照：可直接读字段（`props.params.id`）、调用 `()` 或 `.get()`；
+   * 放进 `computed` / effect / 模板绑定即可随参数变化更新（组件实例不重建）。
+   */
+  params: ReactiveSnapshot<P>
+  query: ReactiveSnapshot<RouteQuery>
+  location: ReactiveSnapshot<RouteLocation>
   router: Router
 }
 
-/** 守卫可以返回的结果 */
+/** A live snapshot: call it like an accessor, read `.get()`, or access fields directly. */
+export type ReactiveSnapshot<T> = T & {
+  (): T
+  get(): T
+}
+
+/**
+ * 守卫可以返回的结果。守卫目标允许任意 `string`（运行时拼出的跳回地址等），
+ * 不随 `RouterPaths` 增强收窄；`RedirectDescriptor.path` 仍是强类型 `NavPath`。
+ */
 export type RouteGuardResult =
   | boolean
   | NavPath
+  | string
   | RedirectDescriptor
   | undefined
-  | Promise<boolean | NavPath | RedirectDescriptor | undefined>
+  | Promise<boolean | NavPath | string | RedirectDescriptor | undefined>
 
 /** 路由守卫签名 */
 export type RouteGuard = (
@@ -277,7 +349,9 @@ export interface RouterOptions {
   /** 全局前置守卫 */
   beforeEach?: RouteGuard | RouteGuard[]
   /** 全局后置钩子 */
-  afterEach?: ((to: RouteLocation, from: RouteLocation | null) => void)[]
+  afterEach?:
+    | ((to: RouteLocation, from: RouteLocation | null) => void)
+    | ((to: RouteLocation, from: RouteLocation | null) => void)[]
   /** 基础路径（path 模式下生效） */
   base?: string
 }

@@ -63,6 +63,9 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
+      - name: Typecheck docs
+        run: bun run docs:typecheck
+
       - name: Run tests
         run: bun run test
 

@@ -116,7 +116,7 @@ The site source lives in `docs/` (static HTML, with `guide.html` / `tutorial.htm
 ```bash
 bun install          # install deps (workspaces: packages/*, examples/*, docs)
 bun run build        # build the three packages into dist/ (JS + .d.ts)
-bun run test         # run all tests (auto-builds first)
+bun run test         # run all tests (build first)
 bun run lint         # oxlint
 bun run fmt          # format with oxfmt
 bun run site:build   # build the docs site (auto-builds first)

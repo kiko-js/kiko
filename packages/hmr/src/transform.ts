@@ -36,6 +36,11 @@ export interface HmrTransformOptions {
    * - `false`（默认）：不注入，端点负责驱动模块更新。
    */
   bundler?: "bun" | false
+  /**
+   * 解析失败回调（语法错误等）。改写无法进行时返回 null，但宿主可借此区分
+   * 「模块无需改写」与「解析失败」，决定告警或整页 reload。
+   */
+  onParseError?(filename: string, messages: string[]): void
 }
 
 interface Edit {
@@ -54,6 +59,8 @@ interface Registration {
   exported: boolean
   /** 声明结束位置（注册行插入点）。 */
   end: number
+  /** 函数声明（可提升）：注册行插到模块头部，保持先引用后声明的提升语义。 */
+  hoist: boolean
 }
 
 const PASCAL_CASE = /^[A-Z][A-Za-z0-9]*$/
@@ -66,6 +73,38 @@ function isComponentName(name: string): boolean {
 function isComponentInit(init: unknown): boolean {
   const t = (init as { type?: string } | null | undefined)?.type
   return t === "ArrowFunctionExpression" || t === "FunctionExpression"
+}
+
+const JSX_RUNTIME_CALLEES = new Set(["jsx", "jsxs", "jsxDEV", "createElement", "h"])
+
+/**
+ * AST 扫描：函数体内是否包含 JSX 元素/片段或 JSX 运行时调用（jsx(...)、
+ * createElement(...)）。用于避免把仅同名 PascalCase 的辅助函数（如
+ * `ParseURL`）误当成组件包装——包装后的组件函数返回惰性占位，普通调用会
+ * 在需要字符串/对象的地方失败。
+ */
+function containsJsx(node: unknown, seen = new WeakSet<object>()): boolean {
+  if (node === null || typeof node !== "object") return false
+  if (seen.has(node)) return false
+  seen.add(node)
+  if (Array.isArray(node)) {
+    for (const item of node) if (containsJsx(item, seen)) return true
+    return false
+  }
+  const record = node as Record<string, unknown>
+  const type = record["type"]
+  if (type === "JSXElement" || type === "JSXFragment") return true
+  if (type === "CallExpression") {
+    const callee = record["callee"] as Record<string, unknown> | undefined
+    if (callee?.["type"] === "Identifier" && JSX_RUNTIME_CALLEES.has(String(callee["name"]))) {
+      return true
+    }
+  }
+  for (const key of Object.keys(record)) {
+    if (key === "parent" || key === "span") continue
+    if (containsJsx(record[key], seen)) return true
+  }
+  return false
 }
 
 export function transformForHmr(
@@ -85,16 +124,31 @@ export function transformForHmr(
   let program: Program
   try {
     const parsed = parseSync(filename, source)
-    if (parsed.errors.length > 0) return null
+    if (parsed.errors.length > 0) {
+      options.onParseError?.(
+        filename,
+        parsed.errors.map(e => {
+          const message = (e as { message?: unknown } | null)?.message
+          return typeof message === "string" ? message : String(e)
+        }),
+      )
+      return null
+    }
     program = parsed.program as Program
-  } catch {
+  } catch (error) {
+    options.onParseError?.(filename, [error instanceof Error ? error.message : String(error)])
     return null
   }
 
   const edits: Edit[] = []
   const registrations: Registration[] = []
 
-  /** 命名组件：重命名原实现 + 撤除原 export 前缀（export 移到注册行）。 */
+  /**
+   * 命名组件：重命名原实现 + 撤除原 export 前缀（export 移到注册行）。
+   * `hoist`（函数声明）时注册行放模块头部：函数声明本身被提升，先引用后声明
+   * 的代码（`const el = App; function App(){}`）必须仍能解析到 App 绑定，
+   * 而 `const App = ref(...)` 插在声明后会造成 TDZ ReferenceError。
+   */
   const pushNamed = (
     name: string,
     id: BindingIdentifier,
@@ -102,13 +156,14 @@ export function transformForHmr(
     end: number,
     exported: boolean,
     exportStart: number | null,
+    hoist = false,
   ): void => {
     const local = `${INTERNAL_PREFIX}_o$${name}`
     edits.push({ start: id.start, end: id.end, text: local })
     if (exportStart !== null) {
       edits.push({ start: exportStart, end: declStart, text: "" })
     }
-    registrations.push({ name, local, binding: name, exported, end })
+    registrations.push({ name, local, binding: name, exported, end, hoist })
   }
 
   const collectVariable = (
@@ -123,21 +178,22 @@ export function transformForHmr(
     const id = declarator.id
     if (id.type !== "Identifier") return
     if (!isComponentName(id.name) || !isComponentInit(declarator.init)) return
+    if (!containsJsx(declarator.init)) return
     pushNamed(id.name, id, decl.start, end, exported, exportStart)
   }
 
   for (const st of program.body) {
     if (st.type === "FunctionDeclaration") {
-      if (st.id && isComponentName(st.id.name)) {
-        pushNamed(st.id.name, st.id, st.start, st.end, false, null)
+      if (st.id && isComponentName(st.id.name) && containsJsx(st)) {
+        pushNamed(st.id.name, st.id, st.start, st.end, false, null, true)
       }
       continue
     }
     if (st.type === "ExportNamedDeclaration" && st.declaration) {
       const d = st.declaration
       if (d.type === "FunctionDeclaration") {
-        if (d.id && isComponentName(d.id.name)) {
-          pushNamed(d.id.name, d.id, d.start, st.end, true, st.start)
+        if (d.id && isComponentName(d.id.name) && containsJsx(d)) {
+          pushNamed(d.id.name, d.id, d.start, st.end, true, st.start, true)
         }
       } else if (d.type === "VariableDeclaration") {
         collectVariable(d, st.end, true, st.start)
@@ -148,6 +204,7 @@ export function transformForHmr(
       const d = st.declaration
       if (d.type === "FunctionDeclaration" || d.type === "FunctionExpression") {
         const fn = d as Function
+        if (!containsJsx(fn)) continue
         if (fn.id && isComponentName(fn.id.name)) {
           // export default function App() {} — 保留本地名 + default 注册
           const local = `${INTERNAL_PREFIX}_o$${fn.id.name}`
@@ -159,13 +216,41 @@ export function transformForHmr(
             binding: fn.id.name,
             exported: false,
             end: st.end,
+            hoist: d.type === "FunctionDeclaration",
+          })
+        } else if (!fn.id) {
+          // 匿名 `export default function () {}`：合成局部名后改写为具名声明再注册。
+          const local = `${INTERNAL_PREFIX}_o$default`
+          // 在 `function` 关键字后插入局部名；`d.start` 指向 function 关键字。
+          const fnKeywordEnd = d.start + "function".length
+          edits.push({ start: fnKeywordEnd, end: fnKeywordEnd, text: ` ${local}` })
+          if (d.type === "FunctionDeclaration") {
+            edits.push({ start: st.start, end: d.start, text: "" })
+          } else {
+            edits.push({ start: st.start, end: d.start, text: `const ${local} = ` })
+          }
+          registrations.push({
+            name: "default",
+            local,
+            binding: null,
+            exported: false,
+            end: st.end,
+            hoist: false,
           })
         }
       } else if (d.type === "ArrowFunctionExpression") {
+        if (!containsJsx(d)) continue
         // export default <expr> → const __kiko_o$default = <expr>
         const local = `${INTERNAL_PREFIX}_o$default`
         edits.push({ start: st.start, end: d.start, text: `const ${local} = ` })
-        registrations.push({ name: "default", local, binding: null, exported: false, end: st.end })
+        registrations.push({
+          name: "default",
+          local,
+          binding: null,
+          exported: false,
+          end: st.end,
+          hoist: false,
+        })
       }
       continue
     }
@@ -195,8 +280,22 @@ export function transformForHmr(
     )
   }
   if (registrations.length > 0) {
+    // 函数声明的包装绑定必须提前到模块头部（函数声明提升语义）。`const`
+    // 声明本身不提升，插在声明之后即可（`__kiko_hmr` 已在 header 中定义）。
+    const hoisted: string[] = []
     for (const r of registrations) {
       const ref = `__kiko_hmr.ref(${quote(moduleId)}, ${quote(r.name)}, ${r.local})`
+      if (r.hoist && r.binding !== null) {
+        hoisted.push(
+          `${r.exported ? "export " : ""}const ${r.binding} = ${ref};`,
+          ...(r.name === "default" ? [`export default ${r.binding};`] : []),
+        )
+        continue
+      }
+      if (r.hoist && r.binding === null) {
+        hoisted.push(`const __kiko_default = ${ref};`, `export default __kiko_default;`)
+        continue
+      }
       // 注册行插在声明之后（而非文件尾）：同模块更靠后的顶层使用（如
       // render(<App />)）在求值时必须能解析到包装绑定，否则 TDZ 崩溃。
       if (r.binding === null) {
@@ -207,6 +306,11 @@ export function transformForHmr(
         if (r.name === "default")
           edits.push({ start: r.end, end: r.end, text: `\nexport default ${r.binding};` })
       }
+    }
+    if (hoisted.length > 0) {
+      // header 末尾（beginModule 之后）插入 hoisted 绑定：模块求值时按序执行，
+      // 先引用后声明的代码在模块体执行前已经能解析到 var 绑定（提升）。
+      header.push(...hoisted, ``)
     }
     if (bundler === "bun") {
       // 只用 accept：模块自身变更或依赖冒泡到本模块时，Bun 都会重求值并回调。

@@ -5,6 +5,7 @@ import { jsx, Fragment, Style } from "../src/jsx-runtime"
 import { Show, For, ErrorBoundary, Suspend, NoSSR } from "../src/flow"
 import { lazy } from "../src/lazy"
 import { renderToFragment, ssrRuntime } from "../src/ssr"
+import { renderToStream } from "../src/ssr-stream"
 import { setSSRRuntime } from "../src/ssr-mode"
 import { hydrate } from "../src/hydrate"
 import { createSignal } from "../src/signal"
@@ -1097,5 +1098,40 @@ describe("NoSSR hydration — 抠洞填充", () => {
     } finally {
       globalThis.reportError = original
     }
+  })
+})
+
+describe("hydrate — 流式 Suspense fallback 区段", () => {
+  it("采纳 fallback 区段并忽略传输模板/脚本，painted 内容随后换入", async () => {
+    setSSRRuntime(ssrRuntime)
+    let serverContainer = document.createElement("div")
+    try {
+      const serverPromise = Promise.resolve(jsx("p", { children: "loaded" }))
+      const serverApp = () =>
+        Suspend({ fallback: jsx("span", { children: "loading" }), children: serverPromise })
+      const stream = renderToStream(serverApp)
+      const reader = stream.getReader()
+      let html = ""
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        html += value
+      }
+      // 模拟浏览器 DOM 解析（innerHTML 不执行脚本）：模板与脚本仍残留
+      serverContainer.innerHTML = html
+    } finally {
+      setSSRRuntime(null)
+    }
+    expect(serverContainer.textContent).toContain("loading")
+    const { promise, resolve } = Promise.withResolvers<Node>()
+    const clientApp = () =>
+      Suspend({ fallback: jsx("span", { children: "loading" }), children: promise })
+    const dispose = hydrate(clientApp, serverContainer)
+    expect(serverContainer.textContent).toBe("loading")
+    resolve(jsx("p", { children: "client" }))
+    await promise
+    await flush()
+    expect(serverContainer.textContent).toBe("client")
+    dispose()
   })
 })

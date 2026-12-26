@@ -75,6 +75,17 @@ export function decodeHmrMessage(raw: string): HmrMessage | null {
   const type = (value as { type?: unknown }).type
   if (typeof type !== "string") return null
   if (!SERVER_TYPES.has(type) && !CLIENT_TYPES.has(type)) return null
+  const record = value as Record<string, unknown>
+  if (type === "update") {
+    // 畸形载荷（如 `modules: "abc"`）会按字符迭代/污染客户端：只在确为
+    // string[] 时接受。
+    const modules = record["modules"]
+    if (!Array.isArray(modules) || !modules.every(m => typeof m === "string")) return null
+  }
+  if (type === "reload" && record["reason"] !== undefined && typeof record["reason"] !== "string") {
+    return null
+  }
+  if (type === "connected" && typeof record["version"] !== "number") return null
   return value as HmrMessage
 }
 

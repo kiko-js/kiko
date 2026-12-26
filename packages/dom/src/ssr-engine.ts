@@ -69,8 +69,20 @@ export type AsyncChunk = { kind: "async"; promise: Promise<StreamChunk[]> }
 export type SequenceChunk = { kind: "sequence"; chunks: StreamChunk[] }
 /** 空块（null/false/void 等） */
 export type EmptyChunk = { kind: "empty" }
+/**
+ * 流式悬浮区段（仅流式 walker 使用）：fallback 块立即输出，`content` 在
+ * 边界外异步替换（流内联脚本把 fallback 区段替换为迟到内容）。字符串模式
+ * 的 walker 不会看到该块——`controlSuspend` 在字符串模式直接等 promise。
+ */
+export type SuspenseChunk = {
+  kind: "suspense"
+  /** 流式输出中包住 fallback 的注释标记文本 */
+  fallback: StreamChunk
+  /** 迟到内容：resolve 后原位替换 fallback 区段 */
+  content: Promise<StreamChunk[]>
+}
 
-export type StreamChunk = SyncChunk | AsyncChunk | SequenceChunk | EmptyChunk
+export type StreamChunk = SyncChunk | AsyncChunk | SequenceChunk | EmptyChunk | SuspenseChunk
 
 /** 同步块工厂 @internal */
 export function sync(html: string): SyncChunk {
@@ -132,6 +144,11 @@ function chunkify(value: unknown): StreamChunk[] {
  * await 都发生在运行时窗口内，无需换入。 */
 export interface ControlFlowHooks {
   reenterRuntime?: () => () => void
+  /**
+   * 流式模式：pending 的 Suspend 输出 `SuspenseChunk`（fallback 立即可见，
+   * 迟到内容在流末尾原位替换）；字符串模式不设该标记，保持整树 await。
+   */
+  streamSuspense?: boolean
 }
 
 export function controlShow(props: {
@@ -225,23 +242,28 @@ export function controlSuspend(
       reportError(rejected)
       return resolveAsync(props.fallback)
     })
-  if (isPromiseLike(children)) {
-    return {
-      kind: "sequence",
-      chunks: [
-        sync(markerHtml(SUSPEND_MARKER)),
-        { kind: "async", promise: resolveWithFallback(children) },
-        sync(markerHtml(SUSPEND_END_MARKER)),
-      ],
-    }
-  }
+  const pending = isPromiseLike(children)
+    ? { promise: resolveWithFallback(children) }
+    : Array.isArray(children) && children.some(isPromiseLike)
+      ? { promise: resolveWithFallback(Promise.all(children)) }
+      : null
 
-  if (Array.isArray(children) && children.some(isPromiseLike)) {
+  if (pending) {
+    if (hooks?.streamSuspense) {
+      // 流式协议：fallback 立即输出（低 TTFB、可见骨架），迟到内容在流末尾
+      // 由内联脚本替换 fallback 区段。reject 时 resolveWithFallback 已上报
+      // 错误并给出 fallback 块，作为迟到内容原位换入。
+      return {
+        kind: "suspense",
+        fallback: streamValue(props.fallback),
+        content: pending.promise,
+      }
+    }
     return {
       kind: "sequence",
       chunks: [
         sync(markerHtml(SUSPEND_MARKER)),
-        { kind: "async", promise: resolveWithFallback(Promise.all(children)) },
+        { kind: "async", promise: pending.promise },
         sync(markerHtml(SUSPEND_END_MARKER)),
       ],
     }
@@ -279,6 +301,8 @@ function tryJoinSync(chunk: StreamChunk): string | null {
       return chunk.html
     case "async":
       return null
+    case "suspense":
+      return null
     case "sequence": {
       let out = ""
       for (const child of chunk.chunks) {
@@ -303,6 +327,11 @@ export async function chunksToString(chunk: StreamChunk): Promise<string> {
         return
       case "async":
         for (const r of await c.promise) await walk(r)
+        return
+      case "suspense":
+        // 字符串模式不会生成 suspense 块（controlSuspend 只在流式模式产出）；
+        // 若被直接构造，退化为等待迟到内容（不丢内容）。
+        for (const r of await c.content) await walk(r)
         return
       case "sequence":
         for (const child of c.chunks) await walk(child)

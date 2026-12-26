@@ -255,4 +255,12 @@ describe("router hydration", () => {
     expect(container.querySelector("h1")?.textContent).toBe("Home")
     stop()
   })
+
+  it("hydrated Outlet without a reachable router renders empty and does not crash", async () => {
+    const container = mount("")
+    const stop = hydrate(() => <Outlet />, container)
+    await drainMicrotasks()
+    expect(container.textContent).toBe("")
+    stop()
+  })
 })

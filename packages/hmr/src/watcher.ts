@@ -1,4 +1,4 @@
-import { watch as watchFs, type FSWatcher } from "node:fs"
+import { statSync, watch as watchFs, type FSWatcher } from "node:fs"
 import { relative, resolve } from "node:path"
 
 /**
@@ -59,6 +59,9 @@ export function createPathWatcher(options: PathWatcherOptions): () => void {
 
   const enqueue = (file: string): void => {
     if (file.includes("node_modules")) return
+    // 声明文件与测试文件不是 HMR 目标：`.d.ts` 没有运行时代码，测试文件
+    // 改了也不需要热替换业务模块。
+    if (file.endsWith(".d.ts") || /\.(test|spec)\.[cm]?[jt]sx?$/.test(file)) return
     if (!include.test(file)) return
     pending.add(toModuleId(options.cwd, file))
     if (timer) clearTimeout(timer)
@@ -67,7 +70,14 @@ export function createPathWatcher(options: PathWatcherOptions): () => void {
 
   for (const root of options.roots) {
     try {
-      const watcher = watchFs(root, { recursive: true }, (_event, filename) => {
+      // 单个文件作为 root 时，fs.watch 的 filename 是文件 basename，不能再
+      // 拼到 root 后面（否则得到 `server.tsx/server.tsx` 这种畸形模块 id）。
+      const isFileRoot = !statSync(root).isDirectory()
+      const watcher = watchFs(root, { recursive: !isFileRoot }, (_event, filename) => {
+        if (isFileRoot) {
+          enqueue(resolve(root))
+          return
+        }
         if (!filename) return
         enqueue(resolve(root, filename.toString()))
       })

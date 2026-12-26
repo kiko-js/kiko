@@ -323,7 +323,19 @@ render(
               <td>
                 <code>{"/\\.(tsx|jsx|ts)$/"}</code>
               </td>
-              <td>参与 HMR 的文件。</td>
+              <td>
+                参与 HMR 的文件（始终排除 <code>.d.ts</code> 与测试文件）。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>allowedOrigins</code>
+              </td>
+              <td>同源</td>
+              <td>
+                允许的 Origin 白名单；默认只允许同源，传 <code>"*"</code> 关闭校验。无 Origin
+                的请求（非浏览器客户端）放行。跨源请求（含 WebSocket 升级）返回 403。
+              </td>
             </tr>
             <tr>
               <td>

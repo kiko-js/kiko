@@ -65,4 +65,70 @@ describe("matcher specificity", () => {
     expect(matchPaths([route("/")], "/")).toEqual(["/"])
     expect(matchPaths([route("/about")], "/about/")).toEqual(["/about"])
   })
+
+  it("does not let a parent prefix route shadow a more specific sibling", () => {
+    const routes = [
+      route("/users", {
+        children: [route("new")],
+      }),
+      route("/users/:id"),
+    ]
+    expect(matchPaths(routes, "/users/new")).toEqual(["/users", "new"])
+    expect(matchPaths(routes, "/users/42")).toEqual(["/users/:id"])
+  })
+
+  it("backtracks when a parent's children cannot consume the path", () => {
+    const routes = [
+      route("/users", {
+        children: [route("new")],
+      }),
+      route("/users/:id"),
+    ]
+    // /users/42 matches the parent prefix, but its children can't consume
+    // "42" — the match must fall back to the sibling /users/:id.
+    expect(matchPaths(routes, "/users/42")).toEqual(["/users/:id"])
+    // /users/new still goes through the parent's child route.
+    expect(matchPaths(routes, "/users/new")).toEqual(["/users", "new"])
+  })
+
+  it("prefers a parent with a matching child over a sibling wildcard", () => {
+    const routes = [route("/users", { children: [route("*")] }), route("/users/:id")]
+    // The parent chain fully consumes the path, so it wins over the
+    // lower-specificity sibling parameter route.
+    expect(matchPaths(routes, "/users/42")).toEqual(["/users", "*"])
+  })
+
+  it("backtracks through nested parent chains", () => {
+    const routes = [
+      route("/a", {
+        children: [
+          route("b", {
+            children: [route("c")],
+          }),
+        ],
+      }),
+      route("/a/b/d"),
+    ]
+    expect(matchPaths(routes, "/a/b/d")).toEqual(["/a/b/d"])
+    expect(matchPaths(routes, "/a/b/c")).toEqual(["/a", "b", "c"])
+  })
+
+  it("keeps catch-all fallback when no chain fully consumes the path", () => {
+    const routes = [route("/users", { children: [route("new")] }), route("*")]
+    expect(matchPaths(routes, "/users/42")).toEqual(["/users", "*"])
+    expect(matchPaths(routes, "/users/new")).toEqual(["/users", "new"])
+  })
+
+  it("decodes percent-encoded params (space, slash, unicode)", () => {
+    const matcher = createMatcher([route("/users/:id")])
+    expect(matcher.matchAll("/users/a%20b")[0]?.params).toEqual({ id: "a b" })
+    expect(matcher.matchAll("/users/a%2Fb")[0]?.params).toEqual({ id: "a/b" })
+    expect(matcher.matchAll("/users/%E7%94%A8%E6%88%B7")[0]?.params).toEqual({ id: "用户" })
+  })
+
+  it("falls back to the raw value on malformed percent encoding", () => {
+    const matcher = createMatcher([route("/users/:id")])
+    expect(matcher.matchAll("/users/100%")[0]?.params).toEqual({ id: "100%" })
+    expect(matcher.matchAll("/users/%E0%A4%A")[0]?.params).toEqual({ id: "%E0%A4%A" })
+  })
 })

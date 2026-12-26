@@ -147,3 +147,41 @@ describe("transformForHmr", () => {
     expectParses(code, 'weird"path.tsx')
   })
 })
+
+describe("transformForHmr — 提升语义与启发式", () => {
+  it("keeps hoisting: earlier references to a function component still resolve", () => {
+    const src = "const el = App\nfunction App() {\n  return <p />\n}\nexport { App }\n"
+    const out = transform(src)
+    expect(out).not.toBeNull()
+    const code = out!.code
+    // 包装绑定（const App）必须在引用点之前求值；生成代码能解析（语法）且
+    // App 绑定出现在 el 之前。
+    expectParses(code)
+    expect(code.indexOf("const App = __kiko_hmr.ref(")).toBeLessThan(code.indexOf("const el = App"))
+  })
+
+  it("registers an anonymous default-export function component", () => {
+    const out = transform("export default function () {\n  return <p />\n}\n")
+    expect(out).not.toBeNull()
+    expect(out?.components).toBe(1)
+    expect(out!.code).toContain("function __kiko_o$default (")
+    expect(out!.code).toContain('__kiko_hmr.ref("src/app.tsx", "default", __kiko_o$default)')
+    expectParses(out!.code)
+  })
+
+  it("does not wrap a PascalCase helper that returns no JSX", () => {
+    const src = "export function ParseURL(s: string) {\n  return new URL(s)\n}\n"
+    expect(transform(src)).toBeNull()
+  })
+
+  it("reports parse errors through onParseError so hosts can distinguish them", () => {
+    const errors: string[][] = []
+    const out = transformForHmr(MOD, "export const = broken", MOD, {
+      ...BUN,
+      onParseError: (_file, messages) => errors.push(messages),
+    })
+    expect(out).toBeNull()
+    expect(errors.length).toBe(1)
+    expect(errors[0]!.length).toBeGreaterThan(0)
+  })
+})

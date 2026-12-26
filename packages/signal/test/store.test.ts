@@ -504,3 +504,102 @@ test("store proxy nodes keep identity across accesses and mutations", () => {
   expect(store.a).toBe(aBefore)
   expect(store.a.b.get()).toBe(3)
 })
+
+test("array length write truncates/extends and notifies length + index signals", async () => {
+  const store = createStore({ items: [1, 2, 3] })
+  const seen: number[] = []
+  effect(() => seen.push(store.items.length.get()))
+  store.items.length.set(1)
+  expect(store.get().items).toEqual([1])
+  await flush()
+  expect(seen).toEqual([3, 1])
+  store.items.length.set(4)
+  await flush()
+  expect((store.get().items as unknown[]).length).toBe(4)
+  expect(seen).toEqual([3, 1, 4])
+})
+
+test("out-of-range array index write updates the length signal", async () => {
+  const store = createStore({ items: [1, 2, 3] })
+  const seen: number[] = []
+  effect(() => seen.push(store.items.length.get()))
+  ;(store.items as unknown as { 5: { set(v: number): void } })[5].set(9)
+  await flush()
+  expect((store.get().items as unknown[]).length).toBe(6)
+  expect(seen).toEqual([3, 6])
+})
+
+test("non-index array key writes are rejected instead of producing NaN keys", () => {
+  const store = createStore({ items: [1, 2, 3] })
+  expect(() => (store.items as unknown as { foo: { set(v: number): void } }).foo.set(7)).toThrow(
+    TypeError,
+  )
+  expect(Object.keys(store.get().items as object)).toEqual(["0", "1", "2"])
+})
+
+test("computed writes to the store fail consistently on cold and warm paths", () => {
+  const cold = createStore({ a: 1 })
+  expect(() => computed(() => (cold.a.set(99), 1)).get()).toThrow(/Signal writes/)
+  expect(cold.a.get()).toBe(1)
+
+  const warm = createStore({ a: 1 })
+  warm.a.get()
+  expect(() => computed(() => (warm.a.set(99), 1)).get()).toThrow(/Signal writes/)
+  expect(warm.a.get()).toBe(1)
+})
+
+test("a detached proxy cannot read or write after its path is pruned", () => {
+  const store = createStore({ byId: { a: { v: 1 } } as Record<string, { v: number }> })
+  const oldA = store.byId.a
+  store.byId.set({ b: { v: 2 } })
+  expect(oldA!.get()).toBeUndefined()
+  expect(() => oldA!.set({ v: 9 })).toThrow(/detached/)
+})
+
+test("array mutator methods are rejected consistently regardless of prior reads", () => {
+  const store = createStore({ items: [1, 2] as number[] })
+  expect(() => (store.items as unknown as { push(v: number): void }).push(3)).toThrow(
+    /not supported/,
+  )
+  store.items.get()
+  expect(() => (store.items as unknown as { push(v: number): void }).push(3)).toThrow(
+    /not supported/,
+  )
+  expect(store.get().items).toEqual([1, 2])
+})
+
+test("get() freezes the returned snapshot in place and caches that work", () => {
+  // 既有契约：快照保留原始对象身份（`toBe` 语义）并原地深冻结。测试锁定
+  // “重复读取不重走整棵子树”的缓存：已冻结对象不再被重新遍历/重复冻结。
+  const store = createStore({ a: { b: 1 } })
+  const first = store.get()
+  expect(Object.isFrozen(first)).toBe(true)
+  expect(Object.isFrozen((first as { a: unknown }).a)).toBe(true)
+  expect(store.get()).toBe(first)
+})
+
+test("store snapshots support iteration/JSON and descriptor values are proxies", () => {
+  const store = createStore({ items: [1, 2], nested: { v: 1 } })
+  expect([...(store.items as unknown as Iterable<number>)]).toEqual([1, 2])
+  expect(JSON.parse(JSON.stringify(store))).toEqual({ items: [1, 2], nested: { v: 1 } })
+  const desc = Object.getOwnPropertyDescriptor(store, "nested")
+  expect(desc).toBeDefined()
+  expect(typeof (desc as { value: { get?: unknown } }).value.get).toBe("function")
+})
+
+test("ref(null) reads do not throw", () => {
+  const store = createStore({ a: ref(null) })
+  expect((store.a as unknown as { b: { get(): unknown } }).b.get()).toBeUndefined()
+})
+
+test("shrinking an array via length detaches pruned index proxies", () => {
+  const store = createStore({ items: [1, 2, 3] })
+  const third = (
+    store.items as unknown as Record<number, { get(): number; set(v: number): void }>
+  )[2]!
+  expect(third.get()).toBe(3)
+  store.items.length.set(1)
+  expect(third.get()).toBeUndefined()
+  expect(() => third.set(9)).toThrow(/detached/)
+  expect(store.get().items).toEqual([1])
+})

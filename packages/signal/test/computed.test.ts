@@ -108,3 +108,45 @@ describe("watchValue", () => {
     }
   })
 })
+
+describe("watchValue disposal", () => {
+  it("stops after dispose and does not re-arm from a queued microtask", async () => {
+    const s = createSignal(1)
+    let calls = 0
+    const w = watchValue(s, () => {
+      calls++
+    })!
+    s.set(2)
+    w.dispose()
+    await new Promise(r => setTimeout(r, 10))
+    s.set(3)
+    await new Promise(r => setTimeout(r, 10))
+    expect(calls).toBe(0)
+  })
+
+  it("stops after unwatch(signal)", async () => {
+    const s = createSignal(1)
+    let calls = 0
+    const w = watchValue(s, () => {
+      calls++
+    })!
+    s.set(2)
+    w.unwatch(s)
+    await new Promise(r => setTimeout(r, 10))
+    // 取消订阅后连已排队的通知也不再送达，且之后的写入不会重新挂上 watcher。
+    expect(calls).toBe(0)
+    s.set(3)
+    await new Promise(r => setTimeout(r, 10))
+    expect(calls).toBe(0)
+  })
+})
+
+describe("computed error passthrough", () => {
+  it("does not misreport a user empty-message error as the write guard", () => {
+    expect(() =>
+      computed(() => {
+        throw new Error("")
+      }).get(),
+    ).toThrow("")
+  })
+})

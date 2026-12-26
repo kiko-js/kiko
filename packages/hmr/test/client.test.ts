@@ -389,3 +389,22 @@ describe("ensureHmrClient / acceptHmrModule", () => {
     applied.close()
   })
 })
+
+describe("unknown module update fallback", () => {
+  it("requests a full reload when an update targets an unregistered module", async () => {
+    const reloads: string[] = []
+    const applied = ensureHmrClient({
+      url: "http://example.test/hmr",
+      registry: fakeRegistry(),
+      createEventSource: url => new FakeEventSource(url),
+      onReload: message => reloads.push(message.reason ?? ""),
+    })
+    FakeEventSource.instances[0]!.emit(
+      encodeHmrMessage({ type: "update", modules: ["src/util.ts"] }),
+    )
+    await tick()
+    expect(reloads.length).toBe(1)
+    expect(reloads[0]).toContain("src/util.ts")
+    applied.close()
+  })
+})

@@ -112,13 +112,26 @@ function extractParams(item: CompiledRoute, match: RegExpExecArray): RouteParams
     const name = item.paramNames[i]!
     const value = match[i + 1]
     if (value === undefined) continue
+    const decoded = decodeParam(value)
     if (name === "__wild") {
-      params["*"] = value
+      params["*"] = decoded
     } else {
-      params[name] = value
+      params[name] = decoded
     }
   }
   return params
+}
+
+/**
+ * 路径参数按 URL 语义解码（`%20` → 空格、`%2F` → `/`、unicode）。非法编码
+ * （如孤立的 `%`）回退为原始文本，不让路由匹配抛错。
+ */
+function decodeParam(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
 }
 
 /** 创建路由匹配器 */
@@ -131,30 +144,43 @@ export function createMatcher(routes: RouteRecord[]): Matcher {
 
   function matchAll(path: string): RouteMatch[] {
     const normalized = normalizeForMatch(path)
-    const matches: RouteMatch[] = []
-    let remaining = stripLeadingSlash(normalized)
-    let candidates: CompiledRoute[] = compiled
-
-    while (candidates.length > 0) {
-      // Single exec per candidate: the previous test-then-exec ran every
-      // regex twice on the winning route.
-      let item: CompiledRoute | undefined
-      let m: RegExpExecArray | null = null
-      for (const c of candidates) {
-        m = (c.prefixRegex ?? c.exactRegex).exec("/" + remaining)
-        if (m) {
-          item = c
-          break
+    const top = compiled.filter(item => item.route !== catchAll)
+    // 先尝试“完整消费路径”的候选链：父级前缀路由（如 /users 带 children）
+    // 命中后若子树无法消费剩余路径，回退尝试同层更具体的兄弟路由
+    // （如 /users/:id），避免父前缀遮蔽更具体的兄弟路由。
+    const full = matchFull(top, stripLeadingSlash(normalized))
+    let matches: RouteMatch[]
+    let remaining: string
+    if (full) {
+      matches = full
+      remaining = ""
+    } else {
+      // 没有任何候选链完整消费路径：保留旧的逐层贪心结果（最深已匹配的
+      // 前缀链），由下方 catch-all 兜底，布局层仍可渲染 404。
+      matches = []
+      remaining = stripLeadingSlash(normalized)
+      let candidates: CompiledRoute[] = top
+      while (candidates.length > 0) {
+        // Single exec per candidate: the previous test-then-exec ran every
+        // regex twice on the winning route.
+        let item: CompiledRoute | undefined
+        let m: RegExpExecArray | null = null
+        for (const c of candidates) {
+          m = (c.prefixRegex ?? c.exactRegex).exec("/" + remaining)
+          if (m) {
+            item = c
+            break
+          }
         }
+        if (!item || !m) break
+        const params = extractParams(item, m)
+        const consumed = m[0]!.replace(/\/$/, "")
+        matches.push({ route: item.route, params, remaining })
+        // consumed 含前导 "/"，减 1 得到剩余路径应切掉的长度；根路由 "/" 时
+        // consumed 被剥成空串（长度 -1），钳制到 0 避免 slice(-1) 吃掉字符。
+        remaining = stripLeadingSlash(remaining.slice(Math.max(consumed.length - 1, 0)))
+        candidates = item.children
       }
-      if (!item || !m) break
-      const params = extractParams(item, m)
-      const consumed = m[0]!.replace(/\/$/, "")
-      matches.push({ route: item.route, params, remaining })
-      // consumed 含前导 "/"，减 1 得到剩余路径应切掉的长度；根路由 "/" 时
-      // consumed 被剥成空串（长度 -1），钳制到 0 避免 slice(-1) 吃掉字符。
-      remaining = stripLeadingSlash(remaining.slice(Math.max(consumed.length - 1, 0)))
-      candidates = item.children
     }
 
     // 零匹配，或最深的匹配未消费完整路径（如 /users/abc 落在 users 的
@@ -164,6 +190,28 @@ export function createMatcher(routes: RouteRecord[]): Matcher {
     }
 
     return matches
+  }
+
+  /**
+   * 完整消费路径的递归匹配（支持回溯）：按特异性顺序尝试候选；某候选匹配
+   * 后若仍有剩余路径，则下钻其 children；子树无法完整消费时继续尝试下一个
+   * 候选。找不到完整链返回 null，由调用方走贪心兜底。
+   */
+  function matchFull(candidates: CompiledRoute[], remaining: string): RouteMatch[] | null {
+    for (const c of candidates) {
+      const m = (c.prefixRegex ?? c.exactRegex).exec("/" + remaining)
+      if (!m) continue
+      const params = extractParams(c, m)
+      const consumed = m[0]!.replace(/\/$/, "")
+      const nextRemaining = stripLeadingSlash(remaining.slice(Math.max(consumed.length - 1, 0)))
+      if (nextRemaining === "") {
+        return [{ route: c.route, params, remaining }]
+      }
+      if (c.children.length === 0) continue
+      const deeper = matchFull(c.children, nextRemaining)
+      if (deeper) return [{ route: c.route, params, remaining }, ...deeper]
+    }
+    return null
   }
 
   return { matchAll }

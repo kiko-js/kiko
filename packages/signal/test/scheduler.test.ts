@@ -150,3 +150,20 @@ describe("circular effect guard", () => {
     }
   })
 })
+
+describe("batch synchronous semantics", () => {
+  it("does not stay batched across await", async () => {
+    const s = createSignal(0)
+    const runs: number[] = []
+    effect(() => runs.push(s.get()))
+    await batch(async () => {
+      s.set(1)
+      await Promise.resolve()
+      s.set(2)
+    })
+    // 同步段的两笔写入（写入 1 后立刻 await）在微任务 flush 中合并为一次；
+    // await 之后的写入是新的调度周期，不会被外层 batch 延后合并。
+    expect(runs.length).toBeGreaterThanOrEqual(2)
+    expect(runs[runs.length - 1]).toBe(2)
+  })
+})

@@ -64,3 +64,26 @@ describe("createSignal", () => {
     expect(isSignal(store.a)).toBe(false)
   })
 })
+
+describe("createWatcher", () => {
+  it("creates a standard watcher that observes a signal", async () => {
+    const { createWatcher } = await import("../src/index.ts")
+    const s = createSignal(1)
+    let notified = 0
+    const watcher = createWatcher(() => {
+      notified++
+    })
+    watcher.watch(s)
+    s.set(2)
+    expect(notified).toBe(1)
+    watcher.unwatch(s)
+  })
+})
+
+describe("isSignal edge cases", () => {
+  it("rejects native collections that expose get/set", () => {
+    expect(isSignal(new Map())).toBe(false)
+    expect(isSignal(new Headers())).toBe(false)
+    expect(isSignal(new URLSearchParams("a=1"))).toBe(false)
+  })
+})

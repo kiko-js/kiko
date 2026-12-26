@@ -73,7 +73,7 @@ render(<Card ref={node => console.log(node)} />, container)
 - **真值判定（SolidJS 风格）**：`false`、`null`、`undefined`、`""`、`0` 均为 falsy——`<Show when={0}>` 走 fallback。
 - **`For` 的条目复用**：无 `getKey` 时按条目引用（SameValueZero）复用——对象/函数按引用、原始值按值，移动不重建、children 不重跑；重复条目（同一引用或相同原始值出现两次）回退整表重建（children 全部重跑）。`getKey` 模式下 children 收到 accessor：存活的 key 原地更新绑定，children 函数每个 key 生命周期内至多跑一次。
 - **`Show` 的 children**：函数 children 在每次 `when` 变化且为真时重跑；静态 children 是同一批节点，切换分支时保留内部绑定，换回时复用，真值不变时不重插 DOM。
-- **`Suspend` 的 SSR 产物结构**：`<!--suspend-->…<!--/suspend-->`，未决 promise 时中间是 fallback 内容，settle 后换入真实内容（流式模式结构相同）。
+- **`Suspend` 的 SSR 产物结构**：字符串模式（`renderToFragment` / `renderToPage`）等待整棵树后输出 `<!--suspend-->…<!--/suspend-->`，未决 promise 时中间是 fallback 内容。流式模式（`renderToStream` / `renderToStreamPage`）的 pending 边界先输出 fallback 区段 `<!--suspend--><!--suspend-fallback[:id]-->…fallback…<!--/suspend-fallback--><!--/suspend-->`（骨架立即可见、不阻塞后续同步内容），迟到内容在流末尾以 `<template data-kiko-suspend="id">…</template>` + 内联替换脚本追加，浏览器按 id 原位替换 fallback；reject 时同样落入 fallback。水合端采纳 fallback 区段内容（剥离区段标记，传输模板与替换脚本不计为多余节点），随后由客户端 `Suspend` 逻辑换入真实内容。
 - **`hydrate()` 的前提**：两端组件树一致、`createSignal` 创建顺序一致（数量失配会 `console.error` 报出两端计数）。服务端嵌入了信号状态（`script#kiko-state`，`renderToPage` 默认嵌入）会被自动恢复；也可以显式传 `hydrate(root, el, { state })`。
 - **水合失配与恢复**：错位（tag/节点类型/文本/注释标记/多余节点）默认 `console.error`（带采纳路径与位置）；`opts.onMismatch(mismatch)` 每次失配都会收到结构化诊断（`kind` / `message` / `path` / `position` / `expected` / `found` / `recovered` / `strict`）。`opts.recover` 选择策略：`"warn"` 只报告并保持既有对齐行为，`"client"` 用客户端重建/回填替换错位节点（DOM 以客户端为准），`true`/`false` 是 `"client"`/`"warn"` 的别名。默认开发/测试为 `"warn"`，**生产环境默认 `"client"` 且已恢复的失配静默**（`onMismatch` 仍会调用，便于埋点）；显式 `recover: "warn"` 可在生产保留告警。`opts.strict: true` 始终优先抛错（`onMismatch` 先于 throw 调用）。
 - **多根 / 嵌套水合**：每个 `hydrate()` 根持有独立的 `HydrateContext`——游标、`onHydrateCleanup` 登记、`strict`/`recover`/`onMismatch` 都按根归属，顺序水合多个 Islands 不会互相串扰，disposer 只清理自己根。根内再调用 `hydrate()` 时复用什么由内层 `state` 决定：不传 `state` 复用外层恢复窗口，显式传 `state` 则用独立槽位。每次 `hydrate()` 仍必须在单个同步栈内完成，不能并发（异步边界后的恢复见 `docs/design/signal-restore-async.md`）。
@@ -93,8 +93,8 @@ render(<Card ref={node => console.log(node)} />, container)
 ## 子路径导出
 
 - `@kikojs/dom`：客户端运行时（JSX 工厂、render、控制流）
-- `@kikojs/dom/server`：SSR 字符串运行时（`renderToFragment`、`renderToStream`）
-  与请求级作用域 `withSSRScope`。**并发渲染**（HTTP 服务每请求一段）必须把请求
+- `@kikojs/dom/server`：SSR 运行时（`renderToFragment`、`renderToStream`、
+  `renderToPage`、`renderToStreamPage`）与请求级作用域 `withSSRScope`。**并发渲染**（HTTP 服务每请求一段）必须把请求
   处理包进 `withSSRScope(async () => { ... })`，SSR 运行时与信号捕获/恢复状态才
   按请求隔离；串行使用无需包裹。
 - `@kikojs/dom/jsx-runtime`：JSX 运行时入口（`jsx`、`jsxs`、`jsxDEV`、`Fragment`）

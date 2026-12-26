@@ -42,17 +42,20 @@ export function on<T>(
         first = false
         return undefined
       }
-      const result = untrack(() => fn(prev)) as void | EffectCleanup
-      prev = input
-      first = false
-      return result
+      // 回调抛错时 prev/first 仍需推进：否则下一次成功运行会收到重复的旧值
+      // （或 defer 永远停在首次状态）。
+      try {
+        return untrack(() => fn(prev)) as void | EffectCleanup
+      } finally {
+        prev = input
+        first = false
+      }
     }) as EffectFn
   }
 
   const depArr = deps
   return (() => {
-    const inputs = depArr.map(d => d())
-    const input: T[] = inputs
+    const input: T[] = depArr.map(d => d())
 
     if (first && defer) {
       prev = input
@@ -60,9 +63,11 @@ export function on<T>(
       return undefined
     }
 
-    const result = untrack(() => fn(prev)) as void | EffectCleanup
-    prev = input
-    first = false
-    return result
+    try {
+      return untrack(() => fn(prev)) as void | EffectCleanup
+    } finally {
+      prev = input
+      first = false
+    }
   }) as EffectFn
 }

@@ -366,9 +366,27 @@ function createAppliedClient(options: HmrApplyOptions): HmrAppliedClient {
   const session = Date.now()
   let counter = 0
 
+  let reloadRequested = false
+  const requestReload = (reason: string): void => {
+    // 一次更新批次只刷新一次：多模块同时无法热替换时避免反复 reload。
+    if (reloadRequested) return
+    reloadRequested = true
+    if (options.onReload) options.onReload({ type: "reload", reason })
+    else (globalThis as { location?: { reload?: () => void } }).location?.reload?.()
+  }
+
   const applyModule = async (moduleId: string): Promise<void> => {
     const entry = modules.get(moduleId)
-    if (!entry || !registry) return
+    if (!entry) {
+      // 未登记的模块（如纯工具模块，或首次加载前就被改写器跳过的模块）无法
+      // 热替换：整页 reload 是唯一正确的兜底，不能静默丢弃这次更新。
+      requestReload(`unknown module update: ${moduleId}`)
+      return
+    }
+    if (!registry) {
+      requestReload(`no HMR registry for module: ${moduleId}`)
+      return
+    }
     // bundler HMR 自己会重跑 accept 回调（`moduleUpdated(id, m)`）；端点不再插手，
     // 避免同一次保存触发两次 remount。
     if (entry.managed) return
@@ -390,6 +408,7 @@ function createAppliedClient(options: HmrApplyOptions): HmrAppliedClient {
     onMessage(message) {
       options.onMessage?.(message)
       if (message.type === "update") {
+        reloadRequested = false
         for (const moduleId of message.modules) void applyModule(moduleId)
       } else if (message.type === "reload") {
         if (options.onReload) options.onReload(message)

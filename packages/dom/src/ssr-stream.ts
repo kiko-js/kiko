@@ -10,6 +10,14 @@
  * 只保留流式模式的元素序列化（`streamJsx` / `streamStyle`，scoped `<Style>`
  * 的结构性限制见下）与增量 walker——`renderToStream` 按文档序遍历块树，
  * 遇到异步叶时先输出已缓冲的同步内容、再 await 解析后继续。
+ *
+ * 流式 Suspense 协议：pending 的 `<Suspend>` 先输出完整 fallback 区段
+ * `<!--suspend--><!--suspend-fallback-->...<!--/suspend-fallback--><!--/suspend-->`，
+ * 同步骨架继续 flush；迟到内容在流末尾以
+ * `<script>…</script><!--suspend-->...<!--/suspend-->` 追加（带 `data-kiko-suspend`
+ * 的内联脚本按 marker 将 fallback 区段原位替换）。脚本只替换它前面的第一段
+ * fallback，因此多个边界可独立 resolve、按任意顺序到达。水合端采用 SSR 最终
+ * 内容（可能仍为 fallback），与既有 `<!--suspend-->…<!--/suspend-->` 对齐协议兼容。
  */
 import { extractCssText, isPromiseLike } from "./shared"
 import { beginSSRRealizeCache, useSSRRuntime } from "./ssr-mode"
@@ -26,6 +34,15 @@ import {
   sync,
 } from "./ssr-engine"
 import type { StreamChunk } from "./ssr-engine"
+import {
+  SUSPEND_APPLY_ATTR,
+  SUSPEND_END_MARKER,
+  SUSPEND_FALLBACK_END_MARKER,
+  SUSPEND_MARKER,
+  SUSPEND_TEMPLATE_ATTR,
+  markerHtml,
+  suspendFallbackStartMarker,
+} from "./markers"
 import { RAW_TEXT_ELEMENTS, VOID_ELEMENTS, guardRawText, serializeAttrs, toRawText } from "./ssr"
 import { KikoLazy } from "./lazy-node"
 import type { AsyncComponent, Component, Props, StyleProps } from "./jsx-runtime"
@@ -108,6 +125,7 @@ export const ssrStreamRuntime: SSRRuntime = {
   suspend: props =>
     controlSuspend(props as Parameters<typeof controlSuspend>[0], {
       reenterRuntime: () => useSSRRuntime(ssrStreamRuntime),
+      streamSuspense: true,
     }) as unknown,
   nossr: props => controlNoSSR(props as Parameters<typeof controlNoSSR>[0]) as unknown,
 }
@@ -129,11 +147,94 @@ export const ssrStreamRuntime: SSRRuntime = {
  * return new Response(stream, { headers: { "content-type": "text/html" } })
  * ```
  */
+/** 每个流内 suspense fallback 的 id 计数器（保证同一页面多次流渲染的标记唯一）。 */
+let suspendIdCounter = 0
+
+/**
+ * 生成流式 Suspense 迟到内容替换脚本。模板 `t` 是脚本前一个元素
+ * （`<template data-kiko-suspend="id">`），fallback 区段通过带 id 的注释标记
+ * 定位；脚本把模板内容搬到 fallback 位置、删除 fallback 标记、模板自身与脚本。
+ * 脚本幂等：找不到对应 fallback 时直接返回（例如 fallback 已被外层替换）。
+ */
+function suspendReplaceScript(id: string, nonceAttr: string): string {
+  const startMarker = JSON.stringify(suspendFallbackStartMarker(id))
+  const endMarker = JSON.stringify(SUSPEND_FALLBACK_END_MARKER)
+  const templateAttr = JSON.stringify(SUSPEND_TEMPLATE_ATTR)
+  const applyAttr = JSON.stringify(SUSPEND_APPLY_ATTR)
+  return (
+    `<script ${SUSPEND_APPLY_ATTR}="${id}"${nonceAttr}>(function(){` +
+    `var id=${JSON.stringify(id)};` +
+    `var s=document.currentScript||document.querySelector("script["+${applyAttr}+"=\\""+id+"\\"]");` +
+    `var t=document.querySelector("template["+${templateAttr}+"=\\""+id+"\\"]");` +
+    `function drop(){if(t&&t.parentNode)t.parentNode.removeChild(t);if(s&&s.parentNode)s.parentNode.removeChild(s)}` +
+    `if(!t){if(s&&s.parentNode)s.parentNode.removeChild(s);return}` +
+    `var w=document.createTreeWalker(document,128),f=null;` +
+    `while(w.nextNode()){if(w.currentNode.data===${startMarker}){f=w.currentNode;break}}` +
+    `if(!f){drop();return}` +
+    `var e=f.nextSibling;while(e&&!(e.nodeType===8&&e.data===${endMarker}))e=e.nextSibling;` +
+    `if(!e){drop();return}` +
+    `var p=f.parentNode;while(f.nextSibling&&f.nextSibling!==e)p.removeChild(f.nextSibling);` +
+    `if(t.content)p.insertBefore(t.content,e);` +
+    `p.removeChild(f);p.removeChild(e);` +
+    `drop()` +
+    `})()</script>`
+  )
+}
+
+/** 流式挂起的异步边界；主遍历只输出 fallback，结束后按 resolve 顺序原位替换。 */
+interface PendingSuspense {
+  id: string
+  promise: Promise<StreamChunk[]>
+}
+
+/** 收集一段块树的最终 HTML（不输出 fallback 协议）：用于流末尾的迟到内容。
+ *  嵌套的 suspense 块在迟到内容里必须等其最终内容（fallback 仅用于首屏骨架），
+ *  因此这里 await `content` 而非输出第二套标记。 */
+async function collectChunksHtml(
+  chunk: StreamChunk,
+  race?: <T>(p: PromiseLike<T>) => Promise<T>,
+): Promise<string> {
+  let out = ""
+  const walk = async (c: StreamChunk): Promise<void> => {
+    switch (c.kind) {
+      case "empty":
+        return
+      case "sync":
+        out += c.html
+        return
+      case "async":
+        for (const r of await (race ? race(c.promise) : c.promise)) await walk(r)
+        return
+      case "suspense": {
+        // 迟到模板里的嵌套 Suspense：等其最终内容并保留 `<!--suspend-->` 标记，
+        // 水合端才能像字符串 SSR 一样对齐嵌套边界（不能只内联内容）。
+        out += markerHtml(SUSPEND_MARKER)
+        for (const r of await (race ? race(c.content) : c.content)) await walk(r)
+        out += markerHtml(SUSPEND_END_MARKER)
+        return
+      }
+      case "sequence":
+        for (const child of c.chunks) await walk(child)
+        return
+    }
+  }
+  await walk(chunk)
+  return out
+}
+
+/** 流式渲染选项。 */
+export interface RenderToStreamOptions {
+  signal?: AbortSignal
+  /** 注入到流式 Suspense 替换脚本上的 CSP nonce（可选）。 */
+  nonce?: string
+}
+
 export function renderToStream(
   component: () => unknown,
-  options?: { signal?: AbortSignal },
+  options?: RenderToStreamOptions,
 ): ReadableStream<string> {
   const signal = options?.signal
+  const nonceAttr = options?.nonce ? ` nonce="${escapeAttr(options.nonce)}"` : ""
   return new ReadableStream<string>({
     async start(controller) {
       let aborted = false
@@ -187,7 +288,21 @@ export function renderToStream(
           const root = isPromiseLike(result)
             ? await race(result.then(r => streamValue(r)))
             : streamValue(result)
-          await flushChunks(root, ctx, race)
+          const pending: PendingSuspense[] = []
+          // 先完整输出同步骨架（含各 Suspense 的 fallback），异步边界不阻塞后续内容
+          await flushChunks(root, ctx, race, pending)
+          // 再按各自 resolve 顺序追加迟到内容（模板 + 替换脚本）
+          await Promise.all(
+            pending.map(async task => {
+              const chunks = await race(task.promise)
+              const html = await collectChunksHtml({ kind: "sequence", chunks }, race)
+              if (aborted) return
+              ctx.emit(
+                `<template ${SUSPEND_TEMPLATE_ATTR}="${task.id}">${html}</template>` +
+                  suspendReplaceScript(task.id, nonceAttr),
+              )
+            }),
+          )
           if (!aborted) controller.close()
         } finally {
           restoreRuntime()
@@ -208,14 +323,17 @@ export interface StreamContext {
 }
 
 /**
- * 按文档序遍历块树，同步叶立即输出，异步叶 await 后继续。
+ * 按文档序遍历块树，同步叶立即输出；异步叶（非 Suspend 的顶层 promise）
+ * 仍然 await，但 Suspense 块不阻塞：输出 fallback 区段后把迟到内容登记到
+ * `pending`，由调用方在骨架 flush 完成后追加。
  * `race`（renderToStream 注入）把每个 await 点挂在 abort 竞速上，使中止
  * 能在下一个边界打断渲染，而不是无限等待挂死的 promise。
  */
 async function flushChunks(
   chunk: StreamChunk,
   ctx: StreamContext,
-  race?: <T>(p: PromiseLike<T>) => Promise<T>,
+  race: (<T>(p: PromiseLike<T>) => Promise<T>) | undefined,
+  pending: PendingSuspense[],
 ): Promise<void> {
   switch (chunk.kind) {
     case "empty":
@@ -223,13 +341,24 @@ async function flushChunks(
     case "sync":
       ctx.emit(chunk.html)
       return
+    case "suspense": {
+      // 每个 pending 边界都独立登记：即使嵌套，内层替换先完成也无妨——
+      // 外层迟到模板最终会整体替换外层 fallback 区段（其中包含内层最终内容），
+      // 内层脚本此时找不到自己的 fallback 标记会自行清理模板/脚本。
+      const id = String(++suspendIdCounter)
+      ctx.emit(markerHtml(SUSPEND_MARKER) + markerHtml(suspendFallbackStartMarker(id)))
+      await flushChunks(chunk.fallback, ctx, race, pending)
+      ctx.emit(markerHtml(SUSPEND_FALLBACK_END_MARKER) + markerHtml(SUSPEND_END_MARKER))
+      pending.push({ id, promise: chunk.content })
+      return
+    }
     case "async": {
       const resolved = await (race ? race(chunk.promise) : chunk.promise)
-      for (const r of resolved) await flushChunks(r, ctx, race)
+      for (const r of resolved) await flushChunks(r, ctx, race, pending)
       return
     }
     case "sequence":
-      for (const child of chunk.chunks) await flushChunks(child, ctx, race)
+      for (const child of chunk.chunks) await flushChunks(child, ctx, race, pending)
       return
   }
 }
