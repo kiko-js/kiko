@@ -431,9 +431,6 @@ render(
             <a href="./hmr.html">@kikojs/hmr API 参考</a> — 独立端点、传输与状态保留
           </li>
           <li>
-            <a href="./changelog.html">更新说明</a> — 与上一次发布版本的差异与升级步骤
-          </li>
-          <li>
             <a href="./examples.html">示例页</a> — 可运行代码与实时 demo
           </li>
         </ul>
