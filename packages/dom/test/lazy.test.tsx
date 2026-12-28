@@ -98,9 +98,18 @@ describe("lazy — failure and edge cases", () => {
     })
     const a = LazyCard({})
     const b = LazyCard({})
+    // Attach rejection handlers before rejecting: with Bun 1.4's stricter
+    // unhandled-rejection tracking, awaiting `a` first would report `b`'s
+    // rejection as unhandled before the second assertion gets a chance.
+    const settledA = a.catch((err: unknown) => err)
+    const settledB = b.catch((err: unknown) => err)
     reject(new Error("network"))
-    await expect(a).rejects.toThrow("network")
-    await expect(b).rejects.toThrow("network")
+    const errA = await settledA
+    const errB = await settledB
+    expect(errA).toBeInstanceOf(Error)
+    expect((errA as Error).message).toBe("network")
+    expect(errB).toBeInstanceOf(Error)
+    expect((errB as Error).message).toBe("network")
     // Both concurrent callers share the same failed load; retry is a new load.
     expect(loads).toBe(1)
     const node = await LazyCard({})
