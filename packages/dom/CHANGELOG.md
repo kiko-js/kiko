@@ -1,5 +1,35 @@
 # @kikojs/dom
 
+## 0.5.2
+
+### Patch Changes
+
+- ### @kikojs/dom (patch)
+  - **dom**: pre-attach rejection handlers in lazy concurrent-failure case (9588728)
+  - make suite pass without --isolate by cleaning shared globals (4d67359)
+  - strengthen behavior-focused suites and fix bugs they exposed (5fcc793)
+  - **dom**: sync empty inner snapshot on fill so outer Show cleans it (e851d61)
+  - resolve P0/P1 audit issues across signal, dom, router and hmr (7127299)
+
+  ### @kikojs/hmr (patch)
+  - make suite pass without --isolate by cleaning shared globals (4d67359)
+  - strengthen behavior-focused suites and fix bugs they exposed (5fcc793)
+  - resolve P0/P1 audit issues across signal, dom, router and hmr (7127299)
+
+  ### @kikojs/router (minor)
+  - make suite pass without --isolate by cleaning shared globals (4d67359)
+  - strengthen behavior-focused suites and fix bugs they exposed (5fcc793)
+  - **router**: loader/useLoaderData, head, 404 status and hydration data (6728b41)
+  - resolve P0/P1 audit issues across signal, dom, router and hmr (7127299)
+
+  ### @kikojs/signal (minor)
+  - strengthen behavior-focused suites and fix bugs they exposed (5fcc793)
+  - **router**: loader/useLoaderData, head, 404 status and hydration data (6728b41)
+  - resolve P0/P1 audit issues across signal, dom, router and hmr (7127299)
+
+- Updated dependencies
+  - @kikojs/hmr@0.3.2
+
 ## 0.5.1
 
 ### Patch Changes
