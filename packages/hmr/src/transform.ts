@@ -66,6 +66,44 @@ interface Registration {
 const PASCAL_CASE = /^[A-Z][A-Za-z0-9]*$/
 const INTERNAL_PREFIX = "__kiko"
 
+interface AstLike {
+  type?: string
+  expression?: unknown
+}
+
+/** Strip any number of parentheses around an exported expression. */
+function unwrapParenthesized(node: unknown): AstLike {
+  let current = node as AstLike | null | undefined
+  while (current?.type === "ParenthesizedExpression" && current.expression) {
+    current = current.expression as AstLike
+  }
+  return current ?? {}
+}
+
+/**
+ * Where to insert a synthetic name into an anonymous function declaration,
+ * e.g. `export default async function* () {}`. The declaration may start with
+ * `async`, and generator declarations carry a `*` before the optional name, so
+ * inserting at `start + "function".length` would corrupt the syntax. Locate the
+ * `function` keyword in the declaration text and skip whitespace plus an
+ * optional `*`.
+ */
+function anonymousFunctionNameInsertPoint(source: string, fn: Function): number | null {
+  const end = Math.min(fn.end, source.length)
+  const slice = source.slice(fn.start, end)
+  const match = /\bfunction\b/.exec(slice)
+  if (!match) return null
+  const keywordEnd = fn.start + match.index + match[0].length
+  // Generator declarations require the name after the `*`; ordinary functions
+  // keep the historical insertion point right after the keyword.
+  let probe = keywordEnd
+  while (probe < end && /\s/.test(source.charAt(probe))) probe++
+  if (source.charAt(probe) !== "*") return keywordEnd
+  probe++
+  while (probe < end && /\s/.test(source.charAt(probe))) probe++
+  return probe
+}
+
 function isComponentName(name: string): boolean {
   return PASCAL_CASE.test(name) && !name.startsWith(INTERNAL_PREFIX)
 }
@@ -219,11 +257,15 @@ export function transformForHmr(
             hoist: d.type === "FunctionDeclaration",
           })
         } else if (!fn.id) {
-          // 匿名 `export default function () {}`：合成局部名后改写为具名声明再注册。
+          // 匿名 `export default [async] function[*] () {}`：合成局部名后改写为具名
+          // 声明再注册。名字必须插在 `function` 关键字（以及 generator 的 `*`）之后，
+          // 不能假设 `d.start` 指向 `function`：`async` 前置关键字会让它指向 `async`，
+          // generator 则要求名字在 `*` 之后，否则生成非法语法（`async fu Xnction`、
+          // `function X* ()`）。
           const local = `${INTERNAL_PREFIX}_o$default`
-          // 在 `function` 关键字后插入局部名；`d.start` 指向 function 关键字。
-          const fnKeywordEnd = d.start + "function".length
-          edits.push({ start: fnKeywordEnd, end: fnKeywordEnd, text: ` ${local}` })
+          const nameInsertAt = anonymousFunctionNameInsertPoint(source, fn)
+          if (nameInsertAt === null) continue
+          edits.push({ start: nameInsertAt, end: nameInsertAt, text: ` ${local}` })
           if (d.type === "FunctionDeclaration") {
             edits.push({ start: st.start, end: d.start, text: "" })
           } else {
@@ -238,8 +280,15 @@ export function transformForHmr(
             hoist: false,
           })
         }
-      } else if (d.type === "ArrowFunctionExpression") {
-        if (!containsJsx(d)) continue
+      } else {
+        // 表达式默认导出：`export default () => <x/>`、`export default (() => <x/>)`、
+        // `export default (function () { return <x/> })` 等。括号包裹的
+        // ParenthesizedExpression 过去被静默跳过（组件未包装，热更新失效）。
+        const inner = unwrapParenthesized(d)
+        if (inner.type !== "ArrowFunctionExpression" && inner.type !== "FunctionExpression") {
+          continue
+        }
+        if (!containsJsx(inner)) continue
         // export default <expr> → const __kiko_o$default = <expr>
         const local = `${INTERNAL_PREFIX}_o$default`
         edits.push({ start: st.start, end: d.start, text: `const ${local} = ` })

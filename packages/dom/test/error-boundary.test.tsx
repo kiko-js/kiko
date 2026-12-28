@@ -4,6 +4,7 @@ import { jsx } from "../src/jsx-runtime"
 import { ErrorBoundary } from "../src/flow"
 import { createSignal } from "../src/signal"
 import { Signal } from "signal-polyfill"
+import { effect } from "@kikojs/signal"
 
 beforeAll(async () => {
   await import("./setup")
@@ -277,5 +278,81 @@ describe("ErrorBoundary", () => {
     await flush()
     // 仍处于错误态：children 通知被忽略，不进入重试循环
     expect(el.textContent).toBe("fb")
+  })
+})
+
+describe("ErrorBoundary — errorSignal and retries", () => {
+  it("exposes the thrown error on errorSignal and clears it on a successful retry", async () => {
+    const errorSignal = new Signal.State<unknown>(null)
+    const reset = new Signal.State(0)
+    let shouldFail = true
+    const el = jsx("div", {
+      children: ErrorBoundary({
+        fallback: "fb",
+        errorSignal,
+        resetSignal: reset,
+        children: () => {
+          if (shouldFail) throw new Error("boom")
+          return jsx("span", { children: "ok" })
+        },
+      }),
+    }) as HTMLElement
+    expect(el.textContent).toBe("fb")
+    expect((errorSignal.get() as Error).message).toBe("boom")
+
+    shouldFail = false
+    reset.set(1)
+    await flush()
+    await flush()
+    expect(el.textContent).toBe("ok")
+    expect(errorSignal.get()).toBeNull()
+  })
+
+  it("a failing retry replaces the error and reports the new one", async () => {
+    const errorSignal = new Signal.State<unknown>(null)
+    const reset = new Signal.State(0)
+    let attempt = 0
+    const el = jsx("div", {
+      children: ErrorBoundary({
+        fallback: (e: unknown) => jsx("span", { children: `err:${(e as Error).message}` }),
+        errorSignal,
+        resetSignal: reset,
+        children: () => {
+          attempt++
+          throw new Error(`boom${attempt}`)
+        },
+      }),
+    }) as HTMLElement
+    expect(el.textContent).toBe("err:boom1")
+    expect((errorSignal.get() as Error).message).toBe("boom1")
+
+    reset.set(1)
+    await flush()
+    await flush()
+    expect(attempt).toBe(2)
+    expect(el.textContent).toBe("err:boom2")
+    expect((errorSignal.get() as Error).message).toBe("boom2")
+  })
+
+  it("a bare lazy component that throws after creating an effect releases that effect", async () => {
+    const count = createSignal(0)
+    let runs = 0
+    const Bad = (): Node => {
+      effect(() => {
+        count.get()
+        runs++
+      })
+      throw new Error("boom")
+    }
+    const el = jsx("div", {
+      children: ErrorBoundary({ fallback: "fb", children: jsx(Bad, null) }),
+    }) as HTMLElement
+    expect(el.textContent).toBe("fb")
+    expect(runs).toBe(1)
+    // The partial owner was disposed on the throw; count changes must not
+    // keep running the detached effect.
+    count.set(1)
+    await flush()
+    expect(runs).toBe(1)
   })
 })

@@ -33,9 +33,19 @@ import { isLazy, realizeLazy } from "./lazy-node"
 
 // ---------------------------------------------------------------------------
 // 基础序列化原语（字符串模式与流式模式共用）
-/** 已序列化的 HTML 标记（区别于需要转义的纯文本字符串）。 */
+/**
+ * 已序列化的 HTML 标记（区别于需要转义的纯文本字符串）。
+ *
+ * `scopeAttrs` 承载 scoped `<Style>` 需要挂到最近包含元素上的作用域属性。
+ * 它随块树结构化传递、不进入 HTML 文本：如果把作用域标记写成 HTML 注释，
+ * `<script>` / `<style>` 等 raw-text 内容里伪造的同名注释会被提取，进而
+ * 注入到父元素的 opening tag 里（XSS）。
+ */
 export class SSRElement {
-  constructor(readonly html: string) {}
+  constructor(
+    readonly html: string,
+    readonly scopeAttrs: readonly string[] = [],
+  ) {}
 }
 
 export function escapeText(value: string): string {
@@ -70,6 +80,11 @@ export type SequenceChunk = { kind: "sequence"; chunks: StreamChunk[] }
 /** 空块（null/false/void 等） */
 export type EmptyChunk = { kind: "empty" }
 /**
+ * 作用域标记块：不输出任何 HTML，只把 scoped `<Style>` 的 scope 属性沿块树
+ * 传递到最近的包含元素。与 `SSRElement.scopeAttrs` 同一条结构化通道。
+ */
+export type ScopeChunk = { kind: "scope"; attr: string }
+/**
  * 流式悬浮区段（仅流式 walker 使用）：fallback 块立即输出，`content` 在
  * 边界外异步替换（流内联脚本把 fallback 区段替换为迟到内容）。字符串模式
  * 的 walker 不会看到该块——`controlSuspend` 在字符串模式直接等 promise。
@@ -82,11 +97,22 @@ export type SuspenseChunk = {
   content: Promise<StreamChunk[]>
 }
 
-export type StreamChunk = SyncChunk | AsyncChunk | SequenceChunk | EmptyChunk | SuspenseChunk
+export type StreamChunk =
+  | SyncChunk
+  | AsyncChunk
+  | SequenceChunk
+  | EmptyChunk
+  | ScopeChunk
+  | SuspenseChunk
 
 /** 同步块工厂 @internal */
 export function sync(html: string): SyncChunk {
   return { kind: "sync", html }
+}
+
+/** 作用域标记块工厂 @internal */
+export function scopeChunk(attr: string): ScopeChunk {
+  return { kind: "scope", attr }
 }
 
 /** 空块单例 */
@@ -106,7 +132,13 @@ export function streamValue(value: unknown): StreamChunk {
   if (value == null || value === false || value === true) return EMPTY
   if (isLazy(value)) return streamValue(realizeLazy(value))
   if (isStreamChunk(value)) return value
-  if (value instanceof SSRElement) return sync(value.html)
+  if (value instanceof SSRElement) {
+    if (value.scopeAttrs.length === 0) return sync(value.html)
+    return {
+      kind: "sequence",
+      chunks: [...value.scopeAttrs.map(scopeChunk), sync(value.html)],
+    }
+  }
   if (isSignal(value)) {
     return {
       kind: "sequence",
@@ -292,35 +324,52 @@ export function controlNoSSR(props: { fallback?: unknown; children: unknown }): 
 // 字符串模式 walker：块树 → 完整 HTML（全同步时保持同步）
 // ---------------------------------------------------------------------------
 
+interface JoinedChunk {
+  html: string
+  scopes: string[]
+}
+
 /** 全同步 join；含异步块时返回 null（无法同步完成） */
-function tryJoinSync(chunk: StreamChunk): string | null {
+function tryJoinSync(chunk: StreamChunk): JoinedChunk | null {
   switch (chunk.kind) {
     case "empty":
-      return ""
+      return { html: "", scopes: [] }
+    case "scope":
+      return { html: "", scopes: [chunk.attr] }
     case "sync":
-      return chunk.html
+      return { html: chunk.html, scopes: [] }
     case "async":
       return null
     case "suspense":
       return null
     case "sequence": {
-      let out = ""
+      let html = ""
+      const scopes: string[] = []
       for (const child of chunk.chunks) {
         const s = tryJoinSync(child)
         if (s === null) return null
-        out += s
+        html += s.html
+        scopes.push(...s.scopes)
       }
-      return out
+      return { html, scopes }
     }
   }
 }
 
 /** 字符串模式 walker：把块树完整 join 为 HTML（异步块 resolve 后继续）。 */
 export async function chunksToString(chunk: StreamChunk): Promise<string> {
+  return (await joinChunkAsync(chunk)).html
+}
+
+async function joinChunkAsync(chunk: StreamChunk): Promise<JoinedChunk> {
   let out = ""
+  const scopes: string[] = []
   const walk = async (c: StreamChunk): Promise<void> => {
     switch (c.kind) {
       case "empty":
+        return
+      case "scope":
+        scopes.push(c.attr)
         return
       case "sync":
         out += c.html
@@ -339,7 +388,7 @@ export async function chunksToString(chunk: StreamChunk): Promise<string> {
     }
   }
   await walk(chunk)
-  return out
+  return { html: out, scopes }
 }
 
 /**
@@ -348,6 +397,6 @@ export async function chunksToString(chunk: StreamChunk): Promise<string> {
  */
 export function chunksToSSRValue(chunk: StreamChunk): SSRElement | Promise<SSRElement> {
   const joined = tryJoinSync(chunk)
-  if (joined !== null) return new SSRElement(joined)
-  return chunksToString(chunk).then(html => new SSRElement(html))
+  if (joined !== null) return new SSRElement(joined.html, joined.scopes)
+  return joinChunkAsync(chunk).then(({ html, scopes }) => new SSRElement(html, scopes))
 }

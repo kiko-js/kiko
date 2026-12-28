@@ -99,12 +99,51 @@ function dispatchDelegated(event: Event): void {
     const fn = delegatedHandlers.get(node as Element)?.get(type)
     if (fn && !invoked.has(node as Element)) {
       invoked.add(node as Element)
-      fn.call(node, event)
+      // Our own bubble walk runs *after* the root listener already fired, so
+      // it must emulate stopImmediatePropagation itself. Browsers fold that
+      // call into `cancelBubble`, but some DOM implementations (happy-dom)
+      // keep a private flag that `cancelBubble` never exposes. Intercept the
+      // call during this handler (own-property shadows the prototype) so
+      // stopping works everywhere, then remove the override afterwards.
+      let immediateStopped = false
+      const originalStopImmediate = event.stopImmediatePropagation
+      const patched = patchStopImmediatePropagation(event, () => {
+        immediateStopped = true
+        originalStopImmediate.call(event)
+      })
+      try {
+        fn.call(node, event)
+      } finally {
+        if (patched) restoreStopImmediatePropagation(event)
+      }
       // stopPropagation / stopImmediatePropagation end the walk, matching
       // native bubble semantics.
-      if (event.cancelBubble) return
+      if (immediateStopped || event.cancelBubble) return
     }
     node = node.parentNode
+  }
+}
+
+function patchStopImmediatePropagation(event: Event, replacement: () => void): boolean {
+  if (typeof event.stopImmediatePropagation !== "function") return false
+  try {
+    ;(event as unknown as { stopImmediatePropagation: () => void }).stopImmediatePropagation =
+      replacement
+    return (
+      (event as unknown as { stopImmediatePropagation: () => void }).stopImmediatePropagation ===
+      replacement
+    )
+  } catch {
+    return false
+  }
+}
+
+function restoreStopImmediatePropagation(event: Event): void {
+  try {
+    // Dropping the own property uncovers the prototype's original method.
+    delete (event as unknown as { stopImmediatePropagation?: () => void }).stopImmediatePropagation
+  } catch {
+    // Non-configurable event: leave it as-is.
   }
 }
 
@@ -137,6 +176,13 @@ function setDelegatedHandler(el: Element, type: string, fn: EventListener): void
     delegatedHandlers.set(el, map)
   }
   map.set(type, fn)
+}
+
+function deleteDelegatedHandler(el: Element, type: string): void {
+  const map = delegatedHandlers.get(el)
+  if (!map) return
+  map.delete(type)
+  if (map.size === 0) delegatedHandlers.delete(el)
 }
 
 export { cleanupWatchers, trackCleanup, trackWatcher }
@@ -507,6 +553,22 @@ export function swapBranch(marker: Node, old: Node[], next: Node[], retainOld: b
 }
 function appendChild(parent: Node, child: unknown): void {
   if (isLazy(child)) {
+    // Top-level JSX (outside any component) realizes its children before
+    // render() establishes a root owner. A component returning only text/null
+    // has no node of its own to anchor its owner, so without a parent owner
+    // its effects would be disposed the instant the component body returns.
+    // Give such a child a transient owner and anchor it to the containing
+    // element's cleanup instead.
+    if (
+      getCurrentOwner() === null &&
+      child.owner == null &&
+      parent.nodeType === Node.ELEMENT_NODE
+    ) {
+      const { value, dispose } = runWithOwner(() => realizeLazy(child))
+      trackCleanup(parent, dispose)
+      appendChild(parent, value)
+      return
+    }
     appendChild(parent, realizeLazy(child))
     return
   }
@@ -624,7 +686,11 @@ function applyProp(el: StyledElement, key: string, value: unknown): void {
     return
   }
 
-  if (key.startsWith("on") && typeof value === "function") {
+  // Event-handler props are `on*`: a function is installed, anything else
+  // (notably `null`/`undefined` used to clear a handler) must not fall through
+  // to the attribute path and emit a bogus `on-click` attribute.
+  if (key.startsWith("on")) {
+    if (typeof value !== "function") return
     // `onClickCapture` → type "click", capture phase. Capture handlers stay
     // direct native listeners: they are rare, and delegation cannot reproduce
     // exact capture semantics (top-down order + stopPropagation cutting the
@@ -725,10 +791,26 @@ export function setProp(el: StyledElement, key: string, value: unknown): void {
         }
         return
       }
-      if (key.startsWith("on") && typeof v === "function") {
+      if (key.startsWith("on")) {
+        if (typeof v !== "function") {
+          // Clearing a handler: remove both delegated and direct registrations
+          // so the old listener does not stay active after `set(null)`.
+          const capture = key.endsWith("Capture")
+          const type = key.slice(2, capture ? -7 : undefined).toLowerCase()
+          if (!capture && DELEGATED_EVENTS[type]) deleteDelegatedHandler(el, type)
+          if (prevHandler) {
+            el.removeEventListener(prevHandler.type, prevHandler.fn, prevHandler.capture)
+            prevHandler = null
+          }
+          return
+        }
         const capture = key.endsWith("Capture")
         const type = key.slice(2, capture ? -7 : undefined).toLowerCase()
         if (!capture && DELEGATED_EVENTS[type]) {
+          if (prevHandler) {
+            el.removeEventListener(prevHandler.type, prevHandler.fn, prevHandler.capture)
+            prevHandler = null
+          }
           // Delegated handlers replace by WeakMap entry — no listener churn.
           setDelegatedHandler(el, type, v as EventListener)
           return

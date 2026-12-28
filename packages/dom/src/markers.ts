@@ -45,9 +45,6 @@ export const SIGNAL_MARKER_HTML = "<!---->"
 export const SCOPE_ANCHOR_PREFIX = "kiko-scope:"
 /** 非作用域 <style> 的 anchor 文本(constructable sheets 模式) */
 export const STYLE_ANCHOR_TEXT = "kiko-style"
-/** SSR 端 scoped-style 内嵌标记:由最近的序列化祖先元素提取并挂到自身 attrs */
-export const SCOPE_MARKER_PREFIX = "<!--kiko-scope:"
-export const SCOPE_MARKER_SUFFIX = "-->"
 
 /** 流式 Suspense 迟到内容 `<template>` 的属性名（脚本按它找到模板）。 */
 export const SUSPEND_TEMPLATE_ATTR = "data-kiko-suspend"

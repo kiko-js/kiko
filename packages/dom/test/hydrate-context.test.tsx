@@ -1,10 +1,18 @@
 /** @jsxImportSource @kikojs/dom */
 import { describe, it, expect, beforeAll, afterAll } from "bun:test"
 import { jsx } from "../src/jsx-runtime"
-import { Show } from "../src/flow"
+import { ErrorBoundary, For, NoSSR, Show, Suspend } from "../src/flow"
 import { renderToFragment, ssrRuntime } from "../src/ssr"
 import { setSSRRuntime } from "../src/ssr-mode"
-import { hydrate, isHydrating, onHydrateCleanup } from "../src/hydrate"
+import {
+  createHydrateAnchor,
+  hydrate,
+  hydratePendingElement,
+  hydratePendingGroup,
+  hydrateValue,
+  isHydrating,
+  onHydrateCleanup,
+} from "../src/hydrate"
 import { createScopeAttr, reserveScopeIds } from "../src/style"
 import { createSignal } from "../src/signal"
 import type { HydrateMismatch } from "../src/hydrate"
@@ -148,6 +156,203 @@ describe("HydrateContext — 多根与嵌套隔离", () => {
     } finally {
       inner.remove()
     }
+  })
+
+  it("嵌套 hydrate without state reuses the outer restore window (no second window)", () => {
+    const outer = document.createElement("div")
+    outer.innerHTML = "<p><!---->2</p>"
+    const inner = document.createElement("div")
+    inner.innerHTML = "<span><!---->2</span>"
+    document.body.appendChild(inner)
+    const seen: number[] = []
+    let disposeInner: (() => void) | null = null
+    const { errors } = captureConsoleError(() => {
+      try {
+        // Outer state has two values [1, 2]; the nested root passes no state, so
+        // it must consume from the SAME window in creation order (outer signal
+        // → 1, inner signal → 2) instead of opening a fresh [ ] window that
+        // would leave the inner signal at its default and skew the rest.
+        const disposeOuter = hydrate(
+          () => {
+            const outerSignal = createSignal(0)
+            disposeInner = hydrate(() => {
+              const innerSignal = createSignal(0)
+              seen.push(innerSignal.get())
+              return jsx("span", { children: innerSignal })
+            }, inner)
+            // Third signal has no remaining snapshot value → client initial,
+            // and the count mismatch is reported because more signals were
+            // created than the server serialized.
+            const after = createSignal(99)
+            seen.push(outerSignal.get(), after.get())
+            return jsx("p", { children: after })
+          },
+          outer,
+          { state: { v: 1, s: [1, 2] } },
+        )
+        disposeInner!()
+        disposeOuter()
+      } finally {
+        inner.remove()
+      }
+    })
+    // Values arrive in creation order from the single shared window: the inner
+    // root did NOT open a new window (which would have restored 0 → default
+    // and left `after` with the stale 2).
+    expect(seen).toEqual([2, 1, 99])
+    expect(errors.some(e => e.includes("server serialized 2 signals, client created 3"))).toBe(true)
+  })
+
+  it("re-hydrating the same container detaches the previous root's bindings", async () => {
+    const container = document.createElement("div")
+    const first = createSignal("first")
+    container.innerHTML = await ssrHtml(() => jsx("p", { children: first }))
+    const disposeFirst = hydrate(() => jsx("p", { children: first }), container)
+
+    // A second hydrate on the same container (SPA re-mount / island refresh):
+    // the first root's watchers must stop, so updating `first` no longer
+    // mutates the DOM owned by the new root.
+    const second = createSignal("second")
+    container.innerHTML = await ssrHtml(() => jsx("p", { children: second }))
+    const disposeSecond = hydrate(() => jsx("p", { children: second }), container)
+    first.set("stale-update")
+    await flush()
+    expect(container.textContent).toBe("second")
+    second.set("fresh")
+    await flush()
+    expect(container.textContent).toBe("fresh")
+    disposeFirst()
+    disposeSecond()
+  })
+
+  it("a throwing root cleans up the hydrate context so the next root works", async () => {
+    const container = document.createElement("div")
+    container.innerHTML = "<p>x</p>"
+    expect(() =>
+      hydrate(
+        () => {
+          throw new Error("root boom")
+        },
+        container,
+        { strict: true },
+      ),
+    ).toThrow("root boom")
+    expect(isHydrating()).toBe(false)
+    // Next hydrate is not poisoned by the leaked depth/context stack.
+    const next = document.createElement("div")
+    next.innerHTML = "<p>ok</p>"
+    const dispose = hydrate(() => jsx("p", { children: "ok" }), next)
+    expect(next.textContent).toBe("ok")
+    dispose()
+  })
+
+  it("a malformed embedded state payload throws before touching the DOM/context", async () => {
+    const container = document.createElement("div")
+    container.innerHTML = "<p>keep</p>"
+    expect(() =>
+      hydrate(() => jsx("p", { children: "keep" }), container, {
+        state: '{"v":1,"s":"nope"}' as unknown as string,
+      }),
+    ).toThrow(/"s" must be an array/)
+    expect(isHydrating()).toBe(false)
+    // Container DOM is untouched (we threw before evaluating the tree).
+    expect(container.innerHTML).toBe("<p>keep</p>")
+    // A following valid hydrate works.
+    const dispose = hydrate(() => jsx("p", { children: "keep" }), container)
+    dispose()
+  })
+})
+
+describe("hydrate — 供路由/自定义采纳使用的公共钩子", () => {
+  it("hydratePendingElement adopts an existing element and runs the post hook", async () => {
+    const container = document.createElement("div")
+    container.innerHTML = await ssrHtml(() =>
+      jsx("a", { class: "link", href: "/x", children: "go" }),
+    )
+    let seenEl: Node | null = null
+    const errors: string[] = []
+    const orig = console.error
+    console.error = (m: unknown) => errors.push(String(m))
+    let dispose: (() => void) | undefined
+    try {
+      dispose = hydrate(
+        () =>
+          hydratePendingElement(
+            "a",
+            { class: "link", href: "/x", onClick: () => {}, children: "go" },
+            el => {
+              seenEl = el
+            },
+          ),
+        container,
+      )
+    } finally {
+      console.error = orig
+    }
+    expect(errors).toEqual([])
+    expect(container.innerHTML).toBe('<a class="link" href="/x">go</a>')
+    // The post hook sees the real adopted node (same identity as SSR DOM).
+    expect(seenEl === container.querySelector("a")).toBe(true)
+    dispose?.()
+  })
+
+  it("hydratePendingElement rebuilds in client-recover mode when the cursor is exhausted", async () => {
+    const container = document.createElement("div")
+    const errors: string[] = []
+    const orig = console.error
+    console.error = (m: unknown) => errors.push(String(m))
+    let dispose: (() => void) | undefined
+    try {
+      dispose = hydrate(
+        () => hydratePendingElement("div", { class: "c", children: "fresh" }),
+        container,
+        { recover: "client" },
+      )
+    } finally {
+      console.error = orig
+    }
+    expect(container.innerHTML).toBe('<div class="c">fresh</div>')
+    expect(errors.some(e => e.includes("expected element, ran out of nodes"))).toBe(true)
+    dispose?.()
+  })
+
+  it("hydratePendingGroup resolves its nodes through the current cursor", async () => {
+    const container = document.createElement("div")
+    container.innerHTML = await ssrHtml(() => jsx("span", { children: "grouped" }))
+    const dispose = hydrate(
+      () => hydratePendingGroup(() => hydrateValue(jsx("span", { children: "grouped" }))),
+      container,
+    )
+    expect(container.textContent).toBe("grouped")
+    expect(container.querySelectorAll("span").length).toBe(1)
+    dispose()
+  })
+
+  it("createHydrateAnchor inserts an anchor at the cursor position for empty outlets", async () => {
+    const container = document.createElement("div")
+    container.innerHTML = await ssrHtml(() => jsx("p", { children: "a" }))
+    const dispose = hydrate(
+      () =>
+        hydratePendingGroup(() => {
+          const anchor = createHydrateAnchor("outlet")
+          const nodes = hydrateValue(jsx("p", { children: "a" }))
+          return anchor ? [anchor, ...nodes] : nodes
+        }),
+      container,
+    )
+    // Anchor is a new comment before the adopted content; existing content is
+    // still adopted (not duplicated).
+    expect(container.innerHTML).toBe("<!--outlet--><p>a</p>")
+    dispose()
+  })
+
+  it("onHydrateCleanup called outside hydrate runs immediately", () => {
+    let ran = false
+    onHydrateCleanup(() => {
+      ran = true
+    })
+    // No active context: defensive fallback executes the cleanup now.
+    expect(ran).toBe(true)
   })
 })
 
@@ -396,6 +601,62 @@ describe("失配恢复与 onMismatch", () => {
     })
   })
 
+  it.each([
+    [
+      "for",
+      () => For({ each: [1, 2], children: (n: number) => jsx("li", { children: String(n) }) }),
+      (el: HTMLElement) => {
+        expect(el.querySelectorAll("li").length).toBe(2)
+        expect(el.textContent).toBe("12")
+      },
+    ],
+    [
+      "nossr",
+      () =>
+        NoSSR({
+          fallback: jsx("span", { children: "skel" }),
+          children: () => jsx("p", { children: "real" }),
+        }),
+      (el: HTMLElement) => {
+        // Rebuilt NoSSR fills its hole on a microtask (asserted after flush).
+        expect(el.textContent).toBe("real")
+      },
+    ],
+    [
+      "error-boundary",
+      () => ErrorBoundary({ fallback: "fb", children: () => jsx("p", { children: "ok" }) }),
+      (el: HTMLElement) => {
+        expect(el.innerHTML).toBe("<!--error-boundary--><p>ok</p>")
+      },
+    ],
+    [
+      "suspend",
+      () => Suspend({ fallback: "fb", children: "resolved" }),
+      (el: HTMLElement) => {
+        expect(el.innerHTML).toBe("<!--suspend-->resolved")
+      },
+    ],
+  ])(
+    "recover: 'client' rebuilds a missing %s marker instead of leaving stale SSR nodes",
+    async (_label, root, assert) => {
+      const container = document.createElement("div")
+      container.innerHTML = "<b>stale</b>"
+      const seen: HydrateMismatch[] = []
+      const { value: dispose, errors } = captureConsoleError(() =>
+        hydrate(root, container, { recover: "client", onMismatch: m => seen.push(m) }),
+      )
+      expect(errors.some(e => e.includes("marker"))).toBe(true)
+      expect(seen.length).toBeGreaterThanOrEqual(1)
+      expect(seen[0]!.kind).toBe("marker")
+      expect(seen[0]!.recovered).toBe(true)
+      // The stale node is replaced by rebuilt control-flow content.
+      await flush()
+      expect(container.textContent).not.toBe("stale")
+      assert(container)
+      dispose()
+    },
+  )
+
   it("strict: true 仍抛错，但 onMismatch 先被调用且上下文被完整清理", () => {
     const container = document.createElement("div")
     container.innerHTML = "<i>x</i>"
@@ -416,6 +677,232 @@ describe("失配恢复与 onMismatch", () => {
     next.innerHTML = "<p>ok</p>"
     const dispose = hydrate(() => jsx("p", { children: "ok" }), next)
     expect(next.textContent).toBe("ok")
+    dispose()
+  })
+
+  it("a promise child outside <Suspend> throws a clear error (same as client render)", () => {
+    const container = document.createElement("div")
+    container.innerHTML = "<p>x</p>"
+    const { errors } = captureConsoleError(() => {
+      expect(() =>
+        hydrate(
+          () =>
+            jsx("p", {
+              children: Promise.resolve("late"),
+            }),
+          container,
+          { recover: "warn" },
+        ),
+      ).toThrow(/Promise rendered outside <Suspend>/)
+    })
+    expect(errors).toEqual([])
+    // Context is unwound after the throw.
+    expect(isHydrating()).toBe(false)
+  })
+
+  it("recovers a text mismatch when the cursor points at an element (warn backfills, client replaces)", () => {
+    // Server produced text "6" inside <p>, but the DOM contains an element at
+    // that position (e.g. stale markup). In client mode the wrong node is
+    // replaced by the expected text node; siblings after it are then reported
+    // as unmatched and removed.
+    const container = document.createElement("div")
+    container.innerHTML = "<p><b>wrong</b>tail</p>"
+    const seen: HydrateMismatch[] = []
+    const { value: dispose, errors } = captureConsoleError(() =>
+      hydrate(() => jsx("p", { children: "6" }), container, {
+        recover: "client",
+        onMismatch: m => seen.push(m),
+      }),
+    )
+    expect(container.innerHTML).toBe("<p>6</p>")
+    expect(errors.some(e => e.includes("expected text node"))).toBe(true)
+    expect(seen[0]!.kind).toBe("node-type")
+    expect(seen[0]!.recovered).toBe(true)
+    expect(seen.some(m => m.kind === "extra")).toBe(true)
+    dispose()
+  })
+
+  it("recovers an exhausted text cursor by appending the client text node", () => {
+    const container = document.createElement("div")
+    container.innerHTML = "<p></p>"
+    const { value: dispose, errors } = captureConsoleError(() =>
+      hydrate(() => jsx("p", { children: "missing" }), container, { recover: "client" }),
+    )
+    expect(container.innerHTML).toBe("<p>missing</p>")
+    expect(errors.some(e => e.includes("expected text node"))).toBe(true)
+    dispose()
+  })
+
+  it("recovers a missing element in client mode by rebuilding it at the cursor", () => {
+    const container = document.createElement("div")
+    container.innerHTML = "<div><i>only</i></div>"
+    const { value: dispose, errors } = captureConsoleError(() =>
+      hydrate(
+        () =>
+          jsx("div", { children: [jsx("span", { children: "a" }), jsx("b", { children: "b" })] }),
+        container,
+        { recover: "client" },
+      ),
+    )
+    expect(container.innerHTML).toBe("<div><span>a</span><b>b</b></div>")
+    expect(errors.some(e => e.includes("tag mismatch"))).toBe(true)
+    dispose()
+  })
+
+  it("recovers by appending a client element when the cursor is exhausted", () => {
+    const container = document.createElement("div")
+    container.innerHTML = "<p>x</p>"
+    const { value: dispose, errors } = captureConsoleError(() =>
+      hydrate(
+        () =>
+          jsx("div", {
+            children: [jsx("span", { children: "a" }), jsx("b", { children: "b" })],
+          }),
+        container,
+        { recover: "client" },
+      ),
+    )
+    expect(container.innerHTML).toBe("<div><span>a</span><b>b</b></div>")
+    expect(errors.some(e => e.includes("tag mismatch"))).toBe(true)
+    dispose()
+  })
+
+  it("recovers an exhausted real client node by appending it", () => {
+    const container = document.createElement("div")
+    container.innerHTML = "<p>x</p>"
+    const real = document.createElement("em")
+    real.textContent = "real"
+    const { value: dispose, errors } = captureConsoleError(() =>
+      hydrate(() => jsx("div", { children: real }), container, { recover: "client" }),
+    )
+    expect(container.innerHTML).toBe("<div><em>real</em></div>")
+    expect(errors.some(e => e.includes("tag mismatch"))).toBe(true)
+    dispose()
+  })
+
+  it("recovers a real client node at the root when the cursor is exhausted", () => {
+    // Client root is a real DOM node (not a PendingNode) and the server sent
+    // nothing: in client mode the node is materialized into the container.
+    const container = document.createElement("div")
+    const real = document.createElement("em")
+    real.textContent = "real-root"
+    const { value: dispose, errors } = captureConsoleError(() =>
+      hydrate(() => real, container, { recover: "client" }),
+    )
+    expect(container.innerHTML).toBe("<em>real-root</em>")
+    expect(container.firstChild).toBe(real)
+    expect(errors.some(e => e.includes("ran out of nodes"))).toBe(true)
+    dispose()
+  })
+
+  it("warn mode reports an exhausted real client node and adds nothing to the DOM", () => {
+    const container = document.createElement("div")
+    const real = document.createElement("em")
+    real.textContent = "unused"
+    const { value: dispose, errors } = captureConsoleError(() =>
+      hydrate(() => real, container, { recover: "warn" }),
+    )
+    expect(container.innerHTML).toBe("")
+    expect(errors.some(e => e.includes("expected node, ran out of nodes"))).toBe(true)
+    dispose()
+  })
+
+  it("adopts a same-type real text node and reports a text/comment node mismatch", () => {
+    // Same node type (text) → adopted, no error.
+    const textBox = document.createElement("div")
+    textBox.innerHTML = "hello"
+    const { value: disposeText, errors: textErrors } = captureConsoleError(() =>
+      hydrate(() => document.createTextNode("hello"), textBox, { recover: "warn" }),
+    )
+    expect(textBox.textContent).toBe("hello")
+    expect(textErrors).toEqual([])
+    disposeText()
+
+    // Different node type (comment expected vs text found) → node mismatch,
+    // and the client comment replaces the server text in client mode.
+    const commentBox = document.createElement("div")
+    commentBox.innerHTML = "hello"
+    const { value: disposeComment, errors: commentErrors } = captureConsoleError(() =>
+      hydrate(() => document.createComment("c"), commentBox, { recover: "client" }),
+    )
+    expect(commentBox.innerHTML).toBe("<!--c-->")
+    expect(commentErrors.some(e => e.includes("node mismatch"))).toBe(true)
+    disposeComment()
+  })
+
+  it("reports a component ref on a non-element output instead of swallowing it", () => {
+    const container = document.createElement("div")
+    container.innerHTML = "text"
+    const seen: HydrateMismatch[] = []
+    const Comp = (): string => "text"
+    const { value: dispose, errors } = captureConsoleError(() =>
+      hydrate(() => jsx(Comp as never, { ref: () => {} }), container, {
+        recover: "warn",
+        onMismatch: m => seen.push(m),
+      }),
+    )
+    expect(seen.some(m => m.kind === "unsupported")).toBe(true)
+    expect(
+      errors.some(e => e.includes("ref on a component that does not return a single element")),
+    ).toBe(true)
+    dispose()
+  })
+
+  it("survives a throwing onError callback during initial hydration", () => {
+    const container = document.createElement("div")
+    container.innerHTML = "<!--error-boundary-->fb"
+    const { value: dispose, errors } = captureConsoleError(() =>
+      hydrate(
+        () =>
+          ErrorBoundary({
+            fallback: "fb",
+            onError: () => {
+              throw new Error("onError boom")
+            },
+            children: () => {
+              throw new Error("child boom")
+            },
+          }),
+        container,
+        { recover: "warn" },
+      ),
+    )
+    // The fallback is adopted; the user's throwing onError must not escape.
+    expect(container.textContent).toBe("fb")
+    expect(errors).toEqual([])
+    dispose()
+  })
+
+  it("reports unsupported child values instead of stringifying them into the DOM", () => {
+    const container = document.createElement("div")
+    container.innerHTML = "<p></p>"
+    const seen: HydrateMismatch[] = []
+    const { value: dispose, errors } = captureConsoleError(() =>
+      hydrate(
+        () =>
+          jsx("p", {
+            children: { not: "renderable" } as never,
+          }),
+        container,
+        { recover: "warn", onMismatch: m => seen.push(m) },
+      ),
+    )
+    expect(container.innerHTML).toBe("<p></p>")
+    expect(seen.some(m => m.kind === "unsupported")).toBe(true)
+    expect(errors.some(e => e.includes("unsupported value in children"))).toBe(true)
+    dispose()
+  })
+
+  it("drops streaming metadata nodes inside an element without reporting them as extra", () => {
+    const container = document.createElement("div")
+    container.innerHTML =
+      '<div><p>ok</p><template data-kiko-suspend="3"><b>late</b></template>' +
+      '<script data-kiko-suspend-apply="3"></script></div>'
+    const { value: dispose, errors } = captureConsoleError(() =>
+      hydrate(() => jsx("div", { children: jsx("p", { children: "ok" }) }), container),
+    )
+    expect(container.innerHTML).toBe("<div><p>ok</p></div>")
+    expect(errors).toEqual([])
     dispose()
   })
 

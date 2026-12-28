@@ -184,6 +184,32 @@ describe("on", () => {
     expect(prevs).toEqual([undefined, 1, 5])
   })
 
+  it("array deps with defer: true skips the first run and reports the next previous values", async () => {
+    const a = createSignal(1)
+    const b = createSignal(10)
+    const prevs: (number[] | undefined)[] = []
+    const dispose = effect(
+      on(
+        [() => a.get(), () => b.get()],
+        p => {
+          prevs.push(p)
+        },
+        { defer: true },
+      ),
+    )
+    expect(prevs).toEqual([])
+    a.set(2)
+    await waitForMicrotask()
+    expect(prevs).toEqual([[1, 10]])
+    b.set(20)
+    await waitForMicrotask()
+    expect(prevs).toEqual([
+      [1, 10],
+      [2, 10],
+    ])
+    dispose()
+  })
+
   it("P6: single-dependency on() with defer passes the previous value", async () => {
     const a = createSignal(1)
     const prevs: (number | undefined)[] = []

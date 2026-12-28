@@ -4,6 +4,7 @@ import { Style } from "../src/jsx-runtime"
 import { render } from "../src/render"
 import { Show, For } from "../src/flow"
 import { createSignal } from "../src/signal"
+import { createScopeAttr, rewriteScopedCss } from "../src/style"
 import { captureConsoleWarn } from "./console-capture"
 
 beforeAll(async () => {
@@ -262,5 +263,257 @@ describe("regression — intrinsic <style global>", () => {
     expect(el.querySelector("style")).toBeNull()
     expect(adoptedRules()).toEqual(["body { margin: 0px; }"])
     expect(el.getAttributeNames()).toHaveLength(0)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// rewriteScopedCss — pure selector/CSS-string parser behavior
+// ---------------------------------------------------------------------------
+
+const ATTR = "data-kiko-v42"
+
+/** Scope every selector in `css` the way rewriteScopedCss does for a single rule. */
+function scoped(selector: string): string {
+  return `[${ATTR}] ${selector}, [${ATTR}]${selector}`
+}
+
+describe("rewriteScopedCss — selector lists and piercing", () => {
+  it("scopes every selector in a comma list, including functional pseudos", () => {
+    // Commas inside :is()/:not() must NOT split the selector list.
+    expect(
+      rewriteScopedCss(".a, .b > .c, :is(.d, .e), input:not([type='a,b']) { color: red }", ATTR),
+    ).toBe(
+      `${scoped(".a")}, ${scoped(".b > .c")}, ${scoped(":is(.d, .e)")}, ` +
+        `${scoped("input:not([type='a,b'])")}{ color: red }`,
+    )
+  })
+
+  it("keeps & anchored to the scope root itself", () => {
+    expect(rewriteScopedCss("&:hover, & .x { color: red }", ATTR)).toBe(
+      `[${ATTR}]:hover, [${ATTR}] .x{ color: red }`,
+    )
+  })
+
+  it("pierces :deep()/:global() only for selectors that start with the pseudo", () => {
+    expect(rewriteScopedCss(":deep(input) { border: 0 }", ATTR)).toBe("input{ border: 0 }")
+    expect(rewriteScopedCss(":global(.legacy) { color: gray }", ATTR)).toBe(
+      ".legacy{ color: gray }",
+    )
+    // :deep() nested inside a scoped selector only unwraps the inner part; the
+    // outer selector is still scoped.
+    expect(rewriteScopedCss(".wrap :deep(ul > li) { margin: 0 }", ATTR)).toBe(
+      `${scoped(".wrap ul > li")}{ margin: 0 }`,
+    )
+    // Parenthesized content may contain parens/commas and is preserved.
+    expect(rewriteScopedCss(":global(.a:is(.b, .c)) { color: red }", ATTR)).toBe(
+      ".a:is(.b, .c){ color: red }",
+    )
+  })
+
+  it("drops empty selectors from a list instead of emitting a broken rule", () => {
+    expect(rewriteScopedCss(", .a, , .b , { color: red }", ATTR)).toBe(
+      `${scoped(".a")}, ${scoped(".b")}{ color: red }`,
+    )
+    // A list with only empty selectors leaves an empty prelude (never matches,
+    // but must not throw or scope to "all elements").
+    expect(rewriteScopedCss("  ,  { color: red }", ATTR)).toBe("{ color: red }")
+  })
+
+  it("does not split a selector list on commas inside comments or quoted attributes", () => {
+    expect(rewriteScopedCss('.a[data-x="a,b"], .c { color: red }', ATTR)).toBe(
+      `${scoped('.a[data-x="a,b"]')}, ${scoped(".c")}{ color: red }`,
+    )
+    expect(rewriteScopedCss(".a /* x, y */, .b { color: red }", ATTR)).toBe(
+      `${scoped(".a /* x, y */")}, ${scoped(".b")}{ color: red }`,
+    )
+    // Escaped quote inside an attribute value must not terminate the string.
+    expect(rewriteScopedCss('.a[title="a\\"b,c"] { color: red }', ATTR)).toBe(
+      `${scoped('.a[title="a\\"b,c"]')}{ color: red }`,
+    )
+  })
+})
+
+describe("rewriteScopedCss — quoted strings in rule bodies (regression)", () => {
+  // Before the fix, findMatchingBrace treated a closing quote as still inside
+  // the string, ran past the real closing brace to EOF, and returned the CSS
+  // *unscoped* (a global CSS leak). Every rule after the quoted value was lost
+  // from scoping too.
+  it("still scopes a rule whose body contains a quoted string", () => {
+    const css = `.a { font-family: "Inter", sans-serif }`
+    const out = rewriteScopedCss(css, ATTR)
+    expect(out).toBe(`[${ATTR}] .a, [${ATTR}].a{ font-family: "Inter", sans-serif }`)
+  })
+
+  it("scopes every subsequent rule after a quoted value", () => {
+    const out = rewriteScopedCss(
+      `.a::before { content: "→" } .b { color: red } .c { background: url("bg.png") }`,
+      ATTR,
+    )
+    expect(out).toBe(
+      `[${ATTR}] .a::before, [${ATTR}].a::before{ content: "→" }` +
+        `[${ATTR}] .b, [${ATTR}].b{ color: red }` +
+        `[${ATTR}] .c, [${ATTR}].c{ background: url("bg.png") }`,
+    )
+  })
+
+  it("handles a brace inside a quoted value without ending the rule early", () => {
+    // A literal `}` inside a string is content, not a block boundary.
+    const out = rewriteScopedCss(`.a { content: "}" } .b { content: "{" } .c { color: red }`, ATTR)
+    expect(out).toBe(
+      `[${ATTR}] .a, [${ATTR}].a{ content: "}" }` +
+        `[${ATTR}] .b, [${ATTR}].b{ content: "{" }` +
+        `[${ATTR}] .c, [${ATTR}].c{ color: red }`,
+    )
+  })
+
+  it("handles escaped quotes and single-quoted values", () => {
+    expect(rewriteScopedCss(`.a { content: "\\"" } .b { color: red }`, ATTR)).toBe(
+      `[${ATTR}] .a, [${ATTR}].a{ content: "\\"" }[${ATTR}] .b, [${ATTR}].b{ color: red }`,
+    )
+    expect(rewriteScopedCss(`.a { content: '}' } .b { color: red }`, ATTR)).toBe(
+      `[${ATTR}] .a, [${ATTR}].a{ content: '}' }[${ATTR}] .b, [${ATTR}].b{ color: red }`,
+    )
+  })
+
+  it("scopes quoted rules nested inside @media / @supports", () => {
+    const out = rewriteScopedCss(
+      `@media screen { .a { font-family: "Inter" } .b { content: "}" } }`,
+      ATTR,
+    )
+    expect(out).toContain(`[${ATTR}] .a, [${ATTR}].a{ font-family: "Inter" }`)
+    expect(out).toContain(`[${ATTR}] .b, [${ATTR}].b{ content: "}" }`)
+    expect(out.startsWith("@media screen {")).toBe(true)
+  })
+})
+
+describe("rewriteScopedCss — comments, at-rules, malformed input", () => {
+  it("copies top-level comments verbatim and scopes the rule after them", () => {
+    const out = rewriteScopedCss("/* a { } comment */ .a { color: red }", ATTR)
+    expect(out).toBe(`/* a { } comment */[${ATTR}] .a, [${ATTR}].a{ color: red }`)
+  })
+
+  it("ignores braces inside comments when finding the rule end", () => {
+    const out = rewriteScopedCss(".a { /* } not the end */ color: red } .b { color: blue }", ATTR)
+    expect(out).toBe(
+      `[${ATTR}] .a, [${ATTR}].a{ /* } not the end */ color: red }` +
+        `[${ATTR}] .b, [${ATTR}].b{ color: blue }`,
+    )
+  })
+
+  it("recurses into @media, @supports, @layer, @container and @document blocks", () => {
+    const out = rewriteScopedCss(
+      `@media screen { @supports (display: grid) { @layer base { @container (min-width: 1px) { .a { color: red } } } } }`,
+      ATTR,
+    )
+    expect(out).toContain("@media screen {")
+    expect(out).toContain("@supports (display: grid) {")
+    expect(out).toContain("@layer base {")
+    expect(out).toContain("@container (min-width: 1px) {")
+    expect(out).toContain(`[${ATTR}] .a, [${ATTR}].a{ color: red }`)
+  })
+
+  it("leaves non-selector at-rule blocks untouched", () => {
+    for (const rule of [
+      "@keyframes spin { from { color: red } to { color: blue } }",
+      '@font-face { font-family: "X"; src: url(x) }',
+      "@page { margin: 1cm }",
+      '@property --x { syntax: "<color>"; inherits: false }',
+    ]) {
+      expect(rewriteScopedCss(`${rule} .a { color: red }`, ATTR)).toBe(
+        `${rule}[${ATTR}] .a, [${ATTR}].a{ color: red }`,
+      )
+    }
+  })
+
+  it("passes statement at-rules through and scopes following rules", () => {
+    expect(
+      rewriteScopedCss(
+        '@import url("x.css"); @layer base; @charset "utf-8"; .a { color: red }',
+        ATTR,
+      ),
+    ).toBe(
+      `@import url("x.css"); @layer base; @charset "utf-8";` +
+        `[${ATTR}] .a, [${ATTR}].a{ color: red }`,
+    )
+  })
+
+  it("leaves @keyframes nested inside @media untouched", () => {
+    const out = rewriteScopedCss(
+      "@media screen { @keyframes k { from { transform: none } } .a { color: red } }",
+      ATTR,
+    )
+    expect(out).toContain("@keyframes k { from { transform: none } }")
+    expect(out).toContain(`[${ATTR}] .a, [${ATTR}].a{ color: red }`)
+  })
+
+  it("does not throw or hang on malformed / truncated CSS", () => {
+    const malformed = [
+      ".a { color: red", // unclosed block
+      ".a { color: red } }", // stray closing brace
+      "@media screen { .a { color: red }", // unclosed at-rule
+      ":deep(.a { color: red }", // unbalanced pierce
+      ".a { content: 'x }", // unterminated string
+      '.a { content: "x } .b { color: red }', // unbalanced quote
+      "/* unterminated comment", // unterminated comment
+      "/* { */ .a { color: red }", // brace in leading comment
+      "{ color: red }", // no selector
+      "; ; ;", // stray semicolons
+      "", // empty
+    ]
+    for (const css of malformed) {
+      // No throw, and the output stays a string (parser terminates).
+      const out = rewriteScopedCss(css, ATTR)
+      expect(typeof out).toBe("string")
+    }
+    // A truncated block is copied verbatim rather than silently rewritten to
+    // a broken selector.
+    expect(rewriteScopedCss(".a { color: red", ATTR)).toBe(".a { color: red")
+    expect(rewriteScopedCss("@media screen { .a { color: red }", ATTR)).toBe(
+      "@media screen { .a { color: red }",
+    )
+    // A stray `}` after a complete rule is passed through; the complete rule
+    // before it is still scoped.
+    expect(rewriteScopedCss(".a { color: red } }", ATTR)).toBe(
+      `[${ATTR}] .a, [${ATTR}].a{ color: red } }`,
+    )
+  })
+
+  it("malformed CSS fed through <Style> is applied without throwing and keeps other rules scoped", () => {
+    // A user paste error (missing brace) must not make the whole sheet throw or
+    // leave a valid rule before it unscoped.
+    const el = (
+      <div>
+        <Style>{`.ok { color: red } .broken { color: blue`}</Style>
+      </div>
+    ) as HTMLElement
+    const [rule] = adoptedRules()
+    expect(rule).toMatch(/\[data-kiko-v\d+\] \.ok/)
+    expect(el.hasAttribute(scopeAttrIn(rule!))).toBe(true)
+  })
+
+  it("applies a quoted-value rule scoped in the real Style component (regression)", () => {
+    // Regression at the integration level: a quoted value must not leave the
+    // rule (or the sheet) unscoped. CSSOM re-serializes font-family without
+    // quotes, so assert the value survives and the selector is scoped.
+    const el = (
+      <div>
+        <Style>{`.card { font-family: "Inter", sans-serif; content: "→" }`}</Style>
+        <p class="card">x</p>
+      </div>
+    ) as HTMLElement
+    const [rule] = adoptedRules()
+    expect(rule).toMatch(
+      /\[data-kiko-v\d+\] \.card, \[data-kiko-v\d+\]\.card \{ font-family: Inter, sans-serif/,
+    )
+    expect(rule).toContain('content: "→"')
+    expect(el.hasAttribute(scopeAttrIn(rule!))).toBe(true)
+  })
+})
+
+describe("scope attribute allocation", () => {
+  it("createScopeAttr returns unique, incrementing data-kiko-vN names", () => {
+    const first = Number(createScopeAttr().slice("data-kiko-v".length))
+    const second = Number(createScopeAttr().slice("data-kiko-v".length))
+    expect(second).toBe(first + 1)
   })
 })

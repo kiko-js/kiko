@@ -3,6 +3,7 @@ import { describe, it, expect, beforeAll } from "bun:test"
 import { jsx } from "../src/jsx-runtime"
 import { Suspend } from "../src/flow"
 import { lazy } from "../src/lazy"
+import { render } from "../src/render"
 import type { Component } from "../src/jsx-runtime"
 
 beforeAll(async () => {
@@ -83,5 +84,60 @@ describe("lazy", () => {
     await promise
     await flush()
     expect(el.textContent).toBe("card")
+  })
+})
+
+describe("lazy — failure and edge cases", () => {
+  it("concurrent callers share one rejection and the next call retries", async () => {
+    let loads = 0
+    const { promise: pending, reject } = Promise.withResolvers<Component>()
+    const Card: Component = () => jsx("span", { children: "card" })
+    const LazyCard = lazy(() => {
+      loads++
+      return loads === 1 ? pending : Promise.resolve(Card)
+    })
+    const a = LazyCard({})
+    const b = LazyCard({})
+    reject(new Error("network"))
+    await expect(a).rejects.toThrow("network")
+    await expect(b).rejects.toThrow("network")
+    // Both concurrent callers share the same failed load; retry is a new load.
+    expect(loads).toBe(1)
+    const node = await LazyCard({})
+    expect(loads).toBe(2)
+    expect((node as HTMLElement).textContent).toBe("card")
+  })
+
+  it("a lazy loader failure inside Suspend keeps the fallback and reports the error", async () => {
+    let loads = 0
+    const Card: Component = () => jsx("span", { children: "card" })
+    const LazyCard = lazy(() => {
+      loads++
+      return loads === 1 ? Promise.reject(new Error("chunk failed")) : Promise.resolve(Card)
+    })
+    const errors: unknown[] = []
+    const g = globalThis as unknown as { reportError?: unknown }
+    const prev = g.reportError
+    g.reportError = (e: unknown) => errors.push(e)
+    try {
+      const container = document.createElement("div")
+      const dispose = render(
+        jsx("div", {
+          children: Suspend({
+            fallback: jsx("span", { children: "loading" }),
+            children: jsx(LazyCard, {}),
+          }),
+        }) as Node,
+        container,
+      )
+      expect(container.textContent).toBe("loading")
+      await new Promise(r => setTimeout(r, 10))
+      expect(container.textContent).toBe("loading")
+      expect(errors.length).toBe(1)
+      expect((errors[0] as Error).message).toBe("chunk failed")
+      dispose()
+    } finally {
+      g.reportError = prev
+    }
   })
 })

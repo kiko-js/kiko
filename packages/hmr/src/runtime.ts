@@ -176,7 +176,11 @@ function invokeInstance(run: () => unknown): {
       resolved => {
         if (!isPromiseLike(resolved)) dom().attachOwner?.(resolved, dispose)
       },
-      () => {},
+      () => {
+        // 异步组件 reject：解析出的节点永远不会出现，owner 若不释放，
+        // 组件体里在 await 前创建的 effect / onCleanup 会永久留在信号图里。
+        dispose?.()
+      },
     )
   } else {
     dom().attachOwner?.(value, dispose)
@@ -330,9 +334,21 @@ function realize(
   const { out, promise, nodes, dispose } = invokeInstance(() =>
     runUnderInstance(inst, () => current(props)),
   )
-  if (promise) return out
-  inst.nodes = nodes
   inst.ownerDispose = dispose
+  // 异步组件也登记实例（初始无节点）：解析完成后补记节点，否则它既不能被
+  // 认领（父级 remount 复用实例），更新批次里也无从找到并原位换入。
+  if (promise) {
+    Promise.resolve(out).then(
+      resolved => {
+        if (isPromiseLike(resolved)) return
+        inst.nodes = recordNodes(resolved)
+      },
+      () => {},
+    )
+    mod.keys.get(name)?.instances.push(inst)
+    return out
+  }
+  inst.nodes = nodes
   mod.keys.get(name)?.instances.push(inst)
   return out
 }
@@ -357,7 +373,47 @@ function remountInstance(mod: ModuleEntry, inst: Instance): void {
     remountDepth--
   }
   if (invoked.promise) {
-    invoked.dispose?.()
+    // 异步组件：等新实现解析出节点后再原位换入；解析失败则保留旧 UI 并
+    // 上报（新 owner 释放，避免泄漏）。旧节点在新内容到达前保持可见。
+    const old = inst.nodes
+    const last = old[old.length - 1] as Node | undefined
+    const parent = last ? last.parentNode : undefined
+    Promise.resolve(invoked.out).then(
+      resolved => {
+        if (isPromiseLike(resolved)) {
+          invoked.dispose?.()
+          return
+        }
+        const next = recordNodes(resolved)
+        if (!parent) {
+          for (const n of next) dom().cleanup(n)
+          invoked.dispose?.()
+          return
+        }
+        const endRef = last?.nextSibling ?? null
+        for (const n of old) {
+          if (n.parentNode === parent) parent.removeChild(n)
+        }
+        for (const n of next) {
+          dom().adopt(n, parent)
+          parent.insertBefore(n, endRef)
+        }
+        const nextSet = new Set(next)
+        for (const n of old) {
+          if (nextSet.has(n)) continue
+          n.parentNode?.removeChild(n)
+          dom().cleanup(n)
+        }
+        const oldOwner = inst.ownerDispose
+        inst.ownerDispose = invoked.dispose
+        oldOwner?.()
+        inst.nodes = next
+      },
+      err => {
+        dom().report(err)
+        invoked.dispose?.()
+      },
+    )
     return
   }
   const next = invoked.nodes

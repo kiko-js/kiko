@@ -21,7 +21,7 @@
  * .d.ts declarations with tsc.
  */
 
-import { readdir, readFile, rm, writeFile } from "node:fs/promises"
+import { readdir, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { execFileSync } from "node:child_process"
 import { createRequire } from "node:module"
 import { dirname, resolve } from "node:path"
@@ -54,6 +54,12 @@ export async function buildPackage(opts: BuildOptions): Promise<void> {
   let result
   try {
     result = await build({
+      // esbuild's service resolves relative entryPoints against the working
+      // directory captured when the service started, not the current
+      // `process.cwd()`. Pin it explicitly so an in-process build (tests, or a
+      // host that chdir'd after importing this module) resolves entry points
+      // against the package directory it is building now.
+      absWorkingDir: process.cwd(),
       entryPoints: opts.entrypoints,
       outdir: "dist",
       bundle: true,
@@ -129,7 +135,26 @@ export async function buildPackage(opts: BuildOptions): Promise<void> {
   await rewriteDeclarationExtensions(resolve("dist"))
 }
 
-const DTS_SPECIFIER = /(from\s+|import\s*\(\s*)(["'])(\.{1,2}\/[^"']+)(["'])/g
+const DTS_SPECIFIER = /(from\s+|import\s*\(\s*|import\s+)(["'])(\.{1,2}\/[^"']+)(["'])/g
+
+/** Map a TypeScript source extension to the emitted runtime file extension. */
+function runtimeExtension(spec: string): string | null {
+  if (spec.endsWith(".d.ts")) return null
+  if (spec.endsWith(".d.mts")) return null
+  if (spec.endsWith(".d.cts")) return null
+  if (spec.endsWith(".ts") || spec.endsWith(".tsx")) return spec.replace(/\.tsx?$/, ".js")
+  if (spec.endsWith(".mts")) return spec.replace(/\.mts$/, ".mjs")
+  if (spec.endsWith(".cts")) return spec.replace(/\.cts$/, ".cjs")
+  return null
+}
+
+async function isDirectory(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isDirectory()
+  } catch {
+    return false
+  }
+}
 
 /** Recursively add `.js` to extensionless relative specifiers in emitted .d.ts/.d.mts files. */
 export async function rewriteDeclarationExtensions(dir: string): Promise<void> {
@@ -141,14 +166,45 @@ export async function rewriteDeclarationExtensions(dir: string): Promise<void> {
     }
     if (!entry.name.endsWith(".d.ts") && !entry.name.endsWith(".d.mts")) continue
     const source = await readFile(full, "utf8")
-    const next = source.replace(
-      DTS_SPECIFIER,
-      (match, prefix: string, quote: string, spec: string, endQuote: string) => {
-        if (/\.(?:[cm]?js|json|d\.[cm]?ts)$/.test(spec)) return match
-        const withExt = spec.endsWith("/") ? `${spec}index.js` : `${spec}.js`
-        return `${prefix}${quote}${withExt}${endQuote}`
-      },
-    )
+    // Collect replacements first: the rewrite is async (directory imports need
+    // a filesystem check), so `String.replace` cannot await the resolver.
+    const replacements: { start: number; end: number; text: string }[] = []
+    for (const match of source.matchAll(DTS_SPECIFIER)) {
+      const [whole, prefix, quote, spec, endQuote] = match
+      if (prefix === undefined || quote === undefined || spec === undefined) continue
+      if (endQuote === undefined) continue
+      if (/\.(?:[cm]?js|json)$/.test(spec)) continue
+      if (/\.d\.[cm]?ts$/.test(spec)) continue
+      let withExt: string | null = null
+      if (spec.endsWith("/")) {
+        withExt = `${spec}index.js`
+      } else {
+        const mapped = runtimeExtension(spec)
+        if (mapped !== null) {
+          withExt = mapped
+        } else if (await isDirectory(resolve(dirname(full), spec))) {
+          // Directory import without a trailing slash (`./dir`): NodeNext needs
+          // the explicit index file, and `./dir.js` does not resolve.
+          withExt = `${spec}/index.js`
+        } else {
+          withExt = `${spec}.js`
+        }
+      }
+      const at = match.index ?? 0
+      const prefixEnd = at + prefix.length
+      const specStart = prefixEnd + quote.length
+      replacements.push({
+        start: specStart,
+        end: specStart + spec.length,
+        text: withExt,
+      })
+      void whole
+    }
+    if (replacements.length === 0) continue
+    let next = source
+    for (const replacement of replacements.sort((a, b) => b.start - a.start)) {
+      next = next.slice(0, replacement.start) + replacement.text + next.slice(replacement.end)
+    }
     if (next !== source) await writeFile(full, next)
   }
 }

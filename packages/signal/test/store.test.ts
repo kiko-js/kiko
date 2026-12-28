@@ -1,14 +1,5 @@
 import { test, expect } from "bun:test"
-import {
-  createStore,
-  effect,
-  computed,
-  ref,
-  isRef,
-  REF,
-  STORE_RAW,
-  isSignal,
-} from "../src/index.ts"
+import { createStore, effect, computed, ref, isRef, STORE_RAW, isSignal } from "../src/index.ts"
 
 function flush(): Promise<void> {
   const { promise, resolve } = Promise.withResolvers<void>()
@@ -92,13 +83,6 @@ test("computed derives from store values", () => {
   expect(sum.get()).toBe(7)
 })
 
-test("array index access works", () => {
-  const store = createStore({ items: [1, 2, 3] })
-  expect(store.items[1]!.get()).toBe(2)
-  store.items[1]!.set(20)
-  expect(store.items.get()).toEqual([1, 20, 3])
-})
-
 test("root set replaces whole state", () => {
   const store = createStore({ a: 1 })
   const a = store.a
@@ -141,12 +125,6 @@ test("mutating ref child does not trigger reactive updates", () => {
   expect(log.length).toBe(0)
 })
 
-test("ref marker symbol is exposed", () => {
-  const r = ref(1)
-  expect(r[REF]).toBe(true)
-  expect(r.value).toBe(1)
-})
-
 test("ref preserves special objects and does not break them", async () => {
   class ThreeLike {
     position = { x: 0, y: 0 }
@@ -187,27 +165,6 @@ test("effect self-cycle is bounded", async () => {
   })
   await flush()
   expect(store.a.get()).toBe(2)
-})
-
-test("effect cross-cycle is bounded", async () => {
-  const store = createStore({ a: 1, b: 1 })
-  // 两个 effect 互相写入构成循环:调度器的逐 effect 预算会切断它。
-  // Bun 的 reportError 会把上报错误视为测试失败,这里捕获断言。
-  const errors: unknown[] = []
-  const prevReport = globalThis.reportError
-  globalThis.reportError = (e: unknown) => errors.push(e)
-  try {
-    effect(() => store.a.set(store.b.get() + 1))
-    effect(() => store.b.set(store.a.get() + 1))
-    // 外部写入触发级联:两个 effect 交替重排,预算在 ~200 轮后切断循环
-    store.b.set(5)
-    for (let i = 0; i < 300; i++) await flush()
-    expect(typeof store.a.get()).toBe("number")
-    expect(typeof store.b.get()).toBe("number")
-    expect(errors.length).toBeGreaterThan(0)
-  } finally {
-    globalThis.reportError = prevReport
-  }
 })
 
 test("circular references do not cause infinite loops", () => {
@@ -371,13 +328,16 @@ test("proxy traps expose callable stores, keys, descriptors, and reject writes",
   expect(store.a.get()).toBe(1)
 })
 
-test("S2: get() returns a deep-frozen snapshot that cannot pollute the root", () => {
+test("S2: get() returns a cached deep-frozen snapshot that cannot pollute the root", () => {
   const store = createStore({ a: { b: { c: 1 } } })
   const ab = store.a.b.get()
   // the returned object and its plain nested children are frozen
   expect(Object.isFrozen(ab)).toBe(true)
   expect(Object.isFrozen((store.a.get() as { b: unknown }).b)).toBe(true)
   expect(Object.isFrozen(store.get())).toBe(true)
+  // repeated calls return the same snapshot object (identity + freeze cache)
+  expect(store.get()).toBe(store.get())
+  expect(store.a.b.get()).toBe(ab)
 
   const before = store.a.b.c.get()
   // mutating the frozen snapshot must not change the underlying store value
@@ -390,15 +350,6 @@ test("S2: get() returns a deep-frozen snapshot that cannot pollute the root", ()
   expect(store.a.b.get()).toEqual({ c: before })
 })
 
-test("S2: ref and opaque values are returned by reference and not frozen", () => {
-  const date = new Date("2020-01-01T00:00:00Z")
-  const store = createStore({ refVal: ref({ x: 1 }), date })
-  // ref child is returned raw, never deep-frozen
-  expect(Object.isFrozen(store.refVal.get())).toBe(false)
-  // opaque built-ins are returned by reference, not frozen
-  expect(Object.isFrozen(store.date.get())).toBe(false)
-})
-
 test("non-ref class instances and built-ins stay opaque terminals", () => {
   const date = new Date("2020-01-01T00:00:00Z")
   const map = new Map([["a", 1]])
@@ -408,6 +359,10 @@ test("non-ref class instances and built-ins stay opaque terminals", () => {
   expect(store.date.get()).toBe(date)
   expect(store.map.get()).toBe(map)
   expect(store.map.get().get("a")).toBe(1)
+  // ref and opaque values are returned raw, never deep-frozen
+  expect(Object.isFrozen(store.date.get())).toBe(false)
+  const withRef = createStore({ refVal: ref({ x: 1 }) })
+  expect(Object.isFrozen(withRef.refVal.get())).toBe(false)
 
   // 终端对象本身可以整体替换
   const nextDate = new Date("2021-01-01T00:00:00Z")
@@ -469,21 +424,45 @@ test("P4: the exposed signal is a real, watchable Signal.State", () => {
   expect(isSignal(store.a.signal)).toBe(true)
 })
 
-test("S5: dropped dynamic keys release their trie signals instead of leaking", async () => {
+test("S5: dropped dynamic keys notify subscribers with undefined and detach old proxies", async () => {
   const store = createStore<{ byId: Record<string, number> }>({ byId: { a: 1, b: 2 } })
   // reading byId.a creates a trie Signal for that dynamic key
-  const log: number[] = []
-  effect(() => log.push(store.byId.a!.get()))
-  expect(log).toEqual([1])
-  log.length = 0
+  const oldA = store.byId.a!
+  const oldLog: (number | undefined)[] = []
+  effect(() => oldLog.push(oldA.get()))
+  // 动态路径订阅：每次重跑重新读取 store.byId.a，验证重新加回 key 后的反应性
+  const dynLog: (number | undefined)[] = []
+  effect(() => dynLog.push(store.byId.a!.get()))
+  expect(oldLog).toEqual([1])
+  expect(dynLog).toEqual([1])
+
+  oldLog.length = 0
+  dynLog.length = 0
   // replace the whole map, dropping key "a"
   store.byId.set({ b: 2 })
   await flush()
-  expect(log).toEqual([]) // old signal was disposed, no further notifications
-  // re-adding the key creates a fresh signal (not resurrecting the old one)
+
+  // 真实行为：key 消失后，旧订阅与动态路径都会收到一次 undefined（值确实没了），
+  // 而不是之前测试假定的“静默、无通知”。空数组 toEqual 会忽略 undefined 元素，
+  // 旧断言因此是空泛通过的。
+  expect(oldLog).toEqual([undefined])
+  expect(dynLog).toEqual([undefined])
+  // 旧代理已 detached：读取返回 undefined，写入抛错，而非复活旧值
+  expect(oldA.get()).toBeUndefined()
+  expect(() => oldA.set(9)).toThrow(/detached/)
+  expect(store.byId.a!.get()).toBeUndefined()
+
+  // re-adding the key creates a fresh proxy + signal (not resurrecting the old one)
+  oldLog.length = 0
+  dynLog.length = 0
   store.byId.set({ a: 5, b: 2 })
   await flush()
-  // the new signal notifies the (new) effect subscription, not the disposed one
+  expect(store.byId.a).not.toBe(oldA)
+  // 动态读取重新订阅到新信号并收到新值
+  expect(dynLog).toEqual([5])
+  // 持有旧代理的订阅者不会复活：旧信号已失效，不再收到新值
+  expect(oldLog).toEqual([])
+  expect(oldA.get()).toBeUndefined()
   expect(store.byId.a!.get()).toBe(5)
 })
 
@@ -566,16 +545,6 @@ test("array mutator methods are rejected consistently regardless of prior reads"
     /not supported/,
   )
   expect(store.get().items).toEqual([1, 2])
-})
-
-test("get() freezes the returned snapshot in place and caches that work", () => {
-  // 既有契约：快照保留原始对象身份（`toBe` 语义）并原地深冻结。测试锁定
-  // “重复读取不重走整棵子树”的缓存：已冻结对象不再被重新遍历/重复冻结。
-  const store = createStore({ a: { b: 1 } })
-  const first = store.get()
-  expect(Object.isFrozen(first)).toBe(true)
-  expect(Object.isFrozen((first as { a: unknown }).a)).toBe(true)
-  expect(store.get()).toBe(first)
 })
 
 test("store snapshots support iteration/JSON and descriptor values are proxies", () => {

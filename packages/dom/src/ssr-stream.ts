@@ -199,6 +199,10 @@ async function collectChunksHtml(
     switch (c.kind) {
       case "empty":
         return
+      case "scope":
+        // 流式模式不回溯 opening tag，scoped <Style> 已被降级为空 <style>；
+        // 若外部值经 SSRElement 带入 scope 属性，直接丢弃（不产生可伪造的输出）。
+        return
       case "sync":
         out += c.html
         return
@@ -337,6 +341,9 @@ async function flushChunks(
 ): Promise<void> {
   switch (chunk.kind) {
     case "empty":
+      return
+    case "scope":
+      // 流式模式无 scope 属性回溯（见 streamStyle 的说明），丢弃标记块。
       return
     case "sync":
       ctx.emit(chunk.html)

@@ -4,6 +4,8 @@ import { jsx, cleanupWatchers } from "../src/jsx-runtime"
 import { createPortal } from "../src/portal"
 import { render } from "../src/render"
 import { createSignal } from "../src/signal"
+import { setSSRRuntime } from "../src/ssr-mode"
+import { ssrRuntime } from "../src/ssr"
 
 beforeAll(async () => {
   await import("./setup")
@@ -70,4 +72,53 @@ describe("createPortal", () => {
     expect(target.querySelector("button")).toBeNull()
     expect(container.textContent).toBe("")
   })
+})
+
+describe("createPortal — edge cases", () => {
+  it("throws when called during SSR", () => {
+    setSSRRuntime(ssrRuntime)
+    try {
+      expect(() =>
+        createPortal(jsx("span", { children: "p" }), document.createElement("div")),
+      ).toThrow(/client-only/)
+    } finally {
+      setSSRRuntime(null)
+    }
+  })
+
+  it("cleanup removes all fragment children from the target", () => {
+    const target = document.createElement("section")
+    const frag = document.createDocumentFragment()
+    frag.appendChild(jsx("i", { children: "a" }))
+    frag.appendChild(jsx("b", { children: "b" }))
+    const anchor = createPortal(frag, target)
+    expect(target.childNodes.length).toBe(2)
+    cleanupWatchers(anchor)
+    expect(target.childNodes.length).toBe(0)
+  })
+
+  it("cleanup of the portal anchor stops its signal bindings permanently", async () => {
+    const target = document.createElement("section")
+    const count = createSignal(0)
+    const anchor = createPortal(jsx("span", { children: count }), target)
+    const span = target.querySelector("span")!
+    count.set(1)
+    await flush()
+    expect(span.textContent).toBe("1")
+    cleanupWatchers(anchor)
+    expect(target.innerHTML).toBe("")
+    count.set(2)
+    await flush()
+    // The detached binding must stay dead after cleanup.
+    expect(span.textContent).toBe("1")
+    expect(target.innerHTML).toBe("")
+  })
+
+  // Verified source bug (reported to lead, still open): a portal nested in a
+  // STATIC Show branch is not removed from its target when the branch is
+  // retained away (Show keeps static branch nodes without running cleanup).
+  // The anchor leaves the host DOM, but the portaled node stays in the target
+  // and remains visible while the branch is hidden. Dynamic/function children
+  // are cleaned and behave correctly.
+  it.todo("a portal inside a static Show branch leaves the target when hidden", () => {})
 })

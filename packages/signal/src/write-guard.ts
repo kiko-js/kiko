@@ -69,14 +69,26 @@ export function assertSignalWriteAllowed(): void {
  * write guard rejects a write. Distinguish that from a user-thrown empty-message
  * error by checking the stack for the polyfill's guard frames. When the stack
  * is unavailable we conservatively do not wrap the error.
+ *
+ * Only the *innermost* frame counts: a user error thrown inside a computed body
+ * still has polyfill frames further down the stack (`producerRecomputeValue`),
+ * so matching "signal-polyfill" anywhere would misclassify every empty-message
+ * user error as the write guard. The native guard error is thrown *from* the
+ * polyfill's own `defaultThrowError` / `throwInvalidWriteToSignalError`, so its
+ * top frame is in the polyfill module.
  */
 export function isNativeSignalWriteGuardError(err: unknown): boolean {
   if (!(err instanceof Error) || err.message !== "") return false
   const stack = err.stack
   if (typeof stack !== "string") return false
+  const topFrame = stack
+    .split("\n")
+    .map(line => line.trim())
+    .find(line => line.startsWith("at "))
+  if (topFrame === undefined) return false
   return (
-    stack.includes("throwInvalidWriteToSignalError") ||
-    stack.includes("defaultThrowError") ||
-    stack.includes("signal-polyfill")
+    topFrame.includes("throwInvalidWriteToSignalError") ||
+    topFrame.includes("defaultThrowError") ||
+    topFrame.includes("signal-polyfill")
   )
 }

@@ -7,6 +7,7 @@ import { cleanupWatchers } from "@kikojs/dom/jsx-runtime"
 import { createRouter } from "../src/router"
 import { Router, Link, Outlet, Navigate } from "../src/components"
 import { createMemoryHistory } from "../src/history"
+import { useLoaderData } from "../src/hooks"
 import { setActiveRouter, withFrame } from "../src/context"
 import type { RouteRecord } from "../src/types"
 
@@ -206,9 +207,52 @@ describe("Router components", () => {
     cleanupWatchers(outlet)
   })
 
-  it("Navigate renders a marker (does not throw) when no router is available", () => {
-    const marker = Navigate({ to: "/" })
+  it("Navigate without a reachable router renders its marker and does not navigate", async () => {
+    setActiveRouter(null)
+    window.history.replaceState(null, "", "/")
+    const marker = Navigate({ to: "/about" })
+    // Returns the insertion marker synchronously; no router means no nav crash.
+    expect(marker.nodeType).toBe(8)
+    expect(marker.textContent).toBe("navigate")
+    await drainMicrotasks()
+    expect(window.location.pathname).toBe("/")
     cleanupWatchers(marker)
+  })
+
+  it("Navigate reports a failed navigation (redirect loop) instead of swallowing or crashing", async () => {
+    const reported: unknown[] = []
+    const prev = globalThis.reportError
+    globalThis.reportError = (e: unknown) => reported.push(e)
+    try {
+      const router = createRouter({
+        mode: "path",
+        routes: [
+          { path: "/", component: () => jsx("div", { children: "home" }) },
+          { path: "/a", redirect: "/b" },
+          { path: "/b", redirect: "/a" },
+        ],
+      })
+      const container = document.createElement("div")
+      document.body.appendChild(container)
+      const dispose = render(
+        <Router router={router}>
+          <Navigate to="/a" />
+        </Router>,
+        container,
+      )
+      // A redirect loop takes several commit rounds; poll until the failure is
+      // reported instead of depending on a fixed drain count.
+      for (let i = 0; i < 200 && reported.length === 0; i++) await flushMicrotasks()
+      expect(reported.length).toBeGreaterThan(0)
+      expect((reported[0] as Error).message).toMatch(/Too many redirects/)
+      // The failed navigation must not leave the page on the loop target.
+      expect(router.location.get().path).toBe("/")
+      dispose()
+      router.dispose()
+      container.remove()
+    } finally {
+      globalThis.reportError = prev
+    }
   })
 
   it("Link navigates on click", async () => {
@@ -231,9 +275,11 @@ describe("Router components", () => {
     container.remove()
   })
 
-  it("Link opens external when no router", async () => {
-    const link = Link({ to: "https://example.com", children: "ext" }) as HTMLAnchorElement
-    expect(link.getAttribute("href")).toBe("https://example.com")
+  it("Link keeps an external URL href verbatim even without a router", () => {
+    setActiveRouter(null)
+    const link = Link({ to: "https://example.com/x", children: "ext" }) as HTMLAnchorElement
+    // External targets must never get a router base prefixed onto them.
+    expect(link.getAttribute("href")).toBe("https://example.com/x")
   })
 
   it("Link toggles activeClass on the current route", async () => {
@@ -297,10 +343,145 @@ describe("Router components", () => {
     link.dispatchEvent(new MouseEvent("click", { shiftKey: true, bubbles: true, cancelable: true }))
     await flushMicrotasks()
     expect(router.location.get().path).toBe(before)
+    // Middle/right button clicks belong to the browser (open in new tab/menu).
+    const right = new MouseEvent("click", { button: 2, bubbles: true, cancelable: true })
+    link.dispatchEvent(right)
+    await flushMicrotasks()
+    expect(right.defaultPrevented).toBe(false)
+    expect(router.location.get().path).toBe(before)
     router.dispose()
   })
 
-  it("Link with replace navigates without pushing history", async () => {
+  it("Link respects a user onClick that prevents default (no router navigation)", async () => {
+    const router = createRouter({ mode: "path", routes: createRoutes() })
+    const container = document.createElement("div")
+    document.body.appendChild(container)
+    let userCalls = 0
+    const dispose = render(
+      <Router router={router}>
+        <Link
+          to="/about"
+          onClick={(e: MouseEvent) => {
+            userCalls++
+            e.preventDefault()
+          }}
+        >
+          go
+        </Link>
+      </Router>,
+      container,
+    )
+    const event = new window.MouseEvent("click", { bubbles: true, cancelable: true })
+    container.querySelector("a")!.dispatchEvent(event)
+    await flushMicrotasks()
+    expect(userCalls).toBe(1)
+    expect(event.defaultPrevented).toBe(true)
+    expect(router.location.get().path).toBe("/")
+    dispose()
+    router.dispose()
+    container.remove()
+  })
+
+  it("Link runs a user onClick first, then navigates when it does not prevent default", async () => {
+    const router = createRouter({ mode: "path", routes: createRoutes() })
+    const container = document.createElement("div")
+    document.body.appendChild(container)
+    const order: string[] = []
+    const dispose = render(
+      <Router router={router}>
+        <Link
+          to="/about"
+          onClick={() => {
+            order.push("user")
+          }}
+        >
+          go
+        </Link>
+      </Router>,
+      container,
+    )
+    container
+      .querySelector("a")!
+      .dispatchEvent(new window.MouseEvent("click", { bubbles: true, cancelable: true }))
+    await flushMicrotasks()
+    expect(order).toEqual(["user"])
+    expect(router.location.get().path).toBe("/about")
+    dispose()
+    router.dispose()
+    container.remove()
+  })
+
+  it("Link navigation failure (throwing guard) is reported, not left as an unhandled rejection", async () => {
+    const router = createRouter({
+      mode: "path",
+      routes: createRoutes(),
+      beforeEach: to => {
+        if (to.path === "/about") throw new Error("link guard boom")
+        return true
+      },
+    })
+    const container = document.createElement("div")
+    document.body.appendChild(container)
+    const reported: unknown[] = []
+    const prev = globalThis.reportError
+    globalThis.reportError = (e: unknown) => reported.push(e)
+    try {
+      const dispose = render(
+        <Router router={router}>
+          <Link to="/about">go</Link>
+        </Router>,
+        container,
+      )
+      container
+        .querySelector("a")!
+        .dispatchEvent(new window.MouseEvent("click", { bubbles: true, cancelable: true }))
+      await drainMicrotasks()
+      expect(reported.map(e => (e as Error).message)).toContain("link guard boom")
+      expect(router.location.get().path).toBe("/")
+      dispose()
+      router.dispose()
+    } finally {
+      globalThis.reportError = prev
+      container.remove()
+    }
+  })
+
+  it("Link without any router falls back to a native full-page navigation", () => {
+    setActiveRouter(null)
+    window.history.replaceState(null, "", "/")
+    const container = document.createElement("div")
+    document.body.appendChild(container)
+    // Mount under a real render root so the delegated click handler is active
+    // (a detached anchor would only trigger native navigation and hide the
+    // handler path entirely).
+    let userCalls = 0
+    const dispose = render(
+      jsx("div", {
+        children: Link({
+          to: "/about",
+          onClick: () => {
+            userCalls++
+          },
+          children: "go",
+        }),
+      }),
+      container,
+    )
+    const link = container.querySelector("a")!
+    expect(link.getAttribute("href")).toBe("/about")
+    // No router is reachable: the handler still intercepts the click and falls
+    // back to assigning window.location instead of silently swallowing it.
+    expect(() =>
+      link.dispatchEvent(new window.MouseEvent("click", { bubbles: true, cancelable: true })),
+    ).not.toThrow()
+    expect(userCalls).toBe(1)
+    expect(window.location.pathname).toBe("/about")
+    dispose()
+    container.remove()
+  })
+
+  it("Link with replace overwrites the current history entry instead of pushing", async () => {
+    window.history.replaceState(null, "", "/")
     const router = createRouter({ mode: "path", routes: createRoutes() })
     const container = document.createElement("div")
     document.body.appendChild(container)
@@ -312,12 +493,14 @@ describe("Router components", () => {
       </Router>,
       container,
     )
+    const before = window.history.length
     container
       .querySelector("a")!
       .dispatchEvent(new window.MouseEvent("click", { bubbles: true, cancelable: true }))
     await flushMicrotasks()
     expect(router.location.get().path).toBe("/about")
-    // replace 后 back 不应回到 /about 之前的历史……此处验证 location 已更新即可
+    // A replace navigation must not grow the session history stack.
+    expect(window.history.length).toBe(before)
     dispose()
     router.dispose()
     container.remove()
@@ -627,6 +810,164 @@ describe("Router components", () => {
 
     cleanupWatchers(outlet)
     router.dispose()
+  })
+
+  it("Outlet reports a throwing keyBy and keeps the previous page instead of blanking", async () => {
+    window.history.replaceState(null, "", "/a")
+    const router = createRouter({
+      mode: "path",
+      routes: [
+        { path: "/a", component: () => jsx("div", { children: "a" }) },
+        { path: "/b", component: () => jsx("div", { children: "b" }) },
+      ],
+    })
+    const reported: unknown[] = []
+    const prev = globalThis.reportError
+    globalThis.reportError = (e: unknown) => reported.push(e)
+    try {
+      const container = document.createElement("div")
+      document.body.appendChild(container)
+      const dispose = render(
+        <Router router={router}>
+          <Outlet
+            keyBy={entry => {
+              if (entry.route.path === "/b") throw new Error("keyBy failed")
+              return entry.route.path
+            }}
+          />
+        </Router>,
+        container,
+      )
+      await drainMicrotasks()
+      expect(container.textContent).toBe("a")
+      router.push("/b")
+      await drainMicrotasks()
+      expect(reported.map(e => (e as Error).message)).toContain("keyBy failed")
+      // The failed snapshot must not blank the page or leave a stale branch
+      // silently detached; the previous content remains rendered.
+      expect(container.textContent).toBe("a")
+      dispose()
+      router.dispose()
+      container.remove()
+    } finally {
+      globalThis.reportError = prev
+    }
+  })
+
+  it("Outlet keepAlive: false overrides a route-level keepAlive: true", async () => {
+    window.history.replaceState(null, "", "/a")
+    let runs = 0
+    const PageA = () => {
+      runs++
+      return jsx("div", { children: "a" })
+    }
+    const PageB = () => jsx("div", { children: "b" })
+    const router = createRouter({
+      mode: "path",
+      routes: [
+        { path: "/a", component: PageA, keepAlive: true },
+        { path: "/b", component: PageB },
+      ],
+    })
+    const outlet = withFrame({ router, depth: 0 }, () => Outlet({ keepAlive: false }))
+    await drainMicrotasks()
+    expect(outlet.textContent).toBe("a")
+    router.push("/b")
+    await drainMicrotasks()
+    router.push("/a")
+    await drainMicrotasks()
+    // With retention disabled the branch is torn down and rebuilt on return.
+    expect(runs).toBe(2)
+    cleanupWatchers(outlet)
+    router.dispose()
+  })
+
+  it("Outlet keepAlive: true retains branches even when no route opts in", async () => {
+    window.history.replaceState(null, "", "/a")
+    let runs = 0
+    const PageA = () => {
+      runs++
+      return jsx("div", { children: "a" })
+    }
+    const PageB = () => jsx("div", { children: "b" })
+    const router = createRouter({
+      mode: "path",
+      routes: [
+        { path: "/a", component: PageA },
+        { path: "/b", component: PageB },
+      ],
+    })
+    const outlet = withFrame({ router, depth: 0 }, () => Outlet({ keepAlive: true }))
+    await drainMicrotasks()
+    router.push("/b")
+    await drainMicrotasks()
+    router.push("/a")
+    await drainMicrotasks()
+    expect(runs).toBe(1)
+    cleanupWatchers(outlet)
+    router.dispose()
+  })
+
+  it("route keepAlive with a non-positive max disables retention (config mistake is not fatal)", async () => {
+    window.history.replaceState(null, "", "/a")
+    let runs = 0
+    const PageA = () => {
+      runs++
+      return jsx("div", { children: "a" })
+    }
+    const PageB = () => jsx("div", { children: "b" })
+    const router = createRouter({
+      mode: "path",
+      routes: [
+        { path: "/a", component: PageA, keepAlive: { max: 0 } },
+        { path: "/b", component: PageB },
+      ],
+    })
+    const outlet = withFrame({ router, depth: 0 }, () => Outlet({}))
+    await drainMicrotasks()
+    router.push("/b")
+    await drainMicrotasks()
+    router.push("/a")
+    await drainMicrotasks()
+    expect(runs).toBe(2)
+    cleanupWatchers(outlet)
+    router.dispose()
+  })
+
+  it("Outlet waits for initial loader data before running the route component once", async () => {
+    window.history.replaceState(null, "", "/u/1")
+    const { promise, resolve } = Promise.withResolvers<string>()
+    let runs = 0
+    const User = () => {
+      runs++
+      const data = useLoaderData<string>()
+      return jsx("div", { children: ["user:", data()] })
+    }
+    const router = createRouter({
+      mode: "path",
+      routes: [{ path: "/u/:id", loader: () => promise, component: User }],
+    })
+    const container = document.createElement("div")
+    document.body.appendChild(container)
+    const dispose = render(
+      <Router router={router}>
+        <Outlet />
+      </Router>,
+      container,
+    )
+    await drainMicrotasks()
+    // Data is still pending: component must not run with an empty snapshot.
+    expect(runs).toBe(0)
+    expect(container.textContent).toBe("")
+    resolve("DATA")
+    // Await the microtask chain tick by tick: the loader → dataWait → watcher
+    // pipeline spans several turns, and a pre-queued batch can outrun it.
+    for (let i = 0; i < 60 && runs === 0; i++) await flushMicrotasks()
+    expect(runs).toBe(1)
+    expect(container.textContent).toBe("user:DATA")
+    dispose()
+    router.dispose()
+    container.remove()
   })
 
   it("Outlet reuses the instance when only params change — params are reactive data", async () => {

@@ -52,6 +52,28 @@ describe("isDevMode", () => {
     setNodeEnv("production")
     expect(isDevMode()).toBe(false)
   })
+
+  it("treats a runtime without process as development instead of throwing", () => {
+    // 裸浏览器 / worker 里没有 process：判定必须安全回退（默认开发），
+    // 否则 cache-bust 与 HMR 客户端会在入口处直接崩。
+    const saved = (globalThis as { process?: unknown }).process
+    try {
+      Object.defineProperty(globalThis, "process", {
+        value: undefined,
+        configurable: true,
+        writable: true,
+      })
+      expect(isDevMode()).toBe(true)
+      expect(cacheBustUrl("/x", { stamp: 5 })).toBe("/x?kiko-dev=5")
+    } finally {
+      Object.defineProperty(globalThis, "process", {
+        value: saved,
+        configurable: true,
+        writable: true,
+      })
+    }
+    expect(isDevMode()).toBe(true)
+  })
 })
 
 describe("appendQueryParam", () => {
@@ -81,6 +103,14 @@ describe("cacheBustUrl", () => {
     let now = 100
     expect(cacheBustUrl("/x", { dev: true, stamp: () => ++now, param: "t" })).toBe("/x?t=101")
     expect(cacheBustUrl("/x", { dev: true, stamp: () => ++now, param: "t" })).toBe("/x?t=102")
+  })
+
+  it("uses Date.now() when no stamp is provided", () => {
+    const before = Date.now()
+    const stamped = cacheBustUrl("/x", { dev: true })
+    const value = Number(new URL(stamped, "http://x").searchParams.get("kiko-dev"))
+    expect(value).toBeGreaterThanOrEqual(before)
+    expect(value).toBeLessThanOrEqual(Date.now())
   })
 
   it("follows NODE_ENV when dev is not given", () => {
@@ -118,6 +148,42 @@ describe("devFetch", () => {
     expect(calls[0]!.url).toBe("/api/todos")
     expect(calls[0]!.init?.cache).toBe("no-store")
     expect(calls[0]!.init?.body).toBe("{}")
+  })
+
+  it("stamps HEAD requests too (also a cacheable GET-like method)", async () => {
+    const calls: Call[] = []
+    stubFetch(calls)
+    await devFetch("/api/board", { method: "HEAD" }, { dev: true, stamp: 15 })
+    expect(calls[0]!.url).toBe("/api/board?kiko-dev=15")
+    expect(calls[0]!.init?.method).toBe("HEAD")
+    expect(calls[0]!.init?.cache).toBe("no-store")
+  })
+
+  it("stamps URL object inputs", async () => {
+    const calls: Call[] = []
+    stubFetch(calls)
+    await devFetch(new URL("http://example.test/api/board"), undefined, { dev: true, stamp: 16 })
+    expect(calls[0]!.url).toBe("http://example.test/api/board?kiko-dev=16")
+  })
+
+  it("keeps Request method and body when the Request input is a POST", async () => {
+    const calls: Call[] = []
+    stubFetch(calls)
+    const request = new Request("http://example.test/api/todos", { method: "POST", body: "{}" })
+    await devFetch(request, undefined, { dev: true, stamp: 17 })
+    // POST 不追加时间戳，但仍禁用缓存；Request 自身的方法/body 必须保留。
+    expect(calls[0]!.url).toBe("http://example.test/api/todos")
+    expect(calls[0]!.init?.cache).toBe("no-store")
+    expect(calls[0]!.init?.method).toBeUndefined()
+    expect(calls[0]!.init?.body).toBeUndefined()
+  })
+
+  it("lets an init method override a Request's method", async () => {
+    const calls: Call[] = []
+    stubFetch(calls)
+    const request = new Request("http://example.test/api/todos", { method: "POST", body: "{}" })
+    await devFetch(request, { method: "GET" }, { dev: true, stamp: 18 })
+    expect(calls[0]!.url).toBe("http://example.test/api/todos?kiko-dev=18")
   })
 
   it("rebuilds Request inputs with a stamped URL", async () => {
@@ -164,6 +230,13 @@ describe("noCacheHeaders / withNoCache", () => {
     expect(response.headers.get("content-type")).toBe("application/json")
     expect(response.headers.get("cache-control")).toContain("no-store")
     expect(await response.text()).toBe("body")
+  })
+
+  it("passes through 101 Switching Protocols responses untouched", () => {
+    // 101 无法用 Response 构造器重建（WebSocket 升级）；必须原样返回。
+    const upgrade = new Response(null, { status: 101 })
+    expect(withNoCache(upgrade)).toBe(upgrade)
+    expect(withDevCache(upgrade, { dev: true })).toBe(upgrade)
   })
 
   it("handles bodyless statuses", async () => {
@@ -240,6 +313,22 @@ describe("withDevCache (dev static assets)", () => {
     expect(response.headers.get("cache-control")).toBe("no-cache, must-revalidate, max-age=0")
     expect(response.headers.get("expires")).toBe("0")
     expect(response.headers.get("content-type")).toBe("text/javascript")
+  })
+
+  it("falls back to response.url when no url option is given", () => {
+    const response = new Response("export {}", {
+      headers: { "content-type": "text/javascript" },
+    })
+    Object.defineProperty(response, "url", { value: "http://x/app-0123456789.js" })
+    expect(devCacheKind(response)).toBe("immutable")
+    expect(devCacheHeaders(response).get("cache-control")).toContain("immutable")
+
+    // 带 query 的 URL 也要先剥掉 query 再判 hash 后缀。
+    const withQuery = new Response("export {}", {
+      headers: { "content-type": "text/javascript" },
+    })
+    Object.defineProperty(withQuery, "url", { value: "http://x/app-0123456789.js?v=2" })
+    expect(devCacheKind(withQuery)).toBe("immutable")
   })
 
   it("passes through outside development", () => {

@@ -298,6 +298,153 @@ describe("信号序列化 — envelope 解析", () => {
     expect(() => restoreSignals('{"nope":true}')).toThrow(/unrecognized/)
     expect(() => restoreSignals("{oops")).toThrow(/not valid JSON/)
   })
+
+  it("malformed envelopes throw a clear error and leave restore state clean", () => {
+    // These payloads can come from a truncated/corrupted page or a mismatch
+    // between server and client builds. Each must fail fast with a `[kiko
+    // hydrate]` message, and none may leave the restore window half-open
+    // (which would make every later createSignal consume garbage state).
+    const cases: { state: unknown; pattern: RegExp }[] = [
+      // `s` must be an array of signal values.
+      { state: { v: 1, s: "not-array" }, pattern: /"s" must be an array/ },
+      { state: { v: 1, s: 7 }, pattern: /"s" must be an array/ },
+      { state: { v: 1, s: null }, pattern: /"s" must be an array/ },
+      // `l` (lossy positions) must be an array when present.
+      { state: { v: 1, s: [1], l: 5 }, pattern: /"l" must be an array/ },
+      { state: { v: 1, s: [1], l: "0" }, pattern: /"l" must be an array/ },
+      { state: { v: 1, s: [1], l: { 0: true } }, pattern: /"l" must be an array/ },
+      { state: { v: 1, s: [1], l: null }, pattern: /"l" must be an array/ },
+      // Non-object / non-envelope payloads.
+      { state: "null", pattern: /unrecognized/ },
+      { state: "[]", pattern: /unrecognized/ },
+      { state: '"a string"', pattern: /unrecognized/ },
+      { state: "42", pattern: /unrecognized/ },
+      { state: { s: [1] }, pattern: /unrecognized/ },
+      { state: { v: 1 }, pattern: /unrecognized/ },
+      // Version drift.
+      { state: { v: 0, s: [] }, pattern: /version 0/ },
+      { state: { v: "1", s: [] }, pattern: /version "1"/ },
+      { state: { v: 2, s: [] }, pattern: /version 2/ },
+      // Broken JSON from a truncated inline script.
+      { state: '{"v":1,"s":[1', pattern: /not valid JSON/ },
+    ]
+    for (const { state, pattern } of cases) {
+      expect(() => restoreSignals(state as string)).toThrow(pattern)
+      expect(isRestoring()).toBe(false)
+      // The previous failed restore must not have set up a window: a fresh
+      // signal keeps its client initial value.
+      expect(createSignal("client-initial").get()).toBe("client-initial")
+      expect(isCapturing()).toBe(false)
+    }
+  })
+
+  it("malformed `l` rejects before mutating any restore slot state (no partial restore)", () => {
+    // A prior restore was cleaned up, so a malformed envelope must not leave a
+    // stale restore window that silently overrides the next createSignal.
+    expect(() => restoreSignals({ v: 1, s: [1, 2], l: 5 } as never)).toThrow(/"l" must be an array/)
+    expect(isRestoring()).toBe(false)
+    expect(createSignal(0).get()).toBe(0)
+    // And the API is still usable afterwards.
+    restoreSignals({ v: 1, s: [42] })
+    expect(createSignal(0).get()).toBe(42)
+    stopSignalRestore()
+  })
+
+  it("accepts a valid `l` array and still fail-fasts on the marked position", () => {
+    restoreSignals({ v: 1, s: ["ok", "degraded"], l: [1] })
+    expect(createSignal("").get()).toBe("ok")
+    // Position 1 is marked lossy → fail-fast with a clear message instead of
+    // silently hydrating a degraded value.
+    expect(() => createSignal("")).toThrow(/signal #1.*degraded/)
+    // The throw consumed the slot; the next createSignal finds no more values
+    // and falls back to its client initial, reported as a count mismatch.
+    expect(createSignal("client-fallback").get()).toBe("client-fallback")
+    const errors = captureConsoleError(() => stopSignalRestore()).errors
+    expect(errors.join("\n")).toContain("server serialized 2 signals, client created 3")
+  })
+
+  it("missing `l` is fine (production server output)", () => {
+    restoreSignals({ v: 1, s: [1, "two"] })
+    expect(createSignal(0).get()).toBe(1)
+    expect(createSignal("").get()).toBe("two")
+    const errors = captureConsoleError(() => stopSignalRestore()).errors
+    expect(errors).toEqual([])
+  })
+
+  it("ignores unknown extra envelope fields (forward compatibility)", () => {
+    restoreSignals({ v: 1, s: [7], extra: { anything: true } } as never)
+    expect(createSignal(0).get()).toBe(7)
+    stopSignalRestore()
+  })
+
+  it("a second restore while one is active warns and starts fresh (does not merge old values)", () => {
+    restoreSignals({ v: 1, s: [1, 2] })
+    const warns: string[] = []
+    const orig = console.warn
+    console.warn = (m: unknown) => warns.push(String(m))
+    try {
+      restoreSignals({ v: 1, s: [10, 20, 30] })
+    } finally {
+      console.warn = orig
+    }
+    expect(warns).toHaveLength(1)
+    expect(warns[0]).toContain("another restore is still active")
+    // Only the second envelope's values are consumed.
+    expect(createSignal(0).get()).toBe(10)
+    expect(createSignal(0).get()).toBe(20)
+    expect(createSignal(0).get()).toBe(30)
+    const errors = captureConsoleError(() => stopSignalRestore()).errors
+    expect(errors).toEqual([])
+  })
+
+  it("restoring from the exact script output survives a full round trip (escaped `<`)", () => {
+    // serializeSignals escapes `<` to keep `</script>` out of the inline
+    // script; a real page embeds that JSON verbatim and hydrate parses it
+    // back. Verify the full round trip for hostile values.
+    const values = [
+      `</script><img src=x onerror=alert(1)>`,
+      "line1\u2028line2",
+      '{"nested":["a","b"]}',
+      0,
+      null,
+      true,
+    ]
+    startSignalCapture()
+    for (const v of values) createSignal(v)
+    const json = serializeSignals()
+    stopSignalCapture()
+    expect(json).not.toContain("</script")
+    // No raw `<` may reach the inline script; JSON.parse sees the original.
+    expect(json).not.toContain("<")
+
+    restoreSignals(json)
+    for (const v of values) expect(createSignal<unknown>(null).get()).toEqual(v)
+    const errors = captureConsoleError(() => stopSignalRestore()).errors
+    expect(errors).toEqual([])
+  })
+
+  it("prototype pollution keys in restored values do not pollute Object.prototype", () => {
+    // A hostile state script can carry `__proto__` / `constructor` keys. JSON
+    // parsing creates own data properties rather than mutating prototypes, and
+    // the restore path inlines the parsed value; verify nothing global changes.
+    const hostile = JSON.parse(
+      '{"v":1,"s":[{"__proto__":{"polluted":"yes"},"constructor":{"prototype":{"polluted2":true}}}]}',
+    )
+    restoreSignals(hostile)
+    const sig = createSignal<Record<string, unknown>>({})
+    stopSignalRestore()
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined()
+    expect(({} as Record<string, unknown>).polluted2).toBeUndefined()
+    expect((Object.prototype as unknown as Record<string, unknown>).polluted).toBeUndefined()
+    // The value itself keeps its own data keys, not a mutated prototype.
+    expect(Object.getPrototypeOf(sig.get())).toBe(Object.prototype)
+    // A top-level `__proto__` key in the envelope does not turn into a payload.
+    const envelopePollution = JSON.parse('{"v":1,"s":["safe"],"__proto__":{"polluted3":"yes"}}')
+    restoreSignals(envelopePollution)
+    expect(createSignal("").get()).toBe("safe")
+    stopSignalRestore()
+    expect(({} as Record<string, unknown>).polluted3).toBeUndefined()
+  })
 })
 
 describe("信号序列化 — 类型指纹诊断", () => {

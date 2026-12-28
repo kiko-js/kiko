@@ -798,7 +798,10 @@ export function createRouter(options: RouterOptions): Router {
     initial = false,
     skipLeave = false,
   ): Promise<CommitResult> {
-    if (seq !== navigationSeq) return "stale"
+    // A disposed router is inert: reject every navigation, including a fresh
+    // one started after dispose() (its new sequence id would otherwise pass
+    // the stale check and write history / location / afterEach).
+    if (disposed || seq !== navigationSeq) return "stale"
     // 新一次导航覆盖旧的在途 loader（守卫阶段也要中止，否则被快速导航
     // 取代的 loader 会继续占用请求；自身重定向递归时上一阶段已移除 controller）。
     abortActiveLoaders()
@@ -911,6 +914,7 @@ export function createRouter(options: RouterOptions): Router {
   }
 
   function navigate(to: string | number, opts: NavigateOptions = {}): Promise<void> {
+    if (disposed) return Promise.resolve()
     if (typeof to === "number") {
       history.go(to)
       return Promise.resolve()
@@ -932,14 +936,17 @@ export function createRouter(options: RouterOptions): Router {
   }
 
   function back(): void {
+    if (disposed) return
     history.go(-1)
   }
 
   function forward(): void {
+    if (disposed) return
     history.go(1)
   }
 
   function go(delta: number): void {
+    if (disposed) return
     history.go(delta)
   }
 
@@ -964,6 +971,11 @@ export function createRouter(options: RouterOptions): Router {
   function dispose(): void {
     if (disposed) return
     disposed = true
+    // Invalidate every in-flight navigation (guards / loaders / redirects):
+    // aborting the loader signal only tells the loader to stop; a promise that
+    // resolves anyway must not commit into a disposed router — no history
+    // write, no location update, no afterEach hooks.
+    navigationSeq++
     abortActiveLoaders()
     dataWait.set(false)
     stopObserving()

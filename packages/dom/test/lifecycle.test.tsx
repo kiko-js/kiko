@@ -1,8 +1,9 @@
 /** @jsxImportSource @kikojs/dom */
 import "./setup"
 import { describe, it, expect } from "bun:test"
-import { jsx, render, Show, For } from "../src"
+import { jsx, render, Show, For, ErrorBoundary } from "../src"
 import { createSignal, createResource, effect, onCleanup } from "@kikojs/signal"
+import { captureConsoleError } from "./console-capture"
 
 function flush(): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, 0))
@@ -229,5 +230,145 @@ describe("component lifecycle ownership", () => {
     await flush()
     expect(parentRuns).toBe(1)
     expect(childRuns).toBe(1)
+  })
+})
+
+describe("component lifecycle — ownership edge cases", () => {
+  it("disposes effects of a component returning an array on render dispose", async () => {
+    const count = createSignal(0)
+    let runs = 0
+    const Pair = () => {
+      effect(() => {
+        count.get()
+        runs++
+      })
+      return [jsx("span", { children: "a" }), jsx("span", { children: "b" })] as unknown as Node
+    }
+    const container = document.createElement("div")
+    const dispose = render(jsx("div", { children: jsx(Pair, null) }) as Node, container)
+    expect(container.textContent).toBe("ab")
+    expect(runs).toBe(1)
+    count.set(1)
+    await flush()
+    expect(runs).toBe(2)
+    dispose()
+    count.set(2)
+    await flush()
+    expect(runs).toBe(2)
+  })
+
+  it("keeps a text-returning component's effect owned until render dispose", async () => {
+    const count = createSignal(0)
+    let runs = 0
+    let cleaned = 0
+    const Text = () => {
+      effect(() => {
+        count.get()
+        runs++
+      })
+      onCleanup(() => {
+        cleaned++
+      })
+      return "txt" as unknown as Node
+    }
+    const container = document.createElement("div")
+    const dispose = render(jsx("div", { children: jsx(Text, null) }) as Node, container)
+    expect(container.textContent).toBe("txt")
+    expect(runs).toBe(1)
+    expect(cleaned).toBe(0)
+    count.set(1)
+    await flush()
+    expect(runs).toBe(2)
+    dispose()
+    expect(cleaned).toBe(1)
+    count.set(2)
+    await flush()
+    expect(runs).toBe(2)
+  })
+
+  it("disposes a component's effect when the component throws after creating it", () => {
+    const count = createSignal(0)
+    let runs = 0
+    let cleaned = 0
+    const Bad = () => {
+      effect(() => {
+        count.get()
+        runs++
+      })
+      onCleanup(() => {
+        cleaned++
+      })
+      throw new Error("boom")
+    }
+    const container = document.createElement("div")
+    const { errors } = captureConsoleError(() => {
+      expect(() => render(jsx("div", { children: jsx(Bad, null) }) as Node, container)).toThrow(
+        "boom",
+      )
+    })
+    expect(errors).toEqual([])
+    expect(runs).toBe(1)
+    // The half-rendered owner was disposed immediately on the throw path.
+    expect(cleaned).toBe(1)
+    count.set(1)
+    return flush().then(() => {
+      expect(runs).toBe(1)
+    })
+  })
+
+  it("a throwing component inside an ErrorBoundary releases its partial effect", async () => {
+    const count = createSignal(0)
+    let runs = 0
+    const Bad = () => {
+      effect(() => {
+        count.get()
+        runs++
+      })
+      throw new Error("boom")
+    }
+    const container = document.createElement("div")
+    render(
+      jsx("div", {
+        children: ErrorBoundary({ fallback: "fb", children: () => jsx(Bad, null) }),
+      }) as Node,
+      container,
+    )
+    expect(container.textContent).toBe("fb")
+    const initial = runs
+    count.set(1)
+    await flush()
+    expect(runs).toBe(initial)
+  })
+
+  it("a component effect that throws is reported and keeps reacting", async () => {
+    const count = createSignal(0)
+    let runs = 0
+    const errors: unknown[] = []
+    const prev = globalThis.reportError
+    globalThis.reportError = (e: unknown) => errors.push(e)
+    try {
+      const App = () => {
+        effect(() => {
+          count.get()
+          runs++
+          if (count.get() === 1) throw new Error("effect boom")
+        })
+        return jsx("div", { children: "app" })
+      }
+      const container = document.createElement("div")
+      const dispose = render(jsx(App, null), container)
+      count.set(1)
+      await flush()
+      await flush()
+      expect(errors.length).toBe(1)
+      expect((errors[0] as Error).message).toBe("effect boom")
+      // The effect's watcher still re-arms after the throw.
+      count.set(2)
+      await flush()
+      expect(runs).toBe(3)
+      dispose()
+    } finally {
+      globalThis.reportError = prev
+    }
   })
 })

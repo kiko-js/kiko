@@ -1,10 +1,12 @@
 /** @jsxImportSource @kikojs/dom */
 import { describe, it, expect, beforeAll } from "bun:test"
-import { jsx, Fragment, cleanupWatchers } from "../src/jsx-runtime"
+import { jsx, Fragment, Style, cleanupWatchers, toNodes } from "../src/jsx-runtime"
 import { realizeLazy as realize } from "../src/lazy-node"
 import { render } from "../src/render"
+import { hydrate } from "../src/hydrate"
 import type { Component } from "../src/jsx-runtime"
 import { createSignal } from "../src/signal"
+import { captureConsoleWarn } from "./console-capture"
 
 beforeAll(async () => {
   await import("./setup")
@@ -348,5 +350,278 @@ describe("binding reliability", () => {
     sig.set("y")
     await flush()
     expect(input2.value).toBe("y")
+  })
+})
+
+describe("Style scoping and sheets", () => {
+  it("warns when a scoped <Style> is inserted directly into the Document (no ancestor element)", () => {
+    const anchor = Style({ children: "div{color:red}" })
+    const { warnings } = captureConsoleWarn(() => {
+      const el = document.createElement("div")
+      el.appendChild(anchor)
+    })
+    // Appending to an element is fine (no warning); a raw document-level
+    // insertion is the broken case the warning exists for.
+    expect(warnings).toEqual([])
+    const docAnchor = Style({ children: "div{color:red}" })
+    const docWarn = captureConsoleWarn(() => {
+      // render() into a ShadowRoot/Document has no element ancestor; use the
+      // exported helper's observable behavior via a real render into a shadow root.
+      const host = document.createElement("div")
+      const shadow = host.attachShadow({ mode: "open" })
+      render(Style({ children: "div{color:red}" }), shadow as unknown as Element)
+    })
+    expect(docWarn.warnings.some(w => w.includes("<Style> at fragment root"))).toBe(true)
+    // The anchor carries the scope prefix so it can still be adopted if moved.
+    expect((docAnchor as Comment).textContent).toContain("kiko-scope:")
+    cleanupWatchers(docAnchor)
+  })
+
+  it("a Show branch (temporary fragment) does not emit a false scope warning", () => {
+    const { warnings } = captureConsoleWarn(() => {
+      const container = document.createElement("div")
+      render(
+        jsx("div", {
+          children: Fragment({
+            children: jsx("span", { children: "x" }),
+          }),
+        }),
+        container,
+      )
+      // Direct fragment root passed through toNodes: temporary, no warning.
+      toNodes(Fragment({ children: Style({ children: "div{color:red}" }) }))
+    })
+    expect(warnings).toEqual([])
+  })
+
+  it("extracts nested array CSS (and signals inside arrays), skipping nullish/boolean entries", () => {
+    const view = document.defaultView as unknown as { CSSStyleSheet?: unknown }
+    const saved = view.CSSStyleSheet
+    view.CSSStyleSheet = undefined
+    try {
+      const color = createSignal("red")
+      const frag = Style({
+        global: true,
+        children: [
+          ["span{color:", color, "}"],
+          [null, false, "div{margin:0}"],
+        ],
+      }) as DocumentFragment
+      const styleEl = frag.querySelector("style") as HTMLStyleElement
+      // extractCssText flattens arrays and joins parts with newlines.
+      expect(styleEl.textContent).toBe("span{color:\nred\n}\ndiv{margin:0}")
+      // Reactive css updates still flow through the flattened signal list.
+      color.set("blue")
+      return flush().then(() => {
+        expect(styleEl.textContent).toContain("blue")
+        cleanupWatchers(frag.childNodes[0]!)
+      })
+    } finally {
+      view.CSSStyleSheet = saved
+    }
+  })
+
+  it("re-adopts a scoped sheet when the anchor is swapped out and back in", async () => {
+    const baseline = document.adoptedStyleSheets.length
+    const css = createSignal("span{color:red}")
+    // Style() adopts its sheet at construction time.
+    const styleNode = Style({ children: css })
+    expect(document.adoptedStyleSheets.length).toBe(baseline + 1)
+    const which = createSignal<unknown>(styleNode)
+    const container = document.createElement("div")
+    const dispose = render(jsx("div", { children: which }) as Node, container)
+    expect(document.adoptedStyleSheets.length).toBe(baseline + 1)
+
+    which.set(jsx("span", { children: "plain" }))
+    await flush()
+    // Swapped out: its cleanup un-adopts the sheet.
+    expect(document.adoptedStyleSheets.length).toBe(baseline)
+
+    which.set(styleNode)
+    await flush()
+    // Swapped back in: the same anchor re-adopts its sheet so the css applies.
+    expect(document.adoptedStyleSheets.length).toBe(baseline + 1)
+    expect(
+      Array.from(document.adoptedStyleSheets).some(s =>
+        Array.from(s.cssRules).some(r => r.cssText.includes("color: red")),
+      ),
+    ).toBe(true)
+
+    dispose()
+    expect(document.adoptedStyleSheets.length).toBe(baseline)
+  })
+})
+
+describe("SVG props", () => {
+  it("falls back to attributes for readonly SVG IDL props (cx/cy/r/width/height)", () => {
+    // happy-dom throws on assigning the readonly SVGAnimatedLength IDL props;
+    // the runtime must fall back to setAttribute instead of losing the value.
+    const circle = jsx("circle", { cx: 5, cy: 3, r: 4 }) as SVGCircleElement
+    expect(circle.getAttribute("cx")).toBe("5")
+    expect(circle.getAttribute("cy")).toBe("3")
+    expect(circle.getAttribute("r")).toBe("4")
+
+    const rect = jsx("rect", { x: 1, y: 2, width: 10, height: 20 }) as SVGRectElement
+    expect(rect.getAttribute("x")).toBe("1")
+    expect(rect.getAttribute("y")).toBe("2")
+    expect(rect.getAttribute("width")).toBe("10")
+    expect(rect.getAttribute("height")).toBe("20")
+  })
+
+  it("keeps spec casing for SVG-only attributes while kebab-casing presentation props", () => {
+    const svg = jsx("svg", {
+      viewBox: "0 0 10 10",
+      preserveAspectRatio: "xMidYMid meet",
+      children: jsx("path", { d: "M0 0", strokeWidth: 2, fillOpacity: 0.5 }),
+    }) as SVGSVGElement
+    expect(svg.getAttribute("viewBox")).toBe("0 0 10 10")
+    expect(svg.getAttribute("preserveAspectRatio")).toBe("xMidYMid meet")
+    const path = svg.firstChild as SVGPathElement
+    expect(path.getAttribute("stroke-width")).toBe("2")
+    expect(path.getAttribute("fill-opacity")).toBe("0.5")
+  })
+})
+
+describe("component ref and hydration rebuild", () => {
+  it("warns and skips when a component ref targets an array or text output", () => {
+    const ArrayComp: Component = () =>
+      [jsx("span", { children: "a" }), jsx("span", { children: "b" })] as unknown as Node
+    const TextComp: Component = () => "text" as unknown as Node
+    for (const Comp of [ArrayComp, TextComp]) {
+      const { warnings } = captureConsoleWarn(() => {
+        jsx("div", { children: jsx(Comp, { ref: () => {} }) })
+      })
+      expect(
+        warnings.some(w => w.includes("ref on a component that does not return a single element")),
+      ).toBe(true)
+    }
+  })
+
+  it("does not warn for a ref on a null-returning component", () => {
+    const NullComp: Component = () => null as unknown as Node
+    const { warnings } = captureConsoleWarn(() => {
+      jsx("div", { children: jsx(NullComp, { ref: () => {} }) })
+    })
+    expect(warnings).toEqual([])
+  })
+
+  it("rebuilds a hydrated PendingNode child into its real DOM instead of stringifying it", () => {
+    // Capture a real PendingNode produced during hydration: the component body
+    // runs under hydrate() and its `jsx("span")` returns a placeholder.
+    let captured: unknown = null
+    const Capture = (): Node => {
+      const pending = jsx("span", { children: "rebuilt" })
+      captured = pending
+      return pending
+    }
+    const container = document.createElement("div")
+    container.innerHTML = "<span>rebuilt</span>"
+    const dispose = hydrate(() => jsx(Capture, null) as Node, container)
+    expect(container.textContent).toBe("rebuilt")
+    expect((captured as { kind?: string })?.kind).toBe("element")
+    dispose()
+
+    // Using the stale placeholder as a child after hydration must go through
+    // its rebuild() closure — not become "[object Object]" text.
+    const host = jsx("div", { children: captured }) as HTMLElement
+    expect(host.innerHTML).toBe("<span>rebuilt</span>")
+    expect(host.textContent).toBe("rebuilt")
+  })
+})
+
+describe("event handler clearing and non-function on* props", () => {
+  it("signal-bound delegated handler set to null/undefined stops dispatching", async () => {
+    const handler = createSignal<unknown>(() => {})
+    let clicks = 0
+    const container = document.createElement("div")
+    const dispose = render(jsx("button", { onClick: handler, children: "b" }) as Node, container)
+    const el = container.querySelector("button")!
+    const fire = () => el.dispatchEvent(new window.MouseEvent("click", { bubbles: true }))
+    handler.set(() => {
+      clicks++
+    })
+    await flush()
+    fire()
+    expect(clicks).toBe(1)
+
+    // Clearing the handler must remove the delegated registration — not leave
+    // the previous function active.
+    handler.set(null)
+    await flush()
+    fire()
+    expect(clicks).toBe(1)
+
+    handler.set(undefined)
+    await flush()
+    fire()
+    expect(clicks).toBe(1)
+
+    // Installing a handler again works.
+    handler.set(() => {
+      clicks += 10
+    })
+    await flush()
+    fire()
+    expect(clicks).toBe(11)
+    dispose()
+  })
+
+  it("signal-bound capture handler set to null removes the direct listener", async () => {
+    const handler = createSignal<unknown>(() => {})
+    let clicks = 0
+    const container = document.createElement("div")
+    const dispose = render(
+      jsx("div", { onClickCapture: handler, children: "x" }) as Node,
+      container,
+    )
+    const el = container.querySelector("div")!
+    const fire = () => el.dispatchEvent(new window.MouseEvent("click", { bubbles: true }))
+    handler.set(() => {
+      clicks++
+    })
+    await flush()
+    fire()
+    expect(clicks).toBe(1)
+    handler.set(null)
+    await flush()
+    fire()
+    expect(clicks).toBe(1)
+    dispose()
+  })
+
+  it("a null/undefined onClick prop emits no bogus on-click attribute", () => {
+    const el = jsx("button", { onClick: null, children: "x" }) as HTMLElement
+    expect(el.getAttribute("on-click")).toBeNull()
+    expect(el.hasAttribute("on-click")).toBe(false)
+    expect(el.getAttributeNames()).toEqual([])
+
+    const el2 = jsx("button", { onClick: undefined, children: "x" }) as HTMLElement
+    expect(el2.getAttributeNames()).toEqual([])
+  })
+
+  it("signal-bound handler starting null is inert, then installs on function", async () => {
+    const handler = createSignal<unknown>(null)
+    let clicks = 0
+    const container = document.createElement("div")
+    const dispose = render(jsx("button", { onClick: handler, children: "b" }) as Node, container)
+    const el = container.querySelector("button")!
+    el.dispatchEvent(new window.MouseEvent("click", { bubbles: true }))
+    expect(clicks).toBe(0)
+    handler.set(() => {
+      clicks++
+    })
+    await flush()
+    el.dispatchEvent(new window.MouseEvent("click", { bubbles: true }))
+    expect(clicks).toBe(1)
+    dispose()
+  })
+
+  it("a signal prop flipping from a handler to a string does not create an attribute", async () => {
+    const handler = createSignal<unknown>(() => {})
+    const el = jsx("button", { onClick: handler }) as HTMLElement
+    expect(el.getAttributeNames()).toEqual([])
+    handler.set("not-a-function")
+    await flush()
+    expect(el.getAttributeNames()).toEqual([])
   })
 })

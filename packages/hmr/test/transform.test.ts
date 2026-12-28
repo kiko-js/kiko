@@ -184,4 +184,134 @@ describe("transformForHmr — 提升语义与启发式", () => {
     expect(errors.length).toBe(1)
     expect(errors[0]!.length).toBeGreaterThan(0)
   })
+
+  it("reports a parser that throws through onParseError instead of crashing", () => {
+    const errors: string[][] = []
+    // 解析器对非法输入（非字符串）可能直接抛错；宿主必须收到提示，
+    // 而不是让整个 onLoad 崩溃。
+    const out = transformForHmr(MOD, Symbol("not-a-string") as unknown as string, MOD, {
+      ...BUN,
+      onParseError: (_file, messages) => errors.push(messages),
+    })
+    expect(out).toBeNull()
+    expect(errors.length).toBe(1)
+    expect(errors[0]![0]).toBeTruthy()
+  })
+})
+
+describe("transformForHmr — default export forms", () => {
+  // 回归：`export default` 的匿名函数形式过去按 `d.start + "function".length`
+  // 插入合成名，`async` 前缀与 generator 的 `*` 会让生成代码语法损坏；括号包裹
+  // 的默认导出则被静默跳过（组件未包装，热更新失效）。
+  const cases: { name: string; source: string; snippet: string; functionName?: boolean }[] = [
+    {
+      name: "an anonymous async function",
+      source: "export default async function () {\n  return <p />\n}\n",
+      snippet: "async function __kiko_o$default",
+      functionName: true,
+    },
+    {
+      name: "an anonymous generator function",
+      source: "export default function* () {\n  return <p />\n}\n",
+      snippet: "function*",
+      functionName: true,
+    },
+    {
+      name: "an anonymous async generator function",
+      source: "export default async function* () {\n  return <p />\n}\n",
+      snippet: "async function*",
+      functionName: true,
+    },
+    {
+      name: "a parenthesized anonymous function expression",
+      source: "export default (function () {\n  return <p />\n})\n",
+      snippet: "const __kiko_o$default = (function () {",
+    },
+    {
+      name: "a parenthesized named function expression",
+      source: "export default (function Page() {\n  return <p />\n})\n",
+      snippet: "const __kiko_o$default = (function Page() {",
+    },
+    {
+      name: "a parenthesized arrow function",
+      source: "export default (() => <p />)\n",
+      snippet: "const __kiko_o$default = (() => <p />)",
+    },
+    {
+      name: "a doubly parenthesized arrow function",
+      source: "export default ((() => <p />))\n",
+      snippet: "const __kiko_o$default = ((() => <p />))",
+    },
+  ]
+
+  for (const { name, source, snippet, functionName } of cases) {
+    it(`wraps ${name} and keeps the output parseable`, () => {
+      const out = transform(source)
+      expect(out).not.toBeNull()
+      expect(out?.components).toBe(1)
+      expect(out!.code).toContain(snippet)
+      if (functionName) {
+        // 合成名必须插在 function 关键字（及 generator 的 *）之后。
+        expect(out!.code).toMatch(/function\*?\s+__kiko_o\$default\s*\(/)
+      }
+      expect(out!.code).toContain('__kiko_hmr.ref("src/app.tsx", "default", __kiko_o$default)')
+      expect(out!.code).toContain("export default")
+      expectParses(out!.code)
+    })
+  }
+
+  it("does not wrap parenthesized non-JSX expressions", () => {
+    expect(transform("export default (() => 42)\n")).toBeNull()
+    expect(transform("export default (function () { return 1 })\n")).toBeNull()
+    expect(transform("export default (function App() { return 1 })\n")).toBeNull()
+  })
+
+  it("does not wrap non-function default expressions", () => {
+    // 只有箭头 / 函数表达式才是组件；调用表达式、对象、类、字面量都不是。
+    for (const source of [
+      "export default memo(() => <p/>)\n",
+      "export default (memo(() => <p/>))\n",
+      "export default (42)\n",
+      "export default ({ x: 1 })\n",
+      "export default (class App { render() { return <p/> } })\n",
+    ]) {
+      expect(transform(source)).toBeNull()
+    }
+  })
+
+  it("does not wrap non-JSX function declarations or named default declarations", () => {
+    expect(transform("export default function App() { return 1 }\n")).toBeNull()
+    expect(transform("export default function () { return 1 }\n")).toBeNull()
+  })
+
+  it("detects JSX runtime calls (jsx/createElement/h) as components", () => {
+    for (const call of [
+      'jsx("div", null)',
+      'jsxs("div", null)',
+      'jsxDEV("div", null)',
+      'createElement("div")',
+      'h("div", null)',
+    ]) {
+      const out = transform(`export function App() {\n  return ${call}\n}\n`)
+      expect(out?.components).toBe(1)
+      expectParses(out!.code)
+    }
+    // 成员调用（foo.jsx）不是 JSX 运行时，不能误判为组件。
+    expect(transform('export function App() {\n  return foo.jsx("div")\n}\n')).toBeNull()
+  })
+
+  it("wraps a fragment-returning component", () => {
+    const out = transform("export function App() {\n  return <><p /></>\n}\n")
+    expect(out?.components).toBe(1)
+    expectParses(out!.code)
+  })
+
+  it("skips function-expression components in multi-declarator consts and destructuring", () => {
+    expect(transform("export const A = () => <x/>, B = () => <y/>\n")).toBeNull()
+    expect(transform("export const { A } = { A: () => <x/> }\n")).toBeNull()
+  })
+
+  it("skips internal __kiko-prefixed declarations", () => {
+    expect(transform("export function __kikoThing() {\n  return <x />\n}\n")).toBeNull()
+  })
 })

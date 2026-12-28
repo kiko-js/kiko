@@ -1,4 +1,3 @@
-import { SCOPE_MARKER_PREFIX, SCOPE_MARKER_SUFFIX } from "./markers"
 import { KikoLazy, isLazy, realizeLazy } from "./lazy-node"
 import { isSignal } from "./signal"
 import type { WatchableSignal } from "./signal"
@@ -42,10 +41,6 @@ import type { AsyncComponent, Component, Props, StyleProps } from "./jsx-runtime
 /** SSR 渲染值：文本（转义）或已序列化标记（透出），可含 promise */
 export type SSRValue = SSRElement | string | Promise<SSRElement | string>
 
-function raw(value: SSRElement | string): string {
-  return value instanceof SSRElement ? value.html : value
-}
-
 /**
  * 把任意内容序列化为 HTML 字符串：信号 → 水合标记 + 快照；promise → 异步；
  * 数组 → 逐项拼接。委托共享引擎的叶序列化（`streamValue`）后全量 join。
@@ -58,30 +53,25 @@ export function toSSRString(value: unknown): SSRValue {
 // scoped <Style>：scope 属性挂在“包含该 style 的元素”上（与客户端 appendChild
 // 时 applyScopeRoots 挂父元素的语义一致）。children 在元素序列化时才求值，且兄弟元素
 // 也在父之前序列化，所以序列化顺序队列（pendingScopes）会被兄弟抢先消费——
-// scope 会错误地落到兄弟元素上。改为：ssrStyle 在输出中内嵌唯一标记
-// `<!--kiko-scope:attr-->`，每个元素序列化完 children 后提取自己 children 里的
-// 标记挂到自身 attrs；最内层包含元素消费后，标记不再外泄。
+// scope 会错误地落到兄弟元素上。scope 属性因此随块树/`SSRElement` 结构化上行，
+// 每个元素序列化完 children 后取走自己 children 承载的 scope 属性挂到自身
+// attrs；最内层包含元素消费后，属性不再外泄。
+//
+// 不能把 scope 标记写成 HTML 文本再由父元素扫描提取：`<script>` / `<style>`
+// 等 raw-text 内容里由用户数据构造的同名标记会被误当成 scope 属性注入父
+// opening tag（XSS）。结构化通道从根本上消除了这个可伪造的带内信道。
 
-function extractScopeMarkers(html: string): { cleaned: string; attrs: string[] } {
-  const attrs: string[] = []
-  const parts: string[] = []
-  let pos = 0
-  while (true) {
-    const idx = html.indexOf(SCOPE_MARKER_PREFIX, pos)
-    if (idx < 0) {
-      parts.push(html.slice(pos))
-      break
+/** 把 scope 属性拼成 opening tag 片段；名字来自内部生成器，仍做合法性校验。 */
+function scopeAttrString(attrs: readonly string[]): string {
+  let out = ""
+  for (const attr of attrs) {
+    if (!/^data-kiko-v\d+$/.test(attr)) {
+      console.warn(`[kiko ssr] dropped invalid scope attribute ${JSON.stringify(attr)}`)
+      continue
     }
-    const end = html.indexOf(SCOPE_MARKER_SUFFIX, idx + SCOPE_MARKER_PREFIX.length)
-    if (end < 0) {
-      parts.push(html.slice(pos))
-      break
-    }
-    attrs.push(html.slice(idx + SCOPE_MARKER_PREFIX.length, end))
-    parts.push(html.slice(pos, idx))
-    pos = end + SCOPE_MARKER_SUFFIX.length
+    out += ` ${attr}`
   }
-  return { cleaned: parts.join(""), attrs }
+  return out
 }
 
 export function ssrStyle(props: StyleProps): SSRValue {
@@ -91,10 +81,8 @@ export function ssrStyle(props: StyleProps): SSRValue {
     return new SSRElement(`<style${nonceAttr}>${css}</style>`)
   }
   const attr = createScopeAttr()
-  // 标记由最近的序列化祖先元素（即包含该 style 的元素）提取并挂载
-  return new SSRElement(
-    `${SCOPE_MARKER_PREFIX}${attr}${SCOPE_MARKER_SUFFIX}<style${nonceAttr}>${rewriteScopedCss(css, attr)}</style>`,
-  )
+  // scope 属性由最近的序列化祖先元素（即包含该 style 的元素）取走并挂载
+  return new SSRElement(`<style${nonceAttr}>${rewriteScopedCss(css, attr)}</style>`, [attr])
 }
 
 // ---------------------------------------------------------------------------
@@ -241,14 +229,14 @@ export function ssrJsx(
   const close = `</${tag}>`
   if (isPromiseLike(children)) {
     return children.then(c => {
-      const { cleaned, attrs } = extractScopeMarkers(raw(c))
-      const scopeAttrs = attrs.length > 0 ? ` ${attrs.join(" ")}` : ""
-      return new SSRElement(`<${tag}${serializeAttrs(p, tag)}${scopeAttrs}>${cleaned}${close}`)
+      const scopeAttrs = scopeAttrString(c instanceof SSRElement ? c.scopeAttrs : [])
+      const html = c instanceof SSRElement ? c.html : c
+      return new SSRElement(`<${tag}${serializeAttrs(p, tag)}${scopeAttrs}>${html}${close}`)
     })
   }
-  const { cleaned, attrs } = extractScopeMarkers(raw(children))
-  const scopeAttrs = attrs.length > 0 ? ` ${attrs.join(" ")}` : ""
-  return new SSRElement(`<${tag}${serializeAttrs(p, tag)}${scopeAttrs}>${cleaned}${close}`)
+  const scopeAttrs = scopeAttrString(children instanceof SSRElement ? children.scopeAttrs : [])
+  const html = children instanceof SSRElement ? children.html : children
+  return new SSRElement(`<${tag}${serializeAttrs(p, tag)}${scopeAttrs}>${html}${close}`)
 }
 
 // ---------------------------------------------------------------------------
@@ -297,14 +285,13 @@ export async function renderToFragment(component: () => unknown): Promise<string
   const restoreRealizeCache = beginSSRRealizeCache()
   try {
     const result = await toSSRString(component())
-    const { cleaned, attrs } = extractScopeMarkers(raw(result))
-    if (attrs.length > 0) {
+    if (result instanceof SSRElement && result.scopeAttrs.length > 0) {
       console.warn(
         `[kiko] <Style> at fragment root has no ancestor element to scope; ` +
           `scoped CSS won't apply. Wrap <Style> in an element or use <Style global>.`,
       )
     }
-    return cleaned
+    return result instanceof SSRElement ? result.html : result
   } finally {
     restoreRealizeCache()
   }

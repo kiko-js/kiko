@@ -7,7 +7,7 @@ import { createMemoryHistory } from "../src/history"
 import { Outlet, Router } from "../src/components"
 import { useLoaderData } from "../src/hooks"
 import { notFound, redirect } from "../src/utils"
-import { renderHead, serializeRouterData } from "../src/head"
+import { renderHead, renderRouterDataScript, serializeRouterData } from "../src/head"
 import type { RouteRecord } from "../src/types"
 import { render } from "@kikojs/dom"
 import { renderToFragment, ssrRuntime } from "../../dom/src/ssr"
@@ -30,7 +30,7 @@ function mount(router: ReturnType<typeof createRouter>): HTMLElement {
 }
 
 describe("router loader / useLoaderData", () => {
-  it("blocks navigation until loader resolves and exposes reactive data", async () => {
+  it("blocks navigation until loader resolves and then shows the data", async () => {
     const { promise, resolve } = Promise.withResolvers<string>()
     let calls = 0
     const router = createRouter({
@@ -55,15 +55,30 @@ describe("router loader / useLoaderData", () => {
     await router.ready
     expect(container.textContent).toBe("home")
 
-    const nav = router.navigate("/user/1")
-    await nav
-    expect(calls).toBe(1)
-    expect(router.location.get().path).toBe("/user/1")
-    expect(router.loaderData.get()[0]).toBe("one")
-    expect(container.textContent).toBe("user:one")
+    // A loader that never resolves must hold the old page: the location,
+    // rendered content and loaderData all stay on the previous route.
+    const slow = router.navigate("/user/2")
+    await flush()
+    await flush()
+    expect(router.location.get().path).toBe("/")
+    expect(container.textContent).toBe("home")
+    expect(router.loaderData.get()).toEqual([])
 
-    void promise
-    void resolve
+    // Once the loader resolves the navigation commits with its data.
+    resolve("two")
+    await slow
+    expect(router.location.get().path).toBe("/user/2")
+    expect(container.textContent).toBe("user:two")
+    expect(router.loaderData.get()).toEqual(["two"])
+    expect(calls).toBe(1)
+
+    // A synchronously-resolving loader commits too. The route component is
+    // reused (same route identity) so its eagerly-read text stays on the old
+    // value while loaderData/location update for the new params.
+    await router.navigate("/user/1")
+    expect(router.location.get().path).toBe("/user/1")
+    expect(router.loaderData.get()).toEqual(["one"])
+    expect(calls).toBe(2)
     router.dispose()
   })
 
@@ -279,7 +294,8 @@ describe("router notFound / status", () => {
       expect(ready.notFound).toBe(true)
       expect(ready.head?.title).toBe("Not Found")
       const html = await renderToFragment(() => <Outlet router={router} />)
-      expect(html).toContain("<div")
+      // The catch-all route is what actually renders for the missing path.
+      expect(html).toBe("<div></div>")
       router.dispose()
     } finally {
       setSSRRuntime(null)
@@ -308,7 +324,7 @@ describe("router head", () => {
         },
       ],
     })
-    const container = mount(router)
+    mount(router)
     await router.ready
     await flush()
     expect(document.title).toBe("Home")
@@ -325,11 +341,10 @@ describe("router head", () => {
     // 只有一份，重复更新不累积
     expect(document.head.querySelectorAll('meta[name="description"]').length).toBe(1)
 
-    renderHead(router)
-    expect(renderHead({ title: "x", meta: [{ name: "a", content: "b" }] })).toContain(
-      "<title>x</title>",
+    // The same head is also serializable for SSR via renderHead(router).
+    expect(renderHead(router)).toBe(
+      '<title>Post 7</title><meta name="description" content="content-7">',
     )
-    void container
     router.dispose()
   })
 })
@@ -387,8 +402,25 @@ describe("router hydration data", () => {
     expect(clientLoaderCalls).toBe(0)
     expect(clientRouter.loaderData.get()).toEqual(["user-3"])
     expect(ready.head?.title).toBe("T-user-3")
-    expect(JSON.parse(JSON.stringify(serialized)).location).toBe("/user/3")
     clientRouter.dispose()
+
+    // The serialized payload is JSON-safe: it survives the data-script
+    // round-trip (renderRouterDataScript → JSON.parse) and still adopts.
+    const script = renderRouterDataScript(serverRouter)
+    const json = script.slice(
+      '<script id="kiko-router-data" type="application/json">'.length,
+      -"</script>".length,
+    )
+    clientLoaderCalls = 0
+    const roundTripped = createRouter({
+      history: createMemoryHistory("/user/3"),
+      routes: makeRoutes(),
+      hydrationData: json,
+    })
+    await roundTripped.ready
+    expect(clientLoaderCalls).toBe(0)
+    expect(roundTripped.loaderData.get()).toEqual(["user-3"])
+    roundTripped.dispose()
   })
 
   it("ignores hydration data for a different location", async () => {

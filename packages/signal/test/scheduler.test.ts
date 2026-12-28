@@ -167,3 +167,55 @@ describe("batch synchronous semantics", () => {
     expect(runs[runs.length - 1]).toBe(2)
   })
 })
+
+describe("effect error isolation", () => {
+  it("isolates a throwing effect so sibling effects still run and later flushes work", async () => {
+    const a = createSignal(0)
+    const b = createSignal(0)
+    const reported: unknown[] = []
+    const prevReport = globalThis.reportError
+    globalThis.reportError = (e: unknown) => reported.push(e)
+    try {
+      let bRuns = 0
+      // The first effect throws on every re-run; the sibling must still run.
+      effect(() => {
+        a.get()
+        throw new Error("bad effect")
+      })
+      effect(() => {
+        b.get()
+        bRuns++
+      })
+      expect(bRuns).toBe(1)
+      a.set(1)
+      await waitForMicrotask()
+      expect(reported.length).toBeGreaterThan(0)
+      expect((reported[0] as Error).message).toBe("bad effect")
+      // A later flush still drives the healthy sibling.
+      b.set(1)
+      await waitForMicrotask()
+      expect(bRuns).toBe(2)
+    } finally {
+      globalThis.reportError = prevReport
+    }
+  })
+
+  it("reports a throwing effect through the host hook instead of rejecting", async () => {
+    const s = createSignal(0)
+    const reported: unknown[] = []
+    const prevReport = globalThis.reportError
+    globalThis.reportError = (e: unknown) => reported.push(e)
+    try {
+      effect(() => {
+        s.get()
+        throw new Error("boom")
+      })
+      s.set(1)
+      // The microtask flush must not produce an unhandled rejection.
+      await waitForMicrotask()
+      expect(reported.map(e => (e as Error).message)).toContain("boom")
+    } finally {
+      globalThis.reportError = prevReport
+    }
+  })
+})

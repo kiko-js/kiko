@@ -3,6 +3,9 @@ import { describe, it, expect, beforeAll } from "bun:test"
 import { jsx, cleanupWatchers, toNodes } from "../src/jsx-runtime"
 import { Suspend } from "../src/flow"
 import { createSignal } from "../src/signal"
+import { render } from "../src/render"
+import { lazy } from "../src/lazy"
+import { effect } from "@kikojs/signal"
 
 beforeAll(async () => {
   await import("./setup")
@@ -255,5 +258,181 @@ describe("Suspend", () => {
     const { promise } = Promise.withResolvers<Node>()
     expect(() => jsx("div", { children: promise })).toThrow(/outside <Suspend>/)
     expect(() => toNodes(promise)).toThrow(/outside <Suspend>/)
+  })
+})
+
+describe("Suspend — stale results and ownership", () => {
+  it("ignores a stale rejection (no error report, no DOM change)", async () => {
+    const { promise: first, reject: rejectFirst } = Promise.withResolvers<Node>()
+    const { promise: second, resolve: resolveSecond } = Promise.withResolvers<Node>()
+    const which = createSignal<unknown>(first)
+    const errors: unknown[] = []
+    const g = globalThis as unknown as { reportError?: unknown }
+    const prev = g.reportError
+    g.reportError = (e: unknown) => errors.push(e)
+    try {
+      const el = jsx("div", {
+        children: Suspend({ fallback: jsx("span", { children: "loading" }), children: which }),
+      }) as HTMLElement
+      expect(el.textContent).toBe("loading")
+      which.set(second)
+      await flush()
+      // The superseded promise rejects after the new generation started: it
+      // must be dropped silently, not reported as an error.
+      rejectFirst(new Error("stale failure"))
+      await first.catch(() => {})
+      await flush()
+      expect(errors).toEqual([])
+      expect(el.textContent).toBe("loading")
+
+      resolveSecond(jsx("span", { children: "fresh" }))
+      await second
+      await flush()
+      expect(el.textContent).toBe("fresh")
+    } finally {
+      g.reportError = prev
+    }
+  })
+
+  it("recovers after a rejection when the signal supplies a new promise", async () => {
+    const { promise: first, reject: rejectFirst } = Promise.withResolvers<Node>()
+    const { promise: second, resolve: resolveSecond } = Promise.withResolvers<Node>()
+    const which = createSignal<unknown>(first)
+    const errors: unknown[] = []
+    const g = globalThis as unknown as { reportError?: unknown }
+    const prev = g.reportError
+    g.reportError = (e: unknown) => errors.push(e)
+    try {
+      const el = jsx("div", {
+        children: Suspend({ fallback: jsx("span", { children: "loading" }), children: which }),
+      }) as HTMLElement
+      rejectFirst(new Error("network"))
+      await first.catch(() => {})
+      await flush()
+      expect(el.textContent).toBe("loading")
+      expect(errors.length).toBe(1)
+
+      // A later value recovers the boundary — the error state is not sticky.
+      which.set(second)
+      await flush()
+      resolveSecond(jsx("span", { children: "recovered" }))
+      await second
+      await flush()
+      expect(el.textContent).toBe("recovered")
+      expect(errors.length).toBe(1)
+    } finally {
+      g.reportError = prev
+    }
+  })
+
+  it("cleans up a resolved promise component's effects when the host is disposed", async () => {
+    const { promise, resolve } = Promise.withResolvers<Node>()
+    const count = createSignal(0)
+    let runs = 0
+    const Card = (): Node => {
+      effect(() => {
+        count.get()
+        runs++
+      })
+      return jsx("span", { children: "card" }) as Node
+    }
+    const container = document.createElement("div")
+    const dispose = render(
+      jsx("div", {
+        children: Suspend({ fallback: jsx("span", { children: "loading" }), children: promise }),
+      }) as Node,
+      container,
+    )
+    expect(container.textContent).toBe("loading")
+    resolve(jsx(Card, null) as Node)
+    await promise
+    await flush()
+    expect(container.textContent).toBe("card")
+    expect(runs).toBe(1)
+
+    count.set(1)
+    await flush()
+    expect(runs).toBe(2)
+    dispose()
+    count.set(2)
+    await flush()
+    expect(runs).toBe(2)
+  })
+
+  it("cleans up a lazy-resolved component's effects when the host is disposed", async () => {
+    // `lazy()` resolves its module in a microtask; the component body then runs
+    // outside the generation owner unless lazy() re-enters the owner captured
+    // at the call site. Without it the effect outlives the disposed host.
+    const count = createSignal(0)
+    let runs = 0
+    const Card = (): Node => {
+      effect(() => {
+        count.get()
+        runs++
+      })
+      return jsx("span", { children: "card" }) as Node
+    }
+    const LazyCard = lazy(async () => Card)
+    const container = document.createElement("div")
+    const dispose = render(
+      jsx("div", {
+        children: Suspend({
+          fallback: jsx("span", { children: "loading" }),
+          children: jsx(LazyCard, {}),
+        }),
+      }) as Node,
+      container,
+    )
+    // lazy() resolves its module in a microtask, then Suspend settles on the
+    // next tick — drain a few turns rather than a single one.
+    for (let i = 0; i < 6; i++) await flush()
+    expect(container.textContent).toBe("card")
+    expect(runs).toBe(1)
+    dispose()
+    count.set(1)
+    await flush()
+    expect(runs).toBe(1)
+  })
+
+  // Known limitation (architectural, documented in docs/design/signal-restore-async.md):
+  // an async component that creates effects AFTER `await` resumes outside any
+  // owner scope, so those effects are not disposed with the host. Synchronous
+  // lazy-resolved effects are covered by the test above.
+  it.todo("cleans up effects created after an await inside an async component", () => {})
+
+  it("a resolved promise's effect is disposed when the branch is superseded", async () => {
+    const { promise: first, resolve: resolveFirst } = Promise.withResolvers<Node>()
+    const { promise: second, resolve: resolveSecond } = Promise.withResolvers<Node>()
+    const which = createSignal<unknown>(first)
+    const count = createSignal(0)
+    let runs = 0
+    const Card = (): Node => {
+      effect(() => {
+        count.get()
+        runs++
+      })
+      return jsx("span", { children: "first-card" }) as Node
+    }
+    const el = jsx("div", {
+      children: Suspend({ fallback: jsx("span", { children: "loading" }), children: which }),
+    }) as HTMLElement
+    // Resolve the first generation with a component carrying an effect.
+    resolveFirst(jsx(Card, null) as Node)
+    await first
+    await flush()
+    expect(el.textContent).toBe("first-card")
+    expect(runs).toBe(1)
+
+    // Supersede with a new pending generation; the old effect must be released.
+    which.set(second)
+    await flush()
+    count.set(1)
+    await flush()
+    expect(runs).toBe(1)
+
+    resolveSecond(jsx("span", { children: "second" }))
+    await second
+    await flush()
+    expect(el.textContent).toBe("second")
   })
 })

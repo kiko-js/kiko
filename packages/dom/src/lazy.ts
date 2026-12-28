@@ -1,4 +1,5 @@
 import type { AsyncComponent, Component, Props } from "./jsx-runtime"
+import { getCurrentOwner, runInOwner } from "./owner"
 
 /**
  * 代码分割：`lazy(loader)` 返回一个异步组件，首次调用时加载模块（并发调用共享
@@ -18,7 +19,14 @@ export function lazy<P extends Props = Props>(
   let loading: Promise<Component<P>> | null = null
 
   return (props?: P): Promise<Node> => {
-    if (component) return Promise.resolve(component(props as P))
+    // Capture the owner active at the call site (the owning component or the
+    // Suspend generation). The component body runs later in a microtask, where
+    // no owner is active; without re-entering this owner, effects/cleanups it
+    // creates would belong to no one and survive disposal of the host.
+    const owner = getCurrentOwner()
+    const render = (m: Component<P>): Node =>
+      owner ? runInOwner(owner, () => m(props as P)) : m(props as P)
+    if (component) return Promise.resolve(render(component))
     if (!loading) {
       loading = loader().then(m => {
         component = m
@@ -29,6 +37,6 @@ export function lazy<P extends Props = Props>(
         loading = null
       })
     }
-    return loading.then(m => m(props as P))
+    return loading.then(render)
   }
 }

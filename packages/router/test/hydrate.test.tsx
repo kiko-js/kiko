@@ -4,7 +4,7 @@ import { Router, Link, Outlet, Navigate } from "../src/components"
 import { createRouter } from "../src/router"
 import { createMemoryHistory } from "../src/history"
 import { setSSRRuntime, hydrate } from "@kikojs/dom"
-import { onCleanup } from "@kikojs/signal"
+import { createSignal, onCleanup } from "@kikojs/signal"
 import { renderToFragment, ssrRuntime } from "../../dom/src/ssr"
 
 // SSR（字符串运行时，src 实例）产出 HTML → 客户端 hydrate（dist 实例，与
@@ -254,6 +254,101 @@ describe("router hydration", () => {
     expect(clientRouter.location.get().path).toBe("/home")
     expect(container.querySelector("h1")?.textContent).toBe("Home")
     stop()
+  })
+
+  it("reports a hydrated Navigate whose target fails to resolve (redirect loop)", async () => {
+    const routes = [
+      { path: "/", component: Home },
+      { path: "/a", redirect: "/b" },
+      { path: "/b", redirect: "/a" },
+    ]
+    const serverRouter = createRouter({ history: createMemoryHistory("/"), routes })
+    setSSRRuntime(ssrRuntime)
+    const html = await renderToFragment(() => (
+      <Router router={serverRouter}>
+        <Navigate to="/a" />
+      </Router>
+    ))
+    setSSRRuntime(null)
+    expect(html).toBe("")
+
+    const container = mount(html)
+    const clientRouter = createRouter({ history: createMemoryHistory("/"), routes })
+    const reported: unknown[] = []
+    const prev = globalThis.reportError
+    globalThis.reportError = (e: unknown) => reported.push(e)
+    try {
+      const stop = hydrate(
+        () => (
+          <Router router={clientRouter}>
+            <Navigate to="/a" />
+          </Router>
+        ),
+        container,
+      )
+      for (let i = 0; i < 200 && reported.length === 0; i++) await flushMicrotasks()
+      expect(reported.length).toBeGreaterThan(0)
+      expect((reported[0] as Error).message).toMatch(/Too many redirects/)
+      expect(clientRouter.location.get().path).toBe("/")
+      stop()
+    } finally {
+      globalThis.reportError = prev
+      serverRouter.dispose()
+      clientRouter.dispose()
+    }
+  })
+
+  it("hydrates a keepAlive route and keeps the adopted state when navigating away and back", async () => {
+    const count = createSignal(1)
+    let runs = 0
+    const PageA = (): Node => {
+      runs++
+      return <div>{["a:", count]}</div>
+    }
+    const PageB = (): Node => <div>B</div>
+    const routes = [
+      { path: "/a", component: PageA, keepAlive: true },
+      { path: "/b", component: PageB },
+    ]
+    const serverRouter = createRouter({ history: createMemoryHistory("/a"), routes })
+    setSSRRuntime(ssrRuntime)
+    const html = await renderToFragment(() => (
+      <Router router={serverRouter}>
+        <Outlet router={serverRouter} />
+      </Router>
+    ))
+    setSSRRuntime(null)
+    expect(html).toBe("<div>a:<!---->1</div>")
+
+    const container = mount(html)
+    const clientRouter = createRouter({ history: createMemoryHistory("/a"), routes })
+    const stop = hydrate(
+      () => (
+        <Router router={clientRouter}>
+          <Outlet router={clientRouter} />
+        </Router>
+      ),
+      container,
+    )
+    await drainMicrotasks()
+    count.set(7)
+    await drainMicrotasks()
+    expect(container.textContent).toBe("a:7")
+
+    // Navigate away: the branch is retained offscreen, so navigating back
+    // restores the adopted nodes with their live signal binding (7, not 1).
+    await clientRouter.navigate("/b")
+    await drainMicrotasks()
+    expect(container.textContent).toBe("B")
+    const runsBeforeReturn = runs
+    await clientRouter.navigate("/a")
+    await drainMicrotasks()
+    expect(container.textContent).toBe("a:7")
+    // No new component run when the cached branch is reinserted.
+    expect(runs).toBe(runsBeforeReturn)
+    stop()
+    serverRouter.dispose()
+    clientRouter.dispose()
   })
 
   it("hydrated Outlet without a reachable router renders empty and does not crash", async () => {

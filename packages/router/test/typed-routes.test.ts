@@ -1,5 +1,4 @@
 import { describe, it, expect } from "bun:test"
-import type { RouteComponentProps } from "../src/index"
 import {
   defineRoutes,
   useIsActive,
@@ -7,15 +6,17 @@ import {
   type NavPath,
   type PathParams,
   type ResolveNavPath,
+  type RouteComponentProps,
   type RouteGuard,
   type RoutePaths,
   type RouteRecord,
 } from "../src/index"
+import { createRouter } from "../src/router"
+import { createMemoryHistory } from "../src/history"
+import { withFrame } from "../src/context"
+import { isActivePath } from "../src/components"
 
 // Route table with literal paths — the shape `defineRoutes` preserves.
-// NOTE: TS checks component arrow params against the RouteRecord constraint
-// (permissive RouteParams) — literal param extraction requires an explicit
-// record generic (see `typedRecord` below).
 const routes = defineRoutes([
   { path: "/", component: () => document.createTextNode("home") },
   { path: "/about", component: () => document.createTextNode("about") },
@@ -38,71 +39,142 @@ const typedRecord: RouteRecord<"/users/:id/settings/:tab"> = {
 }
 
 describe("typed route paths", () => {
-  it("defineRoutes returns the routes unchanged", () => {
-    expect(routes.length).toBe(3)
-    expect(routes[1].path).toBe("/about")
+  it("defineRoutes preserves the declared route table at runtime (order + paths)", () => {
+    expect(routes.map(r => r.path)).toEqual(["/", "/about", "/users/:id"])
+    expect(routes[2]!.children?.map(r => r.path)).toEqual(["profile", "settings/:tab"])
   })
 
   it("RoutePaths flattens nested children with prefixes", () => {
-    const valid: Paths = "/users/:id/settings/:tab"
-    expect(valid).toBe("/users/:id/settings/:tab")
+    // The compile-time assignment is the assertion. The same flattened pattern
+    // is then resolved against a live router to prove type and runtime agree.
+    const target: Paths = "/users/:id/settings/:tab"
+    const router = createRouter({
+      history: createMemoryHistory("/users/42/settings/billing"),
+      routes: [...routes],
+    })
+    expect(router.matched.get().map(m => m.route.path)).toEqual(["/users/:id", "settings/:tab"])
+    // The flattened union member ends in the child route's own path.
+    expect(target.endsWith(router.currentRoute.get()?.path ?? "")).toBe(true)
+    router.dispose()
   })
 
-  it("PathParams extracts param names from a pattern", () => {
+  it("PathParams extracts param names from a pattern and matches a real navigation", async () => {
     const params: PathParams<"/users/:id/settings/:tab"> = { id: "42", tab: "profile" }
-    expect(params.id).toBe("42")
-    expect(params.tab).toBe("profile")
+    const router = createRouter({
+      history: createMemoryHistory("/"),
+      routes: [...routes],
+    })
+    await router.ready
+    await router.navigate(`/users/${params.id}/settings/${params.tab}`)
+    expect(router.params.get()).toEqual({ id: "42", tab: "profile" })
+    expect(router.currentRoute.get()?.path).toBe("settings/:tab")
+    router.dispose()
   })
 
-  it("NavPath degrades to string without module augmentation", () => {
+  it("NavPath degrades to string without module augmentation and still navigates", async () => {
     const target: NavPath = "/anything/at/all"
-    expect(target).toBe("/anything/at/all")
+    const router = createRouter({
+      history: createMemoryHistory("/"),
+      routes: [{ path: "*", component: () => document.createTextNode("404") }],
+    })
+    await router.ready
+    await router.navigate(target)
+    expect(router.location.get().path).toBe("/anything/at/all")
+    expect(router.currentRoute.get()?.path).toBe("*")
+    router.dispose()
   })
 
-  it("re-exports useIsActive and useMatch from the barrel", () => {
-    expect(typeof useIsActive).toBe("function")
-    expect(typeof useMatch).toBe("function")
+  it("barrel exports useIsActive/useMatch and they observe a live router", () => {
+    const router = createRouter({
+      history: createMemoryHistory("/users/42"),
+      routes: [...routes],
+    })
+    const active = withFrame({ router, depth: 0 }, () => useIsActive("/users"))
+    const match = withFrame({ router, depth: 0 }, () => useMatch("/users/:id"))
+    expect(active.get()).toBe(true)
+    expect(match.get()).toEqual({ id: "42" })
+    router.dispose()
   })
 
-  it("PathParams strips the optional marker from `:id?`", () => {
+  it("PathParams strips the optional marker from `:id?` and the route accepts both forms", async () => {
+    // `{ id: "42" }` type-checks while `{ "id?": ... }` does not (see guard
+    // below); at runtime the optional segment can be present or omitted.
     const params: PathParams<"/users/:id?"> = { id: "42" }
-    expect(params.id).toBe("42")
-    expect("id?" in params).toBe(false)
+    const router = createRouter({
+      history: createMemoryHistory("/users/42"),
+      routes: [{ path: "/users/:id?", component: () => document.createTextNode("u") }],
+    })
+    await router.ready
+    expect(router.params.get()).toEqual({ id: params.id })
+    await router.navigate("/users")
+    expect(router.location.get().path).toBe("/users")
+    expect(router.params.get()).toEqual({})
+    router.dispose()
   })
 
-  it("RoutePaths joins a root route with its children without a double slash", () => {
-    const routes = defineRoutes([
+  it("RoutePaths joins a root route with its children without a double slash", async () => {
+    const rootRoutes = defineRoutes([
       {
         path: "/",
         component: () => document.createTextNode("layout"),
         children: [{ path: "users", component: () => document.createTextNode("users") }],
       },
     ] as const)
-    type RootPaths = RoutePaths<typeof routes>
+    type RootPaths = RoutePaths<typeof rootRoutes>
     const users: RootPaths = "/users"
+    const router = createRouter({
+      history: createMemoryHistory("/users"),
+      routes: [...rootRoutes],
+    })
+    expect(router.matched.get().map(m => m.route.path)).toEqual(["/", "users"])
     expect(users).toBe("/users")
+    router.dispose()
   })
 
-  it("ResolveNavPath accepts instantiated paths for param routes", () => {
-    type Target = ResolveNavPath<"/users/:id" | "/about">
+  it("ResolveNavPath accepts instantiated paths, query/hash suffixes and optional segments", async () => {
+    type Target = ResolveNavPath<"/users/:id" | "/u/:id?">
     const pattern: Target = "/users/:id"
     const instance: Target = "/users/42"
-    const plain: Target = "/about"
-    expect([pattern, instance, plain]).toEqual(["/users/:id", "/users/42", "/about"])
-  })
-
-  it("ResolveNavPath accepts query/hash suffixes and optional segments", () => {
-    type Target = ResolveNavPath<"/users/:id" | "/u/:id?">
     const withQuery: Target = "/users/42?tab=x"
     const withHash: Target = "/users/42#top"
     const omitted: Target = "/u"
     const present: Target = "/u/9"
-    expect([withQuery, withHash, omitted, present]).toEqual([
-      "/users/42?tab=x",
-      "/users/42#top",
-      "/u",
-      "/u/9",
-    ])
+
+    const router = createRouter({
+      history: createMemoryHistory("/users/42"),
+      routes: [
+        { path: "/users/:id", component: () => document.createTextNode("user") },
+        { path: "/u/:id?", component: () => document.createTextNode("opt") },
+      ],
+    })
+    // Real navigation accepts each concrete target and resolves the right chain.
+    await router.navigate(instance as NavPath)
+    expect(router.currentRoute.get()?.path).toBe("/users/:id")
+    await router.navigate(withQuery as NavPath)
+    expect(router.query.get().tab).toBe("x")
+    await router.navigate(withHash as NavPath)
+    expect(router.location.get().hash).toBe("top")
+    await router.navigate(omitted as NavPath)
+    expect(router.currentRoute.get()?.path).toBe("/u/:id?")
+    expect(router.params.get()).toEqual({})
+    await router.navigate(present as NavPath)
+    expect(router.params.get()).toEqual({ id: "9" })
+    // The pattern literal itself resolves as the dynamic-route identity.
+    await router.navigate(pattern as NavPath)
+    expect(router.currentRoute.get()?.path).toBe("/users/:id")
+    router.dispose()
+  })
+
+  it("isActivePath matches segments, not string prefixes", () => {
+    // The typed `to="/users"` link must not light up on "/users-archive" or
+    // "/usersettings": a user-visible bug class, not just a helper detail.
+    expect(isActivePath("/users/42", "/users", false)).toBe(true)
+    expect(isActivePath("/users", "/users", false)).toBe(true)
+    expect(isActivePath("/users-archive", "/users", false)).toBe(false)
+    expect(isActivePath("/usersettings", "/users", false)).toBe(false)
+    expect(isActivePath("/users/archive", "/users", true)).toBe(false)
+    expect(isActivePath("/", "/", false)).toBe(true)
+    expect(isActivePath("/anything", "/", false)).toBe(true)
   })
 })
 

@@ -1,9 +1,10 @@
 /** @jsxImportSource @kikojs/dom */
 import { describe, it, expect, beforeAll, afterAll } from "bun:test"
 import { jsx, Style } from "../src/jsx-runtime"
-import { Show, For, Suspend, NoSSR } from "../src/flow"
+import { Show, For, Suspend, NoSSR, ErrorBoundary } from "../src/flow"
 import { renderToStream } from "../src/ssr-stream"
 import { renderToFragment } from "../src/ssr"
+import { SSRElement } from "../src/ssr-engine"
 import { setSSRRuntime } from "../src/ssr-mode"
 import { ssrRuntime } from "../src/ssr"
 import { createSignal } from "../src/signal"
@@ -16,11 +17,12 @@ beforeAll(async () => {
 afterAll(() => {
   setSSRRuntime(null)
 })
-/** 收集 ReadableStream 的所有块 */
+
+/** Collect all chunks of a ReadableStream. */
 async function streamToChunks(stream: ReadableStream<string>): Promise<string[]> {
   const chunks: string[] = []
   const reader = stream.getReader()
-  while (true) {
+  for (;;) {
     const { done, value } = await reader.read()
     if (done) break
     chunks.push(value)
@@ -28,67 +30,105 @@ async function streamToChunks(stream: ReadableStream<string>): Promise<string[]>
   return chunks
 }
 
-/** 等待指定毫秒（测试用） */
-const wait = (ms: number) => new Promise(r => setTimeout(r, ms))
+async function streamToString(stream: ReadableStream<string>): Promise<string> {
+  return (await streamToChunks(stream)).join("")
+}
+
+/** Deferred used to hold an async boundary open deterministically. */
+function deferred<T>(): PromiseWithResolvers<T> {
+  return Promise.withResolvers<T>()
+}
+
+/**
+ * Read one chunk that MUST already be buffered: the synchronous skeleton is
+ * enqueued while `renderToStream()` is being constructed (its `start` runs
+ * synchronously until the first await). The guard timeout turns a regression
+ * that awaits async content before flushing the skeleton into a clear failure
+ * instead of a hanging test; no assertion depends on timing.
+ */
+async function readBuffered(
+  reader: ReadableStreamDefaultReader<string>,
+  label: string,
+): Promise<{ done: boolean; value?: string }> {
+  return Promise.race([
+    reader.read(),
+    new Promise<never>((_, reject) =>
+      setTimeout(
+        () => reject(new Error(`expected ${label} to be buffered before async content resolved`)),
+        1000,
+      ),
+    ),
+  ])
+}
 
 describe("renderToStream — 同步内容", () => {
-  it("流式输出与 renderToFragment 一致（基础元素）", async () => {
-    const stream = renderToStream(() =>
+  it("streams the same HTML as renderToFragment for a basic tree", async () => {
+    const tree = () =>
       jsx("div", {
         className: "app",
         children: [jsx("h1", { children: "Hello" }), jsx("p", { children: "world" })],
-      }),
-    )
-    const chunks = await streamToChunks(stream)
-    const html = chunks.join("")
-    const expected = await renderToFragment(() =>
-      jsx("div", {
-        className: "app",
-        children: [jsx("h1", { children: "Hello" }), jsx("p", { children: "world" })],
-      }),
-    )
-    expect(html).toBe(expected)
+      })
+    const html = await streamToString(renderToStream(tree))
+    expect(html).toBe(await renderToFragment(tree))
+    expect(html).toBe('<div class="app"><h1>Hello</h1><p>world</p></div>')
   })
 
-  it("转义文本与属性", async () => {
-    const stream = renderToStream(() => jsx("div", { title: 'a"b', children: "1 < 2 & 3 > 1" }))
-    const html = (await streamToChunks(stream)).join("")
-    expect(html).toBe('<div title="a&quot;b">1 &lt; 2 &amp; 3 &gt; 1</div>')
-  })
-
-  it("渲染信号子节点（带水合标记）", async () => {
-    const count = createSignal(42)
-    const stream = renderToStream(() => jsx("span", { children: count }))
-    const html = (await streamToChunks(stream)).join("")
-    expect(html).toBe("<span><!---->42</span>")
-  })
-
-  it("渲染 Show / For 控制流", async () => {
-    const items = createSignal([1, 2, 3])
-    const stream = renderToStream(() =>
-      jsx("div", {
-        children: [
-          jsx(Show, { when: true, children: jsx("p", { children: "visible" }) }),
-          jsx("ul", {
-            children: jsx(For, {
-              each: items,
-              children: (item: number) => jsx("li", { children: String(item) }),
-            }),
-          }),
-        ],
-      }),
+  it("escapes text and attributes in streamed markup (XSS)", async () => {
+    const html = await streamToString(
+      renderToStream(() =>
+        jsx("div", { title: `" onmouseover="alert(1)`, children: `<img src=x onerror=alert(1)>` }),
+      ),
     )
-    const html = (await streamToChunks(stream)).join("")
     expect(html).toBe(
-      "<div><!--show--><p>visible</p><ul><!--for--><li>1</li><li>2</li><li>3</li></ul></div>",
+      '<div title="&quot; onmouseover=&quot;alert(1)">&lt;img src=x onerror=alert(1)&gt;</div>',
+    )
+    // Parse it: exactly one element, one attribute, no injected image.
+    const host = document.createElement("div")
+    host.innerHTML = html
+    expect(host.querySelectorAll("*").length).toBe(1)
+    expect([...host.firstElementChild!.attributes].map(a => a.name)).toEqual(["title"])
+  })
+
+  it("renders signal children with hydration markers plus Show / For control flow", async () => {
+    const count = createSignal(42)
+    const items = createSignal([1, 2, 3])
+    const html = await streamToString(
+      renderToStream(() =>
+        jsx("div", {
+          children: [
+            jsx("span", { children: count }),
+            jsx(Show, { when: true, children: jsx("p", { children: "visible" }) }),
+            jsx("ul", {
+              children: jsx(For, {
+                each: items,
+                children: (item: number) => jsx("li", { children: String(item) }),
+              }),
+            }),
+          ],
+        }),
+      ),
+    )
+    expect(html).toBe(
+      "<div><span><!---->42</span><!--show--><p>visible</p>" +
+        "<ul><!--for--><li>1</li><li>2</li><li>3</li></ul></div>",
     )
   })
 
-  it("passes nonce to <style> in streaming SSR", async () => {
-    const stream = renderToStream(() =>
-      Style({ global: true, nonce: "stream-nonce", children: ".a { color: red }" }),
+  it("renders void elements without a closing tag", async () => {
+    const html = await streamToString(
+      renderToStream(() =>
+        jsx("div", { children: [jsx("input", { disabled: true }), jsx("br", {})] }),
+      ),
     )
-    const html = (await streamToChunks(stream)).join("")
+    expect(html).toBe("<div><input disabled><br></div>")
+  })
+
+  it("passes nonce to a global <style> in streaming SSR", async () => {
+    const html = await streamToString(
+      renderToStream(() =>
+        Style({ global: true, nonce: "stream-nonce", children: ".a { color: red }" }),
+      ),
+    )
     expect(html).toBe(`<style nonce="stream-nonce">.a { color: red }</style>`)
   })
 
@@ -102,154 +142,265 @@ describe("renderToStream — 同步内容", () => {
       order.push("parent")
       return jsx("button", { children: props.children })
     }
-    const stream = renderToStream(() =>
-      jsx("div", {
-        children: [
-          jsx(Parent, { children: jsx(Child, null) }),
-          jsx(Show, {
-            when: false,
-            fallback: "off",
-            children: jsx(Child, null),
-          }),
-        ],
-      }),
+    const html = await streamToString(
+      renderToStream(() =>
+        jsx("div", {
+          children: [
+            jsx(Parent, { children: jsx(Child, null) }),
+            jsx(Show, {
+              when: false,
+              fallback: "off",
+              children: jsx(Child, null),
+            }),
+          ],
+        }),
+      ),
     )
-    const html = (await streamToChunks(stream)).join("")
     expect(html).toBe("<div><button><span>c</span></button><!--show-->off</div>")
     // Show 的未取分支不求值：只有父与第一个子组件
     expect(order).toEqual(["parent", "child"])
   })
 
-  it("omits scoped <Style> in streaming (no global leak) and warns", async () => {
-    const warns: string[] = []
+  it("ErrorBoundary renders its fallback when children throw", async () => {
+    const Boom = (): Node => {
+      throw new Error("boom")
+    }
+    const html = await streamToString(
+      renderToStream(() => ErrorBoundary({ fallback: "fallback", children: () => jsx(Boom, {}) })),
+    )
+    expect(html).toBe("<!--error-boundary-->fallback")
+  })
+})
+
+describe("renderToStream — RAW TEXT 元素", () => {
+  it("renders script content verbatim with a closing-tag guard (sync)", async () => {
+    const html = await streamToString(
+      renderToStream(() =>
+        jsx("script", {
+          children: "const x = 1 < 2; if (a) {</script><img src=x onerror=alert(1)>}",
+        }),
+      ),
+    )
+    // `<` is NOT escaped (script is raw text), but `</script` is neutralized
+    // so the injected closing tag stays inside the script's text.
+    expect(html).toBe(
+      "<script>const x = 1 < 2; if (a) {<\\/script><img src=x onerror=alert(1)>}</script>",
+    )
+    expect(html).not.toMatch(/<\/script><img/)
+    // Parsing proves there is no live `img` element.
+    const host = document.createElement("div")
+    host.innerHTML = html
+    expect(host.querySelector("img")).toBeNull()
+    expect(host.querySelector("script")!.textContent).toContain("onerror=alert")
+  })
+
+  it("awaits a promise in raw-text content and still guards its closing tag", async () => {
+    const gate = deferred<string>()
+    const stream = renderToStream(() =>
+      jsx("script", { type: "application/ld+json", children: gate.promise }),
+    )
+    const drained = streamToString(stream)
+    // Resolve with a closing-tag injection attempt; the whole element is an
+    // async chunk (raw-text serialization awaits its content), and the closing
+    // tag inside the resolved value is neutralized.
+    gate.resolve('{"x":"</script><img src=x onerror=alert(1)>"}')
+    const html = await drained
+    expect(html).toBe(
+      '<script type="application/ld+json">{"x":"<\\/script><img src=x onerror=alert(1)>"}</script>',
+    )
+    expect(html).not.toMatch(/<\/script><img/)
+    const host = document.createElement("div")
+    host.innerHTML = html
+    expect(host.querySelector("img")).toBeNull()
+  })
+
+  it("handles an array mixing sync and promise raw-text children", async () => {
+    const gate = deferred<string>()
+    const stream = renderToStream(() =>
+      jsx("script", { children: ["var a = 1;", gate.promise, "var b = 2;"] }),
+    )
+    const chunksPromise = streamToChunks(stream)
+    gate.resolve("</SCRIPT>")
+    expect((await chunksPromise).join("")).toBe("<script>var a = 1;<\\/script>var b = 2;</script>")
+  })
+})
+
+describe("renderToStream — scoped <Style>", () => {
+  it("omits scoped <Style>, warns once, does not leak css, and keeps an empty <style> with nonce", async () => {
+    const warnings: string[] = []
     const orig = console.warn
-    console.warn = (m: unknown) => warns.push(String(m))
+    console.warn = (m: unknown) => warnings.push(String(m))
     let html = ""
     try {
-      const stream = renderToStream(() =>
-        jsx("div", {
-          children: [
-            Style({ children: ".card { color: red }" }),
-            jsx("div", { class: "card", children: "x" }),
-          ],
-        }),
+      html = await streamToString(
+        renderToStream(() =>
+          jsx("div", {
+            children: [
+              Style({ nonce: "stream-nonce", children: ".card { color: red }" }),
+              jsx("div", { class: "card", children: "x" }),
+            ],
+          }),
+        ),
       )
-      html = (await streamToChunks(stream)).join("")
     } finally {
       console.warn = orig
     }
-    // 修复前：scoped css 静默降级为全局 → <style>.card…</style> 泄漏整页
-    expect(html).toContain("<style></style>")
+    // The structure matches renderToFragment (an empty <style> node keeps the
+    // hydration alignment), but the scoped css was dropped rather than leaked
+    // globally.
+    expect(html).toBe('<div><style nonce="stream-nonce"></style><div class="card">x</div></div>')
     expect(html).not.toContain(".card { color: red }")
     expect(html).not.toMatch(/data-kiko-v\d/)
-    expect(warns).toHaveLength(1)
-    expect(warns[0]).toContain("omitted (no effect)")
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toContain("omitted (no effect)")
+  })
+
+  it("does not emit a scope attribute when a scoped <Style> is at the stream root", async () => {
+    const warnings: string[] = []
+    const orig = console.warn
+    console.warn = (m: unknown) => warnings.push(String(m))
+    let html = ""
+    try {
+      html = await streamToString(renderToStream(() => Style({ children: ".a { color: red }" })))
+    } finally {
+      console.warn = orig
+    }
+    expect(html).toBe("<style></style>")
+    expect(warnings.some(w => w.includes("omitted (no effect)"))).toBe(true)
+  })
+
+  it("drops structured scope attributes carried by an SSRElement in streaming output", async () => {
+    // Even if an external value carries scope metadata (internal API), the
+    // streaming walker has no opening-tag retro-rewriting, so it must ignore
+    // the marker chunk rather than emit a dangling/fake attribute.
+    const html = await streamToString(
+      renderToStream(() =>
+        jsx("div", {
+          children: new SSRElement("<style>[data-kiko-v9] .a{}</style>", ["data-kiko-v9"]),
+        }),
+      ),
+    )
+    expect(html).toBe("<div><style>[data-kiko-v9] .a{}</style></div>")
+    expect(html).not.toMatch(/<div data-kiko-v/)
+  })
+
+  it("emits nothing for null/false children (empty chunks)", async () => {
+    const html = await streamToString(
+      renderToStream(() =>
+        jsx("div", { children: [null, false, true, jsx("b", { children: "x" }), undefined] }),
+      ),
+    )
+    expect(html).toBe("<div><b>x</b></div>")
+    expect(await streamToString(renderToStream(() => jsx("div", { children: null })))).toBe(
+      "<div></div>",
+    )
   })
 })
 
 describe("renderToStream — 异步 Suspend", () => {
-  it("输出同步骨架 + suspend 标记 + 异步内容", async () => {
-    const asyncContent = wait(20).then(() => jsx("p", { children: "loaded" }))
+  it("flushes the synchronous skeleton (header + fallback) before async content resolves", async () => {
+    const gate = deferred<Node>()
     const stream = renderToStream(() =>
       jsx("div", {
         children: [
           jsx("h1", { children: "Sync Header" }),
           jsx(Suspend, {
             fallback: jsx("p", { children: "loading" }),
-            children: asyncContent,
+            children: gate.promise,
           }),
         ],
       }),
     )
+    const reader = stream.getReader()
+    let skeleton = ""
+    // Read until the whole synchronous skeleton is flushed — all of this must
+    // be buffered before the promise settles.
+    while (!skeleton.includes("<!--/suspend--></div>")) {
+      const chunk = await readBuffered(reader, "suspense fallback skeleton")
+      if (chunk.done) break
+      skeleton += chunk.value
+    }
+    expect(skeleton).toContain("<div><h1>Sync Header</h1><!--suspend--><!--suspend-fallback:")
+    expect(skeleton).toContain("<p>loading</p><!--/suspend-fallback--><!--/suspend--></div>")
+    expect(skeleton).not.toContain("<p>loaded</p>")
 
-    const chunks = await streamToChunks(stream)
-    const html = chunks.join("")
-    // 同步头部 + fallback 区段（骨架先 flush），迟到内容以模板 + 替换脚本追加，
-    // 流末尾由脚本原位替换 fallback。
-    expect(html).toContain("<div><h1>Sync Header</h1><!--suspend--><!--suspend-fallback:")
-    expect(html).toContain("<p>loading</p><!--/suspend-fallback--><!--/suspend--></div>")
-    expect(html).toContain("<template data-kiko-suspend=")
-    expect(html).toContain("> <p>loaded</p></template>".replace("> ", ">"))
-    expect(html).toContain("<script")
+    // Late content arrives as a <template> plus its replacement <script>.
+    gate.resolve(jsx("p", { children: "loaded" }))
+    let rest = ""
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      rest += value
+    }
+    expect(rest).toContain("<template data-kiko-suspend=")
+    expect(rest).toContain("<p>loaded</p></template>")
+    expect(rest).toContain("data-kiko-suspend-apply")
   })
-  it("同步内容在异步 resolve 前已 flush（TTFB 优势）", async () => {
-    const asyncContent = wait(30).then(() => jsx("p", { children: "loaded" }))
+
+  it("does not block synchronous content after an async boundary", async () => {
+    const gate = deferred<Node>()
     const stream = renderToStream(() =>
       jsx("div", {
         children: [
-          jsx("h1", { children: "Sync" }),
-          jsx(Suspend, {
-            fallback: jsx("p", { children: "loading" }),
-            children: asyncContent,
-          }),
+          jsx(Suspend, { fallback: "wait", children: gate.promise }),
+          jsx("footer", { children: "after" }),
         ],
       }),
     )
-
     const reader = stream.getReader()
-    // 同步内容应在异步 resolve 前已到达（wait(30) 期间）
-    const syncParts: string[] = []
-    const deadline = Date.now() + 10
-    while (Date.now() < deadline) {
-      const { done, value } = await reader.read()
-      if (done) break
-      syncParts.push(value)
-      // 收到 fallback 内容，说明同步骨架（含 Suspense 骨架）已完整输出
-      if (syncParts.join("").includes("<p>loading</p>")) break
+    let first = ""
+    while (!first.includes("<footer>after</footer>")) {
+      const chunk = await readBuffered(reader, "footer after async boundary")
+      if (chunk.done) break
+      first += chunk.value
     }
-    expect(syncParts.join("")).toContain("<div><h1>Sync</h1><!--suspend--><!--suspend-fallback:")
-    expect(syncParts.join("")).toContain("<p>loading</p>")
-
-    // 等待剩余内容（异步 resolve 后）
-    const rest: string[] = []
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      rest.push(value)
-    }
-    expect(rest.join("")).toContain("<!--/suspend-fallback--><!--/suspend--></div>")
-    expect(rest.join("")).toContain("<template data-kiko-suspend=")
-    expect(rest.join("")).toContain("<p>loaded</p></template>")
+    expect(first).toContain("wait<!--/suspend-fallback-->")
+    expect(first).toContain("<footer>after</footer>")
+    expect(first).not.toContain("<p>late</p>")
+    gate.resolve(jsx("p", { children: "late" }))
+    await reader.cancel()
   })
-})
 
-describe("renderToStream — 异步 Suspend reject", () => {
-  it("reject 时上报错误并渲染 fallback，流正常完成（不整流出错）", async () => {
+  it("renders fallback and reports the error when a promise rejects (stream still closes cleanly)", async () => {
     const reported: unknown[] = []
     const original = globalThis.reportError
     // @ts-ignore
     globalThis.reportError = (e: unknown) => reported.push(e)
     try {
-      const stream = renderToStream(() =>
-        jsx(Suspend, {
-          fallback: jsx("p", { children: "load failed" }),
-          children: Promise.reject(new Error("boom")),
-        }),
+      const html = await streamToString(
+        renderToStream(() =>
+          jsx(Suspend, {
+            fallback: jsx("p", { children: "load failed" }),
+            children: Promise.reject(new Error("boom")),
+          }),
+        ),
       )
-      const html = (await streamToChunks(stream)).join("")
       expect(html).toContain("<!--suspend--><!--suspend-fallback:")
       expect(html).toContain("<p>load failed</p><!--/suspend-fallback--><!--/suspend-->")
+      // The late template replaces the fallback with the fallback markup again.
       expect(html).toContain("<template data-kiko-suspend=")
       expect(html).toContain("<p>load failed</p></template>")
       expect(reported).toHaveLength(1)
+      expect((reported[0] as Error).message).toBe("boom")
     } finally {
       // @ts-ignore
       globalThis.reportError = original
     }
   })
 
-  it("数组 children 任一 reject 同样渲染 fallback", async () => {
+  it("renders fallback when any promise in an array rejects", async () => {
     const original = globalThis.reportError
     // @ts-ignore
     globalThis.reportError = () => {}
     try {
-      const stream = renderToStream(() =>
-        jsx(Suspend, {
-          fallback: "load failed",
-          children: [Promise.resolve("fine"), Promise.reject(new Error("boom"))],
-        }),
+      const html = await streamToString(
+        renderToStream(() =>
+          jsx(Suspend, {
+            fallback: "load failed",
+            children: [Promise.resolve("fine"), Promise.reject(new Error("boom"))],
+          }),
+        ),
       )
-      const html = (await streamToChunks(stream)).join("")
       expect(html).toContain("<!--suspend--><!--suspend-fallback:")
       expect(html).toContain("load failed<!--/suspend-fallback--><!--/suspend-->")
       expect(html).toContain("<template data-kiko-suspend=")
@@ -258,18 +409,134 @@ describe("renderToStream — 异步 Suspend reject", () => {
       globalThis.reportError = original
     }
   })
+
+  it("keeps the header and footer buffered while a nested inner Suspense resolves", async () => {
+    // Two Suspense boundaries resolve in reverse creation order; each gets its
+    // own template + id, so each replace script targets its own fallback.
+    const inner = deferred<Node>()
+    const stream = renderToStream(() =>
+      jsx("div", {
+        children: [
+          jsx(Suspend, { fallback: jsx("i", { children: "first-fb" }), children: inner.promise }),
+          jsx("footer", { children: "tail" }),
+        ],
+      }),
+    )
+    const reader = stream.getReader()
+    let skeleton = ""
+    while (!skeleton.includes("<footer>tail</footer>")) {
+      const chunk = await readBuffered(reader, "footer after first suspense")
+      if (chunk.done) break
+      skeleton += chunk.value
+    }
+    expect(skeleton).toContain("<i>first-fb</i>")
+    inner.resolve(jsx("b", { children: "first" }))
+    let rest = ""
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      rest += value
+    }
+    expect(rest).toContain("<template data-kiko-suspend=")
+    expect(rest).toContain("<b>first</b></template>")
+    expect((rest.match(/data-kiko-suspend="/g) ?? []).length).toBe(1)
+  })
+
+  it("nested Suspense inside late content: the outer template preserves the inner boundary markers", async () => {
+    const innerGate = deferred<Node>()
+    const outerGate = deferred<Node>()
+    const stream = renderToStream(() =>
+      jsx("div", {
+        children: jsx(Suspend, {
+          fallback: jsx("i", { children: "outer-fb" }),
+          children: outerGate.promise.then(() =>
+            jsx("div", {
+              children: jsx(Suspend, {
+                fallback: jsx("i", { children: "inner-fb" }),
+                children: innerGate.promise,
+              }),
+            }),
+          ),
+        }),
+      }),
+    )
+    innerGate.resolve(jsx("span", { children: "inner" }))
+    outerGate.resolve(jsx("div", { children: "placeholder" }))
+    const html = await streamToString(stream)
+    // First paint only shows the outer fallback.
+    expect(html).toContain("<i>outer-fb</i>")
+    // The outer late template inlines the inner final content and keeps the
+    // inner `<!--suspend-->...<!--/suspend-->` alignment markers.
+    expect(html).toMatch(
+      /<template data-kiko-suspend="\d+"><div><!--suspend--><span>inner<\/span><!--\/suspend--><\/div><\/template>/,
+    )
+    // Inner fallback never reaches the first paint.
+    expect(html).not.toContain("inner-fb</i>")
+  })
+
+  it("late content may contain nested promises and empty values without emitting stray markup", async () => {
+    const html = await streamToString(
+      renderToStream(() =>
+        jsx("div", {
+          children: jsx(Suspend, {
+            fallback: "fb",
+            children: Promise.resolve([
+              null,
+              false,
+              Promise.resolve(jsx("b", { children: "async-late" })),
+            ]),
+          }),
+        }),
+      ),
+    )
+    expect(html).toContain("<template data-kiko-suspend=")
+    expect(html).toContain("<b>async-late</b></template>")
+    // Two null/false items produce no elements in the template (the replace
+    // script legitimately mentions `null`, so inspect the template content).
+    const template = /<template data-kiko-suspend="\d+">([\s\S]*?)<\/template>/.exec(html)
+    expect(template?.[1]).toBe("<b>async-late</b>")
+  })
+
+  it("resolving late content to nothing yields an empty template", async () => {
+    const html = await streamToString(
+      renderToStream(() =>
+        jsx("div", {
+          children: jsx(Suspend, { fallback: "fb", children: Promise.resolve(null) }),
+        }),
+      ),
+    )
+    expect(html).toContain("<template data-kiko-suspend=")
+    expect(html).toContain("></template>")
+    expect(html).toContain("<!--suspend-fallback:")
+  })
+
+  it("drops a scope marker carried by an SSRElement in late Suspense content", async () => {
+    const html = await streamToString(
+      renderToStream(() =>
+        jsx("div", {
+          children: jsx(Suspend, {
+            fallback: "fb",
+            children: Promise.resolve(new SSRElement("<b>x</b>", ["data-kiko-v9"])),
+          }),
+        }),
+      ),
+    )
+    expect(html).toContain("<template data-kiko-suspend=")
+    expect(html).toContain("<b>x</b></template>")
+    expect(html).not.toContain("data-kiko-v9")
+  })
 })
 
-describe("renderToStream — abort", () => {
-  it("abort 后流以 reason 报错，未决内容不再输出", async () => {
+describe("renderToStream — abort / cancel / error", () => {
+  it("abort while suspended errors the stream with the abort reason and emits no late content", async () => {
     const ac = new AbortController()
-    const late = wait(300).then(() => jsx("p", { children: "late" }))
+    const gate = deferred<Node>()
     const stream = renderToStream(
       () =>
         jsx("div", {
           children: jsx(Suspend, {
             fallback: jsx("p", { children: "..." }),
-            children: late,
+            children: gate.promise,
           }),
         }),
       { signal: ac.signal },
@@ -283,226 +550,215 @@ describe("renderToStream — abort", () => {
         chunks.push(value)
       }
     })()
-    await wait(20) // 骨架已 flush，Suspend 仍在等待
+    // Wait for the skeleton (fallback) to be flushed, then abort before the
+    // promise resolves.
+    await Promise.resolve()
+    await Promise.resolve()
     ac.abort(new Error("client gone"))
     await expect(drained).rejects.toThrow("client gone")
     const html = chunks.join("")
     expect(html).toContain("<!--suspend-->")
     expect(html).not.toContain("late")
+    gate.resolve(jsx("p", { children: "late" }))
+    await Promise.resolve()
   })
 
-  it("signal 已 abort 时立即报错，不执行渲染", async () => {
+  it("aborts with the default reason when no reason is supplied", async () => {
+    const ac = new AbortController()
+    const gate = deferred<Node>()
+    const stream = renderToStream(() => jsx("div", { children: gate.promise }), {
+      signal: ac.signal,
+    })
+    const reader = stream.getReader()
+    expect((await readBuffered(reader, "div opening tag")).value).toBe("<div>")
+    ac.abort()
+    // No explicit reason: the DOM's default AbortError is used, not a silent
+    // truncation.
+    await expect(reader.read()).rejects.toMatchObject({ name: "AbortError" })
+    gate.resolve(jsx("p", { children: "x" }))
+  })
+
+  it("a pre-aborted signal errors immediately without running the component", async () => {
     const ac = new AbortController()
     ac.abort(new Error("pre-aborted"))
-    const stream = renderToStream(() => jsx("p", { children: "never" }), { signal: ac.signal })
-    const reader = stream.getReader()
-    await expect(reader.read()).rejects.toThrow("pre-aborted")
-  })
-
-  it("未 abort 时带 signal 也正常完成", async () => {
-    const ac = new AbortController()
-    const stream = renderToStream(() => jsx("p", { children: "ok" }), { signal: ac.signal })
-    expect((await streamToChunks(stream)).join("")).toBe("<p>ok</p>")
-  })
-
-  it("abort 后运行时槽已恢复，同进程可继续串行渲染", async () => {
-    const ac = new AbortController()
+    let ran = false
     const stream = renderToStream(
-      () =>
-        jsx("div", {
-          children: jsx(Suspend, {
-            fallback: jsx("p", { children: "..." }),
-            children: wait(300).then(() => jsx("p", { children: "late" })),
-          }),
-        }),
+      () => {
+        ran = true
+        return jsx("p", { children: "never" })
+      },
       { signal: ac.signal },
     )
+    await expect(stream.getReader().read()).rejects.toThrow("pre-aborted")
+    expect(ran).toBe(false)
+  })
+
+  it("completes normally when the signal never aborts; aborting after close is harmless", async () => {
+    const ac = new AbortController()
+    const stream = renderToStream(() => jsx("p", { children: "ok" }), { signal: ac.signal })
+    expect(await streamToString(stream)).toBe("<p>ok</p>")
+    // The listener must have been removed — aborting a closed stream is a no-op.
+    ac.abort(new Error("too late"))
+    await Promise.resolve()
+  })
+
+  it("aborting a parked async leaf (non-Suspend) rejects with the reason", async () => {
+    const ac = new AbortController()
+    const gate = deferred<string>()
+    const stream = renderToStream(() => jsx("div", { children: gate.promise }), {
+      signal: ac.signal,
+    })
     const reader = stream.getReader()
-    await reader.read() // 骨架已 flush
-    ac.abort(new Error("client gone"))
-    await reader.read().catch(() => {}) // 确认流已报错
-    // abort 前流式运行时占据槽位；恢复必须先于消费方通知，串行渲染才不被污染
+    expect((await readBuffered(reader, "div opening tag")).value).toBe("<div>")
+    ac.abort(new Error("aborted-async-leaf"))
+    await expect(reader.read()).rejects.toThrow("aborted-async-leaf")
+    gate.resolve("late")
+  })
+
+  it("cancelling the stream while a Suspend is pending stops output without erroring", async () => {
+    const gate = deferred<Node>()
+    const stream = renderToStream(() =>
+      jsx("div", {
+        children: jsx(Suspend, {
+          fallback: jsx("p", { children: "wait" }),
+          children: gate.promise,
+        }),
+      }),
+    )
+    const reader = stream.getReader()
+    let first = ""
+    while (!first.includes("<!--suspend-->")) {
+      const chunk = await readBuffered(reader, "suspense skeleton")
+      if (chunk.done) break
+      first += chunk.value
+    }
+    expect(first).toContain("<!--suspend-->")
+    await reader.cancel("gone")
+    // After cancel the stream is done; the pending content must not be emitted.
+    const after = await reader.read()
+    expect(after.done).toBe(true)
+    gate.resolve(jsx("p", { children: "late" }))
+    await Promise.resolve()
+  })
+
+  it("propagates a synchronous render error to the consumer", async () => {
+    const stream = renderToStream(() => {
+      throw new Error("render boom")
+    })
+    await expect(stream.getReader().read()).rejects.toThrow("render boom")
+  })
+
+  it("propagates a rejected async leaf (outside Suspend) to the consumer", async () => {
+    const stream = renderToStream(() =>
+      jsx("div", { children: Promise.reject(new Error("async boom")) }),
+    )
+    const reader = stream.getReader()
+    // The opening tag may flush first; the rejection surfaces on the next read.
+    const chunks: string[] = []
+    await expect(
+      (async () => {
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          chunks.push(value)
+        }
+      })(),
+    ).rejects.toThrow("async boom")
+    expect(chunks.join("")).toBe("<div>")
+  })
+
+  it("restores the SSR runtime after an error so subsequent renders work", async () => {
+    const bad = renderToStream(() => {
+      throw new Error("boom")
+    })
+    await expect(bad.getReader().read()).rejects.toThrow("boom")
     expect(await renderToFragment(() => jsx("p", { children: "next" }))).toBe("<p>next</p>")
   })
 })
 
 describe("renderToStream — NoSSR 抠洞", () => {
-  it("流式只输出骨架，children 不执行", async () => {
+  it("emits only the skeleton and never executes children", async () => {
     let invoked = false
-    const stream = renderToStream(() =>
-      jsx(NoSSR, {
-        fallback: jsx("p", { children: "骨架屏" }),
-        children: () => {
-          invoked = true
-          return jsx("p", { children: "real" })
-        },
-      }),
+    const html = await streamToString(
+      renderToStream(() =>
+        jsx(NoSSR, {
+          fallback: jsx("p", { children: "骨架屏" }),
+          children: () => {
+            invoked = true
+            return jsx("p", { children: "real" })
+          },
+        }),
+      ),
     )
-    const html = (await streamToChunks(stream)).join("")
     expect(html).toBe("<!--nossr--><p>骨架屏</p>")
     expect(invoked).toBe(false)
   })
 })
 
-describe("renderToStream — 流式 Suspense fallback 协议", () => {
-  it("fallback 立即可见（resolve 前已 flush），迟到内容在流末尾以模板+脚本追加", async () => {
-    const asyncContent = wait(30).then(() => jsx("p", { children: "loaded" }))
-    const stream = renderToStream(() =>
-      jsx("div", {
-        children: jsx(Suspend, {
-          fallback: jsx("p", { children: "loading" }),
-          children: asyncContent,
-        }),
-      }),
-    )
-    const reader = stream.getReader()
-    let syncHtml = ""
-    const deadline = Date.now() + 10
-    while (Date.now() < deadline) {
-      const chunk = await Promise.race([
-        reader.read(),
-        new Promise<{ done: boolean; value?: string }>(resolve =>
-          setTimeout(() => resolve({ done: true }), 5),
-        ),
-      ])
-      if (chunk.value) syncHtml += chunk.value
-      if (syncHtml.includes("<!--/suspend-->")) break
-    }
-    expect(syncHtml).toContain("<!--suspend-->")
-    expect(syncHtml).toContain("<!--suspend-fallback:")
-    expect(syncHtml).toContain("<p>loading</p><!--/suspend-fallback--><!--/suspend-->")
-    expect(syncHtml).not.toContain("<p>loaded</p>")
-
-    let rest = ""
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      rest += value
-    }
-    expect(rest).toContain("<template data-kiko-suspend=")
-    expect(rest).toContain("<p>loaded</p></template>")
-    expect(rest).toContain("data-kiko-suspend-apply")
-  })
-
-  it("异步边界不阻塞后续同步内容", async () => {
-    const late = wait(50).then(() => jsx("p", { children: "late" }))
-    const stream = renderToStream(() =>
-      jsx("div", {
-        children: [
-          jsx(Suspend, { fallback: "wait", children: late }),
-          jsx("footer", { children: "after" }),
-        ],
-      }),
-    )
-    const reader = stream.getReader()
-    let first = ""
-    const deadline = Date.now() + 10
-    while (Date.now() < deadline) {
-      const chunk = await Promise.race([
-        reader.read(),
-        new Promise<{ done: boolean; value?: string }>(resolve =>
-          setTimeout(() => resolve({ done: true }), 5),
-        ),
-      ])
-      if (chunk.value) first += chunk.value
-      if (first.includes("<footer>after</footer>")) break
-    }
-    expect(first).toContain("wait<!--/suspend-fallback-->")
-    expect(first).toContain("<footer>after</footer>")
-    expect(first).not.toContain("<p>late</p>")
-    await reader.cancel()
-  })
-
-  it("嵌套 Suspense：内层先替换、外层完成后整体换入最终内容", async () => {
-    const inner = wait(20).then(() => jsx("span", { children: "inner" }))
-    const outer = wait(40).then(() => jsx("b", { children: "outer" }))
-    const stream = renderToStream(() =>
-      jsx("div", {
-        children: jsx(Suspend, {
-          fallback: jsx("i", { children: "outer-fb" }),
-          children: outer,
-        }),
-      }),
-    )
-    const html = (await streamToChunks(stream)).join("")
-    expect(html).toContain("<i>outer-fb</i>")
-    expect(html).toContain("<b>outer</b></template>")
-    expect((html.match(/data-kiko-suspend="/g) ?? []).length).toBe(1)
-    void inner
-  })
-
-  it("内层 Suspense 位于外层内容里：外层迟到模板保留内层边界标记", async () => {
-    const inner = wait(10).then(() => jsx("span", { children: "inner" }))
-    const outer = wait(40).then(() =>
-      jsx("div", {
-        children: jsx(Suspend, {
-          fallback: jsx("i", { children: "inner-fb" }),
-          children: inner,
-        }),
-      }),
-    )
-    const html = (
-      await streamToChunks(
-        renderToStream(() =>
-          jsx("div", {
-            children: jsx(Suspend, {
-              fallback: jsx("i", { children: "outer-fb" }),
-              children: outer,
-            }),
-          }),
-        ),
-      )
-    ).join("")
-    // 首屏只显示外层 fallback；内层随外层内容一起只在迟到模板里出现
-    expect(html).toContain("<i>outer-fb</i>")
-    expect(html).toContain("<template data-kiko-suspend=")
-    // 外层模板内联内层的最终内容，并保留内层 `<!--suspend-->...<!--/suspend-->` 边界
-    expect(html).toContain(
-      '<template data-kiko-suspend="10"><div><!--suspend--><span>inner</span><!--/suspend--></div></template>',
-    )
-  })
-})
-
-describe("renderToStream — 替换脚本实际执行", () => {
-  it("浏览器执行替换脚本后 fallback 原位换为迟到内容，模板与脚本自删", async () => {
-    const html = await new Promise<string>((resolve, reject) => {
-      const stream = renderToStream(() =>
+describe("renderToStream — replacement script execution", () => {
+  it("replaces the fallback in place, then removes the template and script", async () => {
+    const html = await streamToString(
+      renderToStream(() =>
         jsx("div", {
           children: jsx(Suspend, {
             fallback: jsx("p", { children: "loading" }),
             children: Promise.resolve(jsx("section", { children: "loaded" })),
           }),
         }),
-      )
-      let out = ""
-      ;(async () => {
-        try {
-          const reader = stream.getReader()
-          for (;;) {
-            const { done, value } = await reader.read()
-            if (done) break
-            out += value
-          }
-          resolve(out)
-        } catch (e) {
-          reject(e)
-        }
-      })()
-    })
-    // 只保留脚本末尾（document 解析结果），在 happy-dom 文档中执行替换脚本。
+      ),
+    )
+    // Simulate browser parsing (innerHTML does not execute scripts): the
+    // fallback section, the late <template>, and the apply <script> are all
+    // present in the parsed DOM before the script runs.
     const holder = document.createElement("div")
     holder.innerHTML = html
     const scripts = Array.from(holder.querySelectorAll("script[data-kiko-suspend-apply]"))
     expect(scripts.length).toBe(1)
-    // 把节点放进文档，脚本用 document.currentScript/querySelector 定位；直接 eval 注入。
+    expect(holder.querySelector("template[data-kiko-suspend]")).not.toBeNull()
+    expect(holder.textContent).toContain("loading")
+
     document.body.appendChild(holder)
-    for (const script of scripts) {
-      new Function(script.textContent ?? "")()
+    try {
+      for (const script of scripts) {
+        new Function(script.textContent ?? "")()
+      }
+      expect(holder.textContent).not.toContain("loading")
+      expect(holder.textContent).toContain("loaded")
+      expect(holder.querySelector("template[data-kiko-suspend]")).toBeNull()
+      expect(holder.querySelector("script[data-kiko-suspend-apply]")).toBeNull()
+    } finally {
+      holder.remove()
     }
-    expect(holder.textContent).not.toContain("loading")
-    expect(holder.textContent).toContain("loaded")
-    expect(holder.querySelector("template[data-kiko-suspend]")).toBeNull()
-    expect(holder.querySelector("script[data-kiko-suspend-apply]")).toBeNull()
-    holder.remove()
+  })
+
+  it("the replace script is idempotent when the fallback section is already gone", async () => {
+    const html = await streamToString(
+      renderToStream(() =>
+        jsx("div", {
+          children: jsx(Suspend, {
+            fallback: jsx("p", { children: "loading" }),
+            children: Promise.resolve(jsx("section", { children: "loaded" })),
+          }),
+        }),
+      ),
+    )
+    const holder = document.createElement("div")
+    holder.innerHTML = html
+    // Remove the fallback markers, simulating an outer replacement that
+    // already swapped this region.
+    for (const n of Array.from(holder.childNodes)) {
+      if (n.nodeType === Node.COMMENT_NODE) holder.removeChild(n)
+    }
+    document.body.appendChild(holder)
+    try {
+      const script = holder.querySelector("script[data-kiko-suspend-apply]")!
+      // The script must clean up its own template/script and not throw.
+      expect(() => new Function(script.textContent ?? "")()).not.toThrow()
+      expect(holder.querySelector("template[data-kiko-suspend]")).toBeNull()
+      expect(holder.querySelector("script[data-kiko-suspend-apply]")).toBeNull()
+      expect(holder.textContent).not.toContain("loading")
+    } finally {
+      holder.remove()
+    }
   })
 })

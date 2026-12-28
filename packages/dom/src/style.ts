@@ -149,8 +149,10 @@ function findMatchingBrace(text: string, open: number): number {
     }
     if (quote !== null) {
       if (c === "\\") i += 2
-      else if (c === quote) quote = null
-      else i += 1
+      else if (c === quote) {
+        quote = null
+        i += 1
+      } else i += 1
       continue
     }
     if (c === "/" && next === "*") {

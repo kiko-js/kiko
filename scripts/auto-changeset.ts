@@ -65,7 +65,11 @@ function getSinceRef(): string {
   try {
     return execSync("git describe --tags --abbrev=0").toString().trim()
   } catch {
-    return execSync("git rev-list --max-parents=0 HEAD").toString().trim()
+    // No release commit and no tag: there is no earlier anchor, so scan the
+    // whole history — including the root commit itself. Returning the root
+    // hash would make `root..HEAD` exclude it, silently dropping package
+    // changes made in a repo's initial commit.
+    return "HEAD"
   }
 }
 
@@ -105,7 +109,12 @@ function parseCommit(hash: string): Commit | null {
 }
 
 function getChangedFiles(hash: string): string[] {
-  const out = execSync(`git diff-tree --no-commit-id --name-only -r ${hash}`).toString().trim()
+  // `--root` makes the root commit diff against the empty tree; without it
+  // diff-tree prints nothing for a root commit, so package changes made in a
+  // repo's initial commit were silently dropped from the generated changeset.
+  const out = execSync(`git diff-tree --root --no-commit-id --name-only -r ${hash}`)
+    .toString()
+    .trim()
   return out ? out.split("\n") : []
 }
 

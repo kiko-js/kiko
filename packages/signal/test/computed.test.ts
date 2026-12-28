@@ -1,6 +1,8 @@
 import { describe, expect, it } from "bun:test"
+import { Signal } from "signal-polyfill"
 import { computed, toSignalValue, watchValue } from "../src/computed"
 import { createSignal } from "../src/signal"
+import { createStore } from "../src/store"
 
 function waitForMicrotask(): Promise<void> {
   const { promise, resolve } = Promise.withResolvers<void>()
@@ -24,18 +26,9 @@ describe("computed", () => {
 
   it("is read-only", () => {
     const c = computed(() => 1)
-    expect((c as unknown as Record<string, unknown>).set).toBeUndefined()
-  })
-
-  it("forbids signal writes inside the computed body", () => {
-    const s = createSignal(1)
-    const c = computed(() => {
-      s.set(2)
-      return s.get()
-    })
-    expect(() => c.get()).toThrow(/Signal writes are not allowed inside a computed/)
-    // 写入被拒绝后，computed 不应留下半个更新结果
-    expect(s.get()).toBe(1)
+    // 误把 computed 当 State 写入：没有 set 可用，且取值不受影响
+    expect(() => (c as unknown as { set(v: number): void }).set(2)).toThrow(TypeError)
+    expect(c.get()).toBe(1)
   })
 })
 
@@ -118,9 +111,10 @@ describe("watchValue disposal", () => {
     })!
     s.set(2)
     w.dispose()
-    await new Promise(r => setTimeout(r, 10))
+    await waitForMicrotask()
+    expect(calls).toBe(0)
     s.set(3)
-    await new Promise(r => setTimeout(r, 10))
+    await waitForMicrotask()
     expect(calls).toBe(0)
   })
 
@@ -132,21 +126,111 @@ describe("watchValue disposal", () => {
     })!
     s.set(2)
     w.unwatch(s)
-    await new Promise(r => setTimeout(r, 10))
+    await waitForMicrotask()
     // 取消订阅后连已排队的通知也不再送达，且之后的写入不会重新挂上 watcher。
     expect(calls).toBe(0)
     s.set(3)
-    await new Promise(r => setTimeout(r, 10))
+    await waitForMicrotask()
     expect(calls).toBe(0)
   })
 })
 
-describe("computed error passthrough", () => {
-  it("does not misreport a user empty-message error as the write guard", () => {
-    expect(() =>
+describe("computed write guard and error passthrough", () => {
+  it("wraps a real signal write as SignalWriteError with the native error as cause", () => {
+    const s = createSignal(1)
+    const c = computed(() => {
+      s.set(2)
+      return s.get()
+    })
+    let thrown: unknown
+    try {
+      c.get()
+    } catch (err) {
+      thrown = err
+    }
+    expect(thrown).toBeInstanceOf(Error)
+    expect((thrown as Error).name).toBe("SignalWriteError")
+    expect((thrown as Error).message).toBe("Signal writes are not allowed inside a computed")
+    // 线性核对原生 guard 错误：polyfill 抛出的是无消息的裸 Error
+    expect((thrown as Error).cause).toBeInstanceOf(Error)
+    expect(((thrown as Error).cause as Error).message).toBe("")
+    // 写入被拒绝后，源信号保持原值（不会留下半个更新结果）
+    expect(s.get()).toBe(1)
+  })
+
+  it("wraps a store write inside a computed without committing it", () => {
+    const store = createStore({ a: 1 })
+    const c = computed(() => {
+      store.a.set(99)
+      return store.a.get()
+    })
+    let thrown: unknown
+    try {
+      c.get()
+    } catch (err) {
+      thrown = err
+    }
+    expect(thrown).toBeInstanceOf(Error)
+    expect((thrown as Error).name).toBe("SignalWriteError")
+    expect(store.a.get()).toBe(1)
+    expect(store.get()).toEqual({ a: 1 })
+  })
+
+  it("passes a user empty-message error through untouched even with polyfill frames below", () => {
+    const original = new Error("")
+    let thrown: unknown
+    try {
       computed(() => {
-        throw new Error("")
-      }).get(),
-    ).toThrow("")
+        throw original
+      }).get()
+    } catch (err) {
+      thrown = err
+    }
+    // 回归：用户错误在 computed 内抛出时，栈下游仍有 signal-polyfill 帧。
+    // 不能被误判为原生写入保护错误，也不能替换成 SignalWriteError。
+    expect(thrown).toBe(original)
+    expect((thrown as Error).name).toBe("Error")
+    expect((thrown as Error).message).toBe("")
+    expect((thrown as Error).cause).toBeUndefined()
+    expect((thrown as Error).name).not.toBe("SignalWriteError")
+  })
+
+  it("does not wrap an empty-message user error when the stack is unavailable", () => {
+    const original = new Error("")
+    Object.defineProperty(original, "stack", { value: undefined, configurable: true })
+    let thrown: unknown
+    try {
+      computed(() => {
+        throw original
+      }).get()
+    } catch (err) {
+      thrown = err
+    }
+    // 栈不可用时保守放行：宁可少包一层，也不能把用户错误误报成写入违规。
+    expect(thrown).toBe(original)
+    expect((thrown as Error).name).not.toBe("SignalWriteError")
+  })
+
+  it("reports a store write from a watcher callback as the native watcher error, not SignalWriteError", () => {
+    const store = createStore({ a: 1 })
+    const trigger = createSignal(0)
+    let thrown: unknown
+    const watcher = new Signal.subtle.Watcher(() => {
+      try {
+        store.a.set(2)
+      } catch (err) {
+        thrown = err
+      }
+    })
+    watcher.watch(trigger)
+    trigger.set(1)
+    watcher.unwatch(trigger)
+    expect(thrown).toBeInstanceOf(Error)
+    expect((thrown as Error).name).not.toBe("SignalWriteError")
+    expect((thrown as Error).message).toBe(
+      "Writes to signals not permitted during Watcher callback",
+    )
+    // watcher 通知期间拒绝写入，根数据未被半提交
+    expect(store.a.get()).toBe(1)
   })
 })

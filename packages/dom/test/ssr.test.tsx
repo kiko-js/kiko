@@ -3,7 +3,9 @@ import { describe, it, expect, beforeAll, afterAll } from "bun:test"
 import { jsx, Fragment, Style } from "../src/jsx-runtime"
 import { Show, For, ErrorBoundary, Suspend, NoSSR } from "../src/flow"
 import { lazy } from "../src/lazy"
-import { renderToFragment, ssrRuntime } from "../src/ssr"
+import { guardRawText, renderToFragment, ssrRuntime, toRawText } from "../src/ssr"
+import { SSRElement } from "../src/ssr-engine"
+import { chunksToString, streamValue, sync } from "../src/ssr-engine"
 import { setSSRRuntime } from "../src/ssr-mode"
 import { createSignal } from "../src/signal"
 import type { AsyncComponent } from "../src/jsx-runtime"
@@ -27,12 +29,6 @@ describe("renderToFragment — 元素与属性", () => {
     expect(await renderToFragment(() => jsx("div", { class: "a", children: "hi" }))).toBe(
       `<div class="a">hi</div>`,
     )
-  })
-
-  it("escapes text and attribute values", async () => {
-    expect(
-      await renderToFragment(() => jsx("p", { title: `a"b<c>`, children: `1 < 2 & 3 > 0` })),
-    ).toBe(`<p title="a&quot;b&lt;c&gt;">1 &lt; 2 &amp; 3 &gt; 0</p>`)
   })
 
   it("serializes boolean attrs bare and skips falsy ones", async () => {
@@ -80,34 +76,6 @@ describe("renderToFragment — 元素与属性", () => {
     expect(await renderToFragment(() => jsx("span", { children: 0 }))).toBe(`<span>0</span>`)
     expect(await renderToFragment(() => jsx("span", { children: null }))).toBe(`<span></span>`)
     expect(await renderToFragment(() => jsx("span", { children: false }))).toBe(`<span></span>`)
-  })
-
-  it("escapes single quotes in attributes", async () => {
-    expect(await renderToFragment(() => jsx("p", { title: "it's" }))).toBe(
-      `<p title="it&#39;s"></p>`,
-    )
-  })
-
-  it("drops invalid attribute names (injection guard) and warns", async () => {
-    const warns: string[] = []
-    const orig = console.warn
-    console.warn = (m: unknown) => warns.push(String(m))
-    try {
-      expect(
-        await renderToFragment(() =>
-          jsx("div", {
-            'x"><script>alert(1)</script>': "1",
-            "data-id": "a",
-            "aria-label": "b",
-            "xlink:href": "#c",
-          }),
-        ),
-      ).toBe(`<div data-id="a" aria-label="b" xlink:href="#c"></div>`)
-      expect(warns).toHaveLength(1)
-      expect(warns[0]).toContain("dropped invalid attribute name")
-    } finally {
-      console.warn = orig
-    }
   })
 
   it("normalizes prop names to the same attributes as the client", async () => {
@@ -243,6 +211,85 @@ describe("renderToFragment — 控制流", () => {
       ),
     ).toBe(`<!--error-boundary-->fallback`)
   })
+
+  it("ErrorBoundary ignores a throwing onError callback", async () => {
+    // A user-supplied onError that throws must not break the boundary: the
+    // fallback still renders.
+    const html = await renderToFragment(() =>
+      ErrorBoundary({
+        fallback: "fallback",
+        onError: () => {
+          throw new Error("onError boom")
+        },
+        children: () => {
+          throw new Error("child boom")
+        },
+      }),
+    )
+    expect(html).toBe("<!--error-boundary-->fallback")
+  })
+
+  it("ErrorBoundary receives the error in a function fallback", async () => {
+    const html = await renderToFragment(() =>
+      ErrorBoundary({
+        fallback: (e: unknown) => `caught:${(e as Error).message}`,
+        children: () => {
+          throw new Error("boom")
+        },
+      }),
+    )
+    expect(html).toBe("<!--error-boundary-->caught:boom")
+  })
+})
+
+describe("renderToFragment — 任意子值", () => {
+  it("stringifies non-text objects via String() instead of dropping them", async () => {
+    const html = await renderToFragment(() =>
+      jsx("p", { children: { toString: () => "custom" } as never }),
+    )
+    expect(html).toBe("<p>custom</p>")
+  })
+})
+
+describe("ssr-engine — 块树 join helpers", () => {
+  it("chunksToString joins async and suspense chunks to their final content", async () => {
+    // String mode never produces a suspense chunk itself, but the shared
+    // helper still degrades it to its resolved content (never dropping it).
+    const asyncChunk = await chunksToString({
+      kind: "async",
+      promise: Promise.resolve([sync("<b>a</b>"), sync("<i>b</i>")]),
+    })
+    expect(asyncChunk).toBe("<b>a</b><i>b</i>")
+
+    const suspense = await chunksToString({
+      kind: "suspense",
+      fallback: sync("fallback"),
+      content: Promise.resolve([sync("late")]),
+    })
+    expect(suspense).toBe("late")
+  })
+
+  it("streamValue passes through already-built chunks and serializes primitives", () => {
+    expect(streamValue(null)).toEqual({ kind: "empty" })
+    expect(streamValue("1 < 2")).toEqual({ kind: "sync", html: "1 &lt; 2" })
+    expect(streamValue(0)).toEqual({ kind: "sync", html: "0" })
+    const prebuilt = sync("<hr>")
+    expect(streamValue(prebuilt)).toBe(prebuilt)
+  })
+
+  it("chunksToString keeps empty and scope chunks (no HTML, scope metadata preserved)", async () => {
+    expect(
+      await chunksToString({
+        kind: "sequence",
+        chunks: [{ kind: "empty" }, { kind: "scope", attr: "data-kiko-v3" }, sync("<b>x</b>")],
+      }),
+    ).toBe("<b>x</b>")
+    expect(streamValue(null)).toEqual({ kind: "empty" })
+    expect(streamValue({ kind: "scope", attr: "data-kiko-v3" })).toEqual({
+      kind: "scope",
+      attr: "data-kiko-v3",
+    })
+  })
 })
 
 describe("renderToFragment — 惰性组件物化顺序", () => {
@@ -310,6 +357,18 @@ describe("renderToFragment — 惰性组件物化顺序", () => {
 })
 
 describe("renderToFragment — 异步", () => {
+  it("Suspend renders synchronous content immediately (no await needed)", async () => {
+    const html = await renderToFragment(() => Suspend({ fallback: "loading", children: "sync" }))
+    expect(html).toBe("<!--suspend-->sync<!--/suspend-->")
+  })
+
+  it("Suspend awaits an array that contains a promise", async () => {
+    const html = await renderToFragment(() =>
+      Suspend({ fallback: "loading", children: ["a", Promise.resolve("b")] }),
+    )
+    expect(html).toBe("<!--suspend-->ab<!--/suspend-->")
+  })
+
   it("Suspend awaits promise children and renders resolved html", async () => {
     const { promise, resolve } = Promise.withResolvers<Node>()
     const htmlPromise = renderToFragment(() => Suspend({ fallback: "loading", children: promise }))
@@ -494,15 +553,7 @@ describe("Style 的 SSR", () => {
   })
 })
 
-describe("并发安全", () => {
-  it("two concurrent renders do not cross-talk", async () => {
-    const a = renderToFragment(() => jsx("div", { children: "A" }))
-    const b = renderToFragment(() => jsx("span", { children: "B" }))
-    const [ha, hb] = await Promise.all([a, b])
-    expect(ha).toBe(`<div>A</div>`)
-    expect(hb).toBe(`<span>B</span>`)
-  })
-})
+// 并发/请求作用域隔离见 repro-concurrency.test.tsx（真实交错 + withSSRScope）。
 
 describe("RAW TEXT 元素的 SSR", () => {
   it("renders script content verbatim (no HTML escaping)", async () => {
@@ -535,6 +586,220 @@ describe("RAW TEXT 元素的 SSR", () => {
     )
     expect(html).toBe('<noscript><iframe src="x">plain</iframe></noscript>')
   })
+
+  it("renders lazy components and promises inside raw text", async () => {
+    // The raw-text path walks the same lazy/promise values as normal children:
+    // a component's tag becomes text, an awaited promise is concatenated.
+    const Label = (): Node => jsx("b", { children: "bold" })
+    expect(await renderToFragment(() => jsx("script", { children: jsx(Label, null) }))).toBe(
+      "<script><b>bold</b></script>",
+    )
+    const { promise, resolve } = Promise.withResolvers<string>()
+    const htmlPromise = renderToFragment(() =>
+      jsx("script", { type: "application/json", children: ['{"a":', promise, "}"] }),
+    )
+    resolve('"x"')
+    // Async raw text is awaited before the closing tag and still guards
+    // against `</script` inside the resolved value.
+    expect(await htmlPromise).toBe('<script type="application/json">{"a":"x"}</script>')
+  })
+
+  it("guards the closing tag case-insensitively for both single and array async values", async () => {
+    // Browsers close raw-text elements on `</script` regardless of case, so a
+    // JS string like `"</SCRIPT>"` must be neutralized too.
+    expect(guardRawText("</SCRIPT>", "script")).toBe("<\\/script>")
+    const html = await renderToFragment(() =>
+      jsx("script", {
+        children: ["a", Promise.resolve("</ScRiPt><img src=x onerror=alert(1)>")],
+      }),
+    )
+    expect(html).toBe("<script>a<\\/script><img src=x onerror=alert(1)></script>")
+    expect(html).not.toMatch(/<\/script><img/i)
+  })
+
+  it("toRawText flattens signals/arrays/promises and stringifies primitives", () => {
+    expect(toRawText(null)).toBe("")
+    expect(toRawText(false)).toBe("")
+    expect(toRawText(0)).toBe("0")
+    expect(toRawText(["a", 1, null])).toBe("a1")
+    expect(toRawText("</script>")).toBe("</script>")
+  })
+})
+
+describe("XSS / injection hardening", () => {
+  it("escapes text and every attribute metacharacter", async () => {
+    const html = await renderToFragment(() =>
+      jsx("a", {
+        title: `" onmouseover="alert(1)" data-x='y' & < >`,
+        children: `<script>alert(1)</script> & 'quoted'`,
+      }),
+    )
+    // No unescaped quote can break out of the attribute, no `<` can open a tag
+    // in the text, and the attribute metacharacters (`"`, `'`, `&`, `<`, `>`)
+    // are all encoded. Text escaping leaves `'` alone (standard for text).
+    expect(html).toBe(
+      `<a title="&quot; onmouseover=&quot;alert(1)&quot; data-x=&#39;y&#39; &amp; &lt; &gt;">` +
+        `&lt;script&gt;alert(1)&lt;/script&gt; &amp; 'quoted'</a>`,
+    )
+    expect(html).not.toContain("<script>")
+    expect(html).not.toContain('onmouseover="alert')
+    // Parse it: the malicious attribute must not become a real attribute and
+    // the text must contain no element.
+    const host = document.createElement("div")
+    host.innerHTML = html
+    const anchor = host.firstElementChild!
+    expect([...anchor.attributes].map(a => a.name)).toEqual(["title"])
+    expect(anchor.querySelector("script")).toBeNull()
+    expect(anchor.textContent).toBe(`<script>alert(1)</script> & 'quoted'`)
+  })
+
+  it("escapes `</style>` inside <Style> css so css cannot close the element", async () => {
+    const html = await renderToFragment(() =>
+      Style({ global: true, children: `.x{background:url("</style><script>alert(1)</script>")}` }),
+    )
+    expect(html).toContain("</style".replace("</style", "<\\/style"))
+    expect(html).not.toContain("</style><script>")
+    // The element still ends only once, at the real closer.
+    expect(html.match(/<\/style>/g)).toHaveLength(1)
+    expect(html.endsWith("</style>")).toBe(true)
+  })
+
+  it("escapes a malicious nonce attribute value", async () => {
+    const html = await renderToFragment(() =>
+      Style({ global: true, nonce: `a" onload="alert(1)`, children: ".a{color:red}" }),
+    )
+    expect(html).toContain(`nonce="a&quot; onload=&quot;alert(1)"`)
+    expect(html).not.toMatch(/\sonload="/)
+  })
+
+  it("drops invalid attribute names while keeping valid neighbours", async () => {
+    const warns: string[] = []
+    const orig = console.warn
+    console.warn = (m: unknown) => warns.push(String(m))
+    try {
+      const html = await renderToFragment(() =>
+        jsx("div", {
+          'x"><img src=x onerror=alert(1)>': "1",
+          onclick: "alert(1)",
+          "data-ok": "1",
+        }),
+      )
+      expect(html).toBe(`<div data-ok="1"></div>`)
+      expect(warns).toHaveLength(1)
+      expect(warns[0]).toContain("dropped invalid attribute name")
+    } finally {
+      console.warn = orig
+    }
+  })
+
+  it("rejects scope attributes that are not `data-kiko-vN` (defense in depth)", async () => {
+    // Scope attrs are internal, but the opening-tag serializer validates them
+    // so a forged/invalid attr can never reach the tag.
+    const warns: string[] = []
+    const orig = console.warn
+    console.warn = (m: unknown) => warns.push(String(m))
+    try {
+      const html = await renderToFragment(() =>
+        jsx("div", {
+          children: new SSRElement("<style></style>", ["data-kiko-v7", 'x onload="alert(1)"']),
+        }),
+      )
+      expect(html).toBe("<div data-kiko-v7><style></style></div>")
+      expect(warns.some(w => w.includes("dropped invalid scope attribute"))).toBe(true)
+    } finally {
+      console.warn = orig
+    }
+  })
+
+  it("does not inject attributes when script/style raw text contains marker-like comments", async () => {
+    // Regression for the in-band scope-marker XSS: the old implementation
+    // scanned serialized HTML for `<!--kiko-scope:...-->` and copied its
+    // contents into the parent's opening tag. User data in a script (JSON-LD,
+    // analytics, serialized config) or a CSS comment must stay inert text.
+    const payload = `<!--kiko-scope:><img src=x onerror=alert(1)><!---->`
+    const viaScript = await renderToFragment(() =>
+      jsx("div", {
+        children: jsx("script", {
+          type: "application/ld+json",
+          children: JSON.stringify({ note: payload }),
+        }),
+      }),
+    )
+    // The div opening tag stays exactly `<div>` (no injected attributes) and
+    // the payload stays inside the script's raw text, where the HTML parser
+    // treats it as character data. Parsing the HTML proves no live element
+    // escaped.
+    expect(viaScript.startsWith("<div><script")).toBe(true)
+    const scriptHost = document.createElement("div")
+    scriptHost.innerHTML = viaScript
+    expect(scriptHost.querySelector("img")).toBeNull()
+    expect(scriptHost.firstElementChild!.getAttributeNames()).toEqual([])
+    expect(scriptHost.querySelector("script")!.textContent).toContain("onerror=alert")
+
+    const viaStyleComment = await renderToFragment(() =>
+      jsx("div", {
+        children: Style({ global: true, children: `/* ${payload} */ .a{color:red}` }),
+      }),
+    )
+    expect(viaStyleComment.startsWith("<div><style>")).toBe(true)
+    const styleHost = document.createElement("div")
+    styleHost.innerHTML = viaStyleComment
+    expect(styleHost.querySelector("img")).toBeNull()
+    expect(styleHost.firstElementChild!.getAttributeNames()).toEqual([])
+  })
+
+  it("keeps marker-like text in <noscript> inert and escaped text escaped", async () => {
+    const payload = `<!--kiko-scope:data-kiko-v999-->`
+    const noscript = await renderToFragment(() =>
+      jsx("div", { children: jsx("noscript", { children: payload }) }),
+    )
+    expect(noscript.startsWith("<div>")).toBe(true)
+    expect(noscript).not.toContain("<div data-kiko-v999")
+
+    // Plain text children have `<` escaped (the parser sees text, not a
+    // comment), so marker-like text is never extracted either.
+    const text = await renderToFragment(() =>
+      jsx("div", { children: `<!--kiko-scope:data-kiko-v999-->` }),
+    )
+    expect(text).toBe("<div>&lt;!--kiko-scope:data-kiko-v999--&gt;</div>")
+    expect(text).not.toContain("data-kiko-v999>")
+  })
+
+  it("keeps scoped <Style> attributes on the containing element only", async () => {
+    const html = await renderToFragment(() =>
+      jsx("main", {
+        children: [
+          jsx("p", { children: "before" }),
+          jsx("div", {
+            children: [
+              Style({ children: ".card { color: red }" }),
+              jsx("p", { class: "card", children: "x" }),
+            ],
+          }),
+          jsx("p", { children: "after" }),
+        ],
+      }),
+    )
+    expect(html).toMatch(/<div data-kiko-v\d+><style>\[data-kiko-v\d+\] \.card/)
+    expect(html).not.toMatch(/<main data-kiko-v/)
+    expect(html).not.toMatch(/<p data-kiko-v/)
+    expect(html).not.toContain("kiko-scope")
+  })
+
+  it("emits no stray scope attribute when a scoped <Style> is at the fragment root", async () => {
+    const warns: string[] = []
+    const orig = console.warn
+    console.warn = (m: unknown) => warns.push(String(m))
+    let html = ""
+    try {
+      html = await renderToFragment(() => Style({ children: ".card { color: red }" }))
+    } finally {
+      console.warn = orig
+    }
+    expect(html).toMatch(/^<style>\[data-kiko-v\d+\] \.card/)
+    expect(html).not.toContain("kiko-scope")
+    expect(warns.some(w => w.includes("fragment root"))).toBe(true)
+  })
 })
 
 describe("renderToPage — 单调用 SSR", () => {
@@ -547,6 +812,41 @@ describe("renderToPage — 单调用 SSR", () => {
     expect(stateScript).toBe(
       `<script id="kiko-state" type="application/json">{"v":1,"s":["hi"]}</script>`,
     )
+  })
+
+  it("stops signal capture when the component throws (next capture is clean)", async () => {
+    const { renderToPage } = await import("../src/ssr-page")
+    const serialize = await import("../src/signal-serialize")
+    await expect(
+      renderToPage(() => {
+        createSignal("leaked")
+        throw new Error("page boom")
+      }),
+    ).rejects.toThrow("page boom")
+    // The capture window is closed even on the failure path, so a following
+    // capture cannot see the failed request's signal.
+    serialize.startSignalCapture()
+    try {
+      expect(serialize.serializeSignals()).toBe('{"v":1,"s":[]}')
+    } finally {
+      serialize.stopSignalCapture()
+    }
+  })
+
+  it("concurrent renderToPage calls keep their own state scripts (request scopes)", async () => {
+    const { renderToPage } = await import("../src/ssr-page")
+    const gate = Promise.withResolvers<void>()
+    const slow = renderToPage(async () => {
+      await gate.promise
+      return jsx("p", { children: createSignal("slow") })
+    })
+    const fast = await renderToPage(() => jsx("p", { children: createSignal("fast") }))
+    expect(fast.stateScript).toContain('{"v":1,"s":["fast"]}')
+    gate.resolve()
+    const slowPage = await slow
+    expect(slowPage.stateScript).toContain('{"v":1,"s":["slow"]}')
+    expect(slowPage.stateScript).not.toContain("fast")
+    expect(fast.stateScript).not.toContain("slow")
   })
 })
 
@@ -659,6 +959,38 @@ describe("renderToStreamPage — 流式整页 + 状态脚本", () => {
       expect(serial.serializeSignals()).toBe('{"v":1,"s":[]}')
     } finally {
       serial.stopSignalCapture()
+    }
+  })
+
+  it("a sync render failure throws synchronously and stops capture", async () => {
+    const { renderToStreamPage } = await import("../src/ssr-page")
+    const serialize = await import("../src/signal-serialize")
+    // A non-string nonce reaches escapeAttr synchronously during construction;
+    // this is the sync-throw path through renderToStreamPage, which must stop
+    // the capture window it opened.
+    expect(() =>
+      renderToStreamPage(() => jsx("p", { children: "x" }), { nonce: 123 as unknown as string }),
+    ).toThrow()
+    serialize.startSignalCapture()
+    try {
+      expect(serialize.serializeSignals()).toBe('{"v":1,"s":[]}')
+    } finally {
+      serialize.stopSignalCapture()
+    }
+  })
+
+  it("a streaming component error is forwarded to the consumer and stops capture", async () => {
+    const { renderToStreamPage } = await import("../src/ssr-page")
+    const serialize = await import("../src/signal-serialize")
+    const stream = renderToStreamPage(() => {
+      throw new Error("stream page boom")
+    })
+    await expect(stream.getReader().read()).rejects.toThrow("stream page boom")
+    serialize.startSignalCapture()
+    try {
+      expect(serialize.serializeSignals()).toBe('{"v":1,"s":[]}')
+    } finally {
+      serialize.stopSignalCapture()
     }
   })
 })

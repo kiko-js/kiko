@@ -7,11 +7,11 @@ import { lazy } from "../src/lazy"
 import { renderToFragment, ssrRuntime } from "../src/ssr"
 import { renderToStream } from "../src/ssr-stream"
 import { setSSRRuntime } from "../src/ssr-mode"
-import { hydrate } from "../src/hydrate"
+import { hydrate, hydrateValue, onHydrateCleanup } from "../src/hydrate"
 import { createSignal } from "../src/signal"
 import { startSignalCapture, stopSignalCapture, serializeSignals } from "../src/signal-serialize"
 import type { Component } from "../src/jsx-runtime"
-import { captureConsoleErrorAsync } from "./console-capture"
+import { captureConsoleError, captureConsoleErrorAsync } from "./console-capture"
 
 beforeAll(async () => {
   await import("./setup")
@@ -581,6 +581,25 @@ describe("hydrate", () => {
 })
 
 describe("hydrated reactivity (post-hydration bindings)", () => {
+  it("hydrated Show calls function children with the truthy value and re-runs on change", async () => {
+    const container = document.createElement("div")
+    const count = createSignal(1)
+    const dispose = await ssrThenHydrate(
+      () =>
+        Show({
+          when: count,
+          fallback: "off",
+          children: (n: number) => jsx("b", { children: `v=${n}` }),
+        }),
+      container,
+    )
+    expect(container.textContent).toBe("v=1")
+    count.set(2)
+    await flush()
+    expect(container.textContent).toBe("v=2")
+    dispose()
+  })
+
   it("hydrated ErrorBoundary re-runs children when their signals change", async () => {
     const container = document.createElement("div")
     const flag = createSignal(true)
@@ -642,6 +661,146 @@ describe("hydrated reactivity (post-hydration bindings)", () => {
     expect(Array.from(host.attributes).some(a => a.name.startsWith("data-kiko-v"))).toBe(true)
     dispose()
   })
+
+  it("hydrated Show swaps in a Style branch that was not rendered by SSR", async () => {
+    // SSR renders the fallback branch only; the client `<Style>` child is a
+    // hydration-era PendingNode. Toggling in must rebuild it via the client
+    // Style path (not stringify it as "[object Object]" or leave it unstyled).
+    const container = document.createElement("div")
+    const show = createSignal(false)
+    const dispose = await ssrThenHydrate(
+      () =>
+        jsx("div", {
+          children: Show({
+            when: show,
+            fallback: jsx("span", { children: "off" }),
+            children: Style({ children: ".x { color: red }" }),
+          }),
+        }),
+      container,
+    )
+    expect(container.textContent).toBe("off")
+    show.set(true)
+    await flush()
+    expect(container.textContent).not.toContain("[object Object]")
+    const host = container.firstElementChild as HTMLElement
+    // Rebuilt client <Style> is a constructable-sheet anchor; the scope attr
+    // is applied to its nearest ancestor element.
+    expect(Array.from(host.attributes).some(a => a.name.startsWith("data-kiko-v"))).toBe(true)
+    dispose()
+  })
+
+  it("hydrated Show swaps in a fragment branch that was not rendered by SSR", async () => {
+    const container = document.createElement("div")
+    const show = createSignal(false)
+    const dispose = await ssrThenHydrate(
+      () =>
+        jsx("div", {
+          children: Show({
+            when: show,
+            fallback: jsx("span", { children: "off" }),
+            children: Fragment({
+              children: [jsx("b", { children: "one" }), jsx("i", { children: "two" })],
+            }),
+          }),
+        }),
+      container,
+    )
+    show.set(true)
+    await flush()
+    expect(container.querySelector("b")?.textContent).toBe("one")
+    expect(container.querySelector("i")?.textContent).toBe("two")
+    expect(container.textContent).not.toContain("[object Object]")
+    dispose()
+  })
+
+  it("hydrated Show skips a redundant swap when a truthy signal changes to another truthy value", async () => {
+    const container = document.createElement("div")
+    const flag = createSignal<unknown>(true)
+    const dispose = await ssrThenHydrate(
+      () => Show({ when: flag, fallback: "off", children: jsx("b", { children: "on" }) }),
+      container,
+    )
+    const node = container.querySelector("b")!
+    // truthy → truthy (different value, same static branch): the branch value
+    // is identical, so after the first toggle establishes the cache, the next
+    // toggle is a no-op and the node identity is kept.
+    flag.set(1)
+    await flush()
+    flag.set(2)
+    await flush()
+    expect(container.querySelector("b")).toBe(node)
+    expect(container.textContent).toBe("on")
+    dispose()
+  })
+
+  it("hydrated Show re-evaluates function children each time the truthy value changes", async () => {
+    const container = document.createElement("div")
+    const flag = createSignal(1)
+    const dispose = await ssrThenHydrate(
+      () =>
+        Show({
+          when: flag,
+          fallback: "off",
+          children: (n: number) => jsx("b", { children: `v=${n}` }),
+        }),
+      container,
+    )
+    expect(container.textContent).toBe("v=1")
+    flag.set(2)
+    await flush()
+    expect(container.textContent).toBe("v=2")
+    flag.set(3)
+    await flush()
+    expect(container.textContent).toBe("v=3")
+    dispose()
+  })
+
+  it("a ref on a non-element component inside hydrated function Show warns instead of throwing", async () => {
+    const container = document.createElement("div")
+    const flag = createSignal(1)
+    const TextOnly = (): string => "text"
+    const root = () =>
+      Show({
+        when: flag,
+        fallback: "off",
+        children: (n: number) => jsx(TextOnly as never, { ref: () => {}, "data-n": n }),
+      })
+    setSSRRuntime(ssrRuntime)
+    try {
+      container.innerHTML = await renderToFragment(root)
+    } finally {
+      setSSRRuntime(null)
+    }
+    const warns: string[] = []
+    const origWarn = console.warn
+    console.warn = (m: unknown) => warns.push(String(m))
+    const errors: string[] = []
+    const origError = console.error
+    console.error = (m: unknown) => errors.push(String(m))
+    let dispose: (() => void) | undefined
+    try {
+      dispose = hydrate(root, container, { recover: "warn" })
+      // Changing the truthy value re-evaluates the function children; the
+      // non-element component ref is reported through the plain warning path
+      // (no active hydrate context at that point).
+      flag.set(2)
+      await flush()
+    } finally {
+      console.warn = origWarn
+      console.error = origError
+    }
+    expect(container.textContent).toBe("text")
+    // Initial adoption reports the ref through the structured hydrate diagnostic.
+    expect(
+      errors.some(e => e.includes("ref on a component that does not return a single element")),
+    ).toBe(true)
+    // Later re-evaluation happens outside the hydrate stack → plain warning.
+    expect(
+      warns.some(w => w.includes("ref on a component that does not return a single element")),
+    ).toBe(true)
+    dispose?.()
+  })
 })
 
 describe("hydrate exception paths", () => {
@@ -690,6 +849,55 @@ describe("hydrate exception paths", () => {
       container,
     )
     expect(container.textContent).toBe("err:boom")
+    dispose()
+  })
+
+  it("hydrated ErrorBoundary function fallback rebuilds on a later signal-driven error", async () => {
+    // The initial SSR fallback is adopted; a *later* throw must invoke the
+    // function fallback again with the error (not reuse the initial nodes).
+    const container = document.createElement("div")
+    const flag = createSignal(0)
+    const dispose = await ssrThenHydrate(
+      () =>
+        ErrorBoundary({
+          fallback: (e: unknown) => `err:${(e as Error).message}`,
+          children: () => {
+            if (flag.get() === 1) throw new Error("late")
+            return jsx("p", { children: "ok" })
+          },
+        }),
+      container,
+    )
+    expect(container.textContent).toBe("ok")
+    flag.set(1)
+    await flush()
+    await flush()
+    expect(container.textContent).toBe("err:late")
+    dispose()
+  })
+
+  it("hydrated ErrorBoundary ignores an onError callback that throws", async () => {
+    const container = document.createElement("div")
+    const flag = createSignal(0)
+    const dispose = await ssrThenHydrate(
+      () =>
+        ErrorBoundary({
+          fallback: "fb",
+          onError: () => {
+            throw new Error("onError boom")
+          },
+          children: () => {
+            if (flag.get() === 1) throw new Error("render boom")
+            return jsx("p", { children: "ok" })
+          },
+        }),
+      container,
+    )
+    flag.set(1)
+    await flush()
+    await flush()
+    // A throwing user onError callback must not stop the fallback swap.
+    expect(container.textContent).toBe("fb")
     dispose()
   })
 
@@ -814,6 +1022,112 @@ describe("hydrate exception paths", () => {
     await flush()
     expect(container.textContent).toBe("done")
     dispose()
+  })
+
+  it("a lazy module loader that throws synchronously on hydrate reports the error and keeps the fallback", async () => {
+    const container = document.createElement("div")
+    const state = createSignal<unknown>("a")
+    const dispose = await ssrThenHydrate(
+      () => Suspend({ fallback: "loading", children: state }),
+      container,
+    )
+    expect(container.textContent).toBe("a")
+    const reported: unknown[] = []
+    const original = globalThis.reportError
+    // @ts-ignore
+    globalThis.reportError = (e: unknown) => reported.push(e)
+    try {
+      const Broken = lazy(() => {
+        throw new Error("loader boom")
+      })
+      state.set(jsx(Broken, null) as unknown)
+      await flush()
+      // The throw is captured and reported; the previously resolved content
+      // stays in place rather than crashing hydration.
+      expect(container.textContent).toBe("a")
+      expect(reported.map(e => (e as Error).message)).toContain("loader boom")
+    } finally {
+      // @ts-ignore
+      globalThis.reportError = original
+    }
+    dispose()
+  })
+
+  it("swaps in a component that returns a Fragment inside hydrated Suspend", async () => {
+    const container = document.createElement("div")
+    const state = createSignal<unknown>("a")
+    const dispose = await ssrThenHydrate(
+      () => Suspend({ fallback: "loading", children: state }),
+      container,
+    )
+    expect(container.textContent).toBe("a")
+    const Pair = (): Node =>
+      Fragment({ children: [jsx("b", { children: "one" }), jsx("i", { children: "two" })] })
+    state.set(jsx(Pair, null))
+    await flush()
+    expect(container.innerHTML).toBe("<!--suspend--><b>one</b><i>two</i><!--/suspend-->")
+    dispose()
+  })
+
+  it("a ref on a non-element component during late Suspend content warns and keeps the text", async () => {
+    const container = document.createElement("div")
+    const state = createSignal<unknown>("a")
+    const dispose = await ssrThenHydrate(
+      () => Suspend({ fallback: "loading", children: state }),
+      container,
+    )
+    const warns: string[] = []
+    const origWarn = console.warn
+    console.warn = (m: unknown) => warns.push(String(m))
+    try {
+      const TextOnly = (): string => "text"
+      state.set(jsx(TextOnly as never, { ref: () => {} }) as unknown)
+      await flush()
+    } finally {
+      console.warn = origWarn
+    }
+    // Outside the root context a non-element component ref falls back to the
+    // plain warning, and the text still renders.
+    expect(container.textContent).toBe("text")
+    expect(
+      warns.some(w => w.includes("ref on a component that does not return a single element")),
+    ).toBe(true)
+    dispose()
+  })
+
+  it("reports a throwing lazy children inside hydrated Suspend instead of crashing hydration", async () => {
+    const reported: unknown[] = []
+    const original = globalThis.reportError
+    // @ts-ignore
+    globalThis.reportError = (e: unknown) => reported.push(e)
+    try {
+      const container = document.createElement("div")
+      const { promise, resolve } = Promise.withResolvers<Component>()
+      const Bad = lazy(() => promise)
+      const state = createSignal<unknown>("a")
+      const dispose = await ssrThenHydrate(
+        () => Suspend({ fallback: "loading", children: state }),
+        container,
+      )
+      expect(container.textContent).toBe("a")
+      // Loading a module that rejects during realization reports the error and
+      // leaves the fallback in place.
+      const { promise: badPromise, reject: rejectBad } = Promise.withResolvers<Component>()
+      const BadLazy = lazy(() => badPromise)
+      state.set(jsx(BadLazy, null))
+      await flush()
+      expect(container.textContent).toBe("loading")
+      rejectBad(new Error("lazy module failed"))
+      await badPromise.catch(() => {})
+      await flush()
+      expect(container.textContent).toBe("loading")
+      void Bad
+      void resolve
+      dispose()
+    } finally {
+      // @ts-ignore
+      globalThis.reportError = original
+    }
   })
 })
 
@@ -1099,6 +1413,85 @@ describe("NoSSR hydration — 抠洞填充", () => {
       globalThis.reportError = original
     }
   })
+
+  it("accepts pre-built children (non-function) and replaces the skeleton with them", async () => {
+    const container = document.createElement("div")
+    const root = () =>
+      jsx(NoSSR, {
+        fallback: jsx("span", { children: "skel" }),
+        children: jsx("p", { children: "direct" }),
+      })
+    setSSRRuntime(ssrRuntime)
+    try {
+      container.innerHTML = await renderToFragment(root)
+    } finally {
+      setSSRRuntime(null)
+    }
+    expect(container.innerHTML).toBe("<!--nossr--><span>skel</span>")
+    const dispose = hydrate(root, container)
+    await flush()
+    expect(container.innerHTML).toBe("<!--nossr--><p>direct</p>")
+    dispose()
+  })
+})
+
+describe("hydrate — public helper misuse and cleanup robustness", () => {
+  it("hydrateValue called outside hydrate() throws a clear error", () => {
+    expect(() => hydrateValue(jsx("div", { children: "x" }))).toThrow(
+      /hydrate internals called outside of hydrate/,
+    )
+  })
+
+  it("reports an exhausted cursor in warn mode without adding DOM", () => {
+    const container = document.createElement("div")
+    const errors: string[] = []
+    const orig = console.error
+    console.error = (m: unknown) => errors.push(String(m))
+    let dispose: (() => void) | undefined
+    try {
+      dispose = hydrate(() => jsx("div", { children: "x" }), container, { recover: "warn" })
+    } finally {
+      console.error = orig
+    }
+    // Warn mode reports but does not rebuild; the container stays empty.
+    expect(container.innerHTML).toBe("")
+    expect(errors.some(e => e.includes("expected element, ran out of nodes"))).toBe(true)
+    dispose?.()
+  })
+
+  it("reports a throwing root cleanup and still removes watchers", async () => {
+    const container = document.createElement("div")
+    const count = createSignal(1)
+    container.innerHTML = await (async () => {
+      setSSRRuntime(ssrRuntime)
+      try {
+        return await renderToFragment(() => jsx("p", { children: count }))
+      } finally {
+        setSSRRuntime(null)
+      }
+    })()
+    const reported: unknown[] = []
+    const original = globalThis.reportError
+    // @ts-ignore
+    globalThis.reportError = (e: unknown) => reported.push(e)
+    try {
+      const dispose = hydrate(() => {
+        onHydrateCleanup(() => {
+          throw new Error("cleanup boom")
+        })
+        return jsx("p", { children: count })
+      }, container)
+      expect(() => dispose()).not.toThrow()
+      expect(reported.map(e => (e as Error).message)).toContain("cleanup boom")
+      count.set(9)
+      await flush()
+      // Watchers were still torn down even though a root cleanup threw.
+      expect(container.textContent).toBe("1")
+    } finally {
+      // @ts-ignore
+      globalThis.reportError = original
+    }
+  })
 })
 
 describe("hydrate — 流式 Suspense fallback 区段", () => {
@@ -1132,6 +1525,302 @@ describe("hydrate — 流式 Suspense fallback 区段", () => {
     await promise
     await flush()
     expect(serverContainer.textContent).toBe("client")
+    dispose()
+  })
+})
+
+describe("hydrate — adversarial markup and XSS", () => {
+  it("adopts escaped SSR text as text without creating elements", async () => {
+    const container = document.createElement("div")
+    const payload = `<img src=x onerror=alert(1)> & "quotes" 'single'`
+    const dispose = await ssrThenHydrate(() => jsx("p", { children: payload }), container)
+    // The escaped SSR text parses back into a text node; hydration must adopt
+    // it as text, never as markup.
+    expect(container.querySelectorAll("img").length).toBe(0)
+    expect(container.textContent).toBe(payload)
+    dispose()
+  })
+
+  it("replays attributes and listeners over SSR markup (the client props win)", async () => {
+    const container = document.createElement("div")
+    container.innerHTML = await (async () => {
+      setSSRRuntime(ssrRuntime)
+      try {
+        return await renderToFragment(() =>
+          jsx("button", { class: "srv", title: "srv", disabled: true, children: "go" }),
+        )
+      } finally {
+        setSSRRuntime(null)
+      }
+    })()
+    let clicks = 0
+    const dispose = hydrate(
+      () =>
+        jsx("button", {
+          class: "cli",
+          title: "cli",
+          disabled: false,
+          onClick: () => clicks++,
+          children: "go",
+        }),
+      container,
+    )
+    const button = container.querySelector("button")!
+    // Client props are replayed onto the adopted element (truth is client-side).
+    expect(button.className).toBe("cli")
+    expect(button.getAttribute("title")).toBe("cli")
+    expect(button.hasAttribute("disabled")).toBe(false)
+    button.dispatchEvent(new window.MouseEvent("click", { bubbles: true }))
+    expect(clicks).toBe(1)
+    dispose()
+  })
+
+  it("a hostile state script is parsed as data and never executes as markup", async () => {
+    // Generate the real page (state script + escaped text) from renderToPage:
+    // serializeSignals escapes `<` so the browser sees JSON text, and the text
+    // node is HTML-escaped. Hydration must restore the payload intact and
+    // create no element from it.
+    const { renderToPage } = await import("../src/ssr-page")
+    const payload = `</script><img src=x onerror=alert(1)>`
+    setSSRRuntime(ssrRuntime)
+    let page: { html: string; stateScript: string }
+    try {
+      page = await renderToPage(() => {
+        const sig = createSignal(payload)
+        return jsx("div", { children: sig })
+      })
+    } finally {
+      setSSRRuntime(null)
+    }
+    expect(page.html).not.toContain("<img")
+    expect(page.stateScript).not.toContain("</script><img")
+    const container = document.createElement("div")
+    container.innerHTML = page.html + page.stateScript
+    expect(container.querySelectorAll("img").length).toBe(0)
+    let restored: unknown
+    const errors: string[] = []
+    const orig = console.error
+    console.error = (m: unknown) => errors.push(String(m))
+    const dispose = hydrate(() => {
+      const sig = createSignal<string>("client-default")
+      restored = sig.get()
+      return jsx("div", { children: sig })
+    }, container)
+    console.error = orig
+    expect(restored).toBe(payload)
+    expect(container.querySelectorAll("img").length).toBe(0)
+    expect(container.querySelector("div")!.textContent).toBe(payload)
+    expect(errors).toEqual([])
+    dispose()
+  })
+
+  it("removes attacker-supplied extra nodes when recovering in client mode", async () => {
+    const container = document.createElement("div")
+    container.innerHTML =
+      "<p>ok</p><script>window.__pwned=1</script><img src=x onerror=alert(1)><i>stale</i>"
+    const { value: dispose, errors: logged } = captureConsoleError(() =>
+      hydrate(() => jsx("p", { children: "ok" }), container, { recover: "client" }),
+    )
+    expect(container.innerHTML).toBe("<p>ok</p>")
+    expect(logged.some(e => e.includes("unmatched nodes remain in container"))).toBe(true)
+    dispose()
+  })
+
+  it("ignores and removes streaming transfer nodes (template + apply script) at the root", () => {
+    const container = document.createElement("div")
+    container.innerHTML =
+      '<p>ok</p><template data-kiko-suspend="5"><b>late</b></template>' +
+      '<script data-kiko-suspend-apply="5"></script>'
+    const errors: string[] = []
+    const orig = console.error
+    console.error = (m: unknown) => errors.push(String(m))
+    let dispose: (() => void) | undefined
+    try {
+      dispose = hydrate(() => jsx("p", { children: "ok" }), container)
+    } finally {
+      console.error = orig
+    }
+    // Transfer metadata is dropped (not reported as unmatched, not left in DOM).
+    expect(container.innerHTML).toBe("<p>ok</p>")
+    expect(errors).toEqual([])
+    dispose?.()
+  })
+
+  it("real client nodes adopt same-shape server nodes and replace mismatched ones", async () => {
+    const container = document.createElement("div")
+    container.innerHTML = await (async () => {
+      setSSRRuntime(ssrRuntime)
+      try {
+        return await renderToFragment(() =>
+          jsx("div", { children: jsx("span", { children: "srv" }) }),
+        )
+      } finally {
+        setSSRRuntime(null)
+      }
+    })()
+    const serverSpan = container.querySelector("span")!
+    // Same-shape client node: the server node is adopted (identity kept).
+    const same = document.createElement("span")
+    same.textContent = "srv"
+    const disposeSame = hydrate(() => jsx("div", { children: same }), container)
+    expect(container.querySelector("span")).toBe(serverSpan)
+    expect(container.firstElementChild!.firstChild).toBe(serverSpan)
+    disposeSame()
+
+    // Mismatched client node: in client-recover mode the server node is
+    // replaced by the client node.
+    container.innerHTML = await (async () => {
+      setSSRRuntime(ssrRuntime)
+      try {
+        return await renderToFragment(() =>
+          jsx("div", { children: jsx("span", { children: "srv" }) }),
+        )
+      } finally {
+        setSSRRuntime(null)
+      }
+    })()
+    const em = document.createElement("em")
+    em.textContent = "cli"
+    const { value: disposeMismatch, errors } = captureConsoleError(() =>
+      hydrate(() => jsx("div", { children: em }), container, { recover: "client" }),
+    )
+    expect(container.innerHTML).toBe("<div><em>cli</em></div>")
+    expect(container.querySelector("em")).toBe(em)
+    expect(errors.some(e => e.includes("node mismatch"))).toBe(true)
+    disposeMismatch()
+  })
+
+  it("walks a deeply nested adversarial tree without cascading corruption", async () => {
+    // Simulate a server tree that differs from the client at every level but
+    // has the same shape; recovery must replace each level and leave a clean
+    // client tree.
+    const container = document.createElement("div")
+    container.innerHTML = "<div><section><b>srv</b><i>srv2</i></section></div>"
+    const { value: dispose, errors } = captureConsoleError(() =>
+      hydrate(
+        () =>
+          jsx("div", {
+            children: jsx("section", {
+              children: [jsx("b", { children: "cli" }), jsx("i", { children: "cli2" })],
+            }),
+          }),
+        container,
+        { recover: "client" },
+      ),
+    )
+    expect(container.textContent).toBe("clicli2")
+    expect(errors.filter(e => e.includes("text mismatch")).length).toBe(2)
+    dispose()
+  })
+})
+
+describe("hydrate — streaming output end to end", () => {
+  it("hydrates a full page (html + state script) produced by renderToPage", async () => {
+    const { renderToPage } = await import("../src/ssr-page")
+    setSSRRuntime(ssrRuntime)
+    let page: { html: string; stateScript: string }
+    try {
+      page = await renderToPage(() => {
+        // Signals are created inside the render so renderToPage's capture
+        // window records them (module-level / pre-created signals are not).
+        const serverCount = createSignal(5)
+        const serverName = createSignal("server")
+        return jsx("main", {
+          children: [jsx("p", { children: serverCount }), jsx("span", { children: serverName })],
+        })
+      })
+    } finally {
+      setSSRRuntime(null)
+    }
+    const { html, stateScript } = page
+    const container = document.createElement("div")
+    container.innerHTML = html + stateScript
+    // Client creates its signals *inside* the hydrate root (where the restore
+    // window is active) with different defaults; state restores the server
+    // snapshot, then reactivity continues.
+    let clientCount!: Signal.State<number>
+    let clientName!: Signal.State<string>
+    const errors: string[] = []
+    const orig = console.error
+    console.error = (m: unknown) => errors.push(String(m))
+    let dispose: (() => void) | undefined
+    try {
+      dispose = hydrate(() => {
+        clientCount = createSignal(0)
+        clientName = createSignal("")
+        return jsx("main", {
+          children: [jsx("p", { children: clientCount }), jsx("span", { children: clientName })],
+        })
+      }, container)
+    } finally {
+      console.error = orig
+    }
+    expect(errors).toEqual([])
+    expect(clientCount.get()).toBe(5)
+    expect(clientName.get()).toBe("server")
+    expect(container.querySelector("main")!.textContent).toBe("5server")
+    clientCount.set(9)
+    await flush()
+    expect(container.querySelector("main")!.textContent).toBe("9server")
+    dispose?.()
+  })
+
+  it("hydrates a streamed Suspend page: adopts fallback then swaps in late content", async () => {
+    const { renderToStreamPage } = await import("../src/ssr-page")
+    setSSRRuntime(ssrRuntime)
+    const stream = renderToStreamPage(() => {
+      const head = createSignal("head")
+      return jsx("div", {
+        children: [
+          head,
+          jsx(Suspend, {
+            fallback: jsx("p", { children: "loading" }),
+            children: new Promise(resolve =>
+              setTimeout(() => resolve(jsx("b", { children: "late" })), 5),
+            ),
+          }),
+        ],
+      })
+    })
+    setSSRRuntime(null)
+    const reader = stream.getReader()
+    let html = ""
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      html += value
+    }
+    // Place the server output in a container, then hydrate with a fresh
+    // client-side pending promise: the adopted fallback is swapped for the
+    // client's late content.
+    const container = document.createElement("div")
+    container.innerHTML = html
+    expect(container.textContent).toContain("loading")
+    const { promise, resolve } = Promise.withResolvers<Node>()
+    const errors: string[] = []
+    const orig = console.error
+    console.error = (m: unknown) => errors.push(String(m))
+    let clientHead!: Signal.State<string>
+    const dispose = hydrate(() => {
+      // Signals are created inside the hydrate root so they consume the
+      // server snapshot (head → "head", nothing left for the late content).
+      clientHead = createSignal("client-head")
+      return jsx("div", {
+        children: [
+          clientHead,
+          jsx(Suspend, {
+            fallback: jsx("p", { children: "loading" }),
+            children: promise,
+          }),
+        ],
+      })
+    }, container)
+    console.error = orig
+    resolve(jsx("b", { children: "client-late" }))
+    await promise
+    await flush()
+    expect(container.textContent).toContain("client-late")
+    expect(errors).toEqual([])
     dispose()
   })
 })

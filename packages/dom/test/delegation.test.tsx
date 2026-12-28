@@ -37,7 +37,7 @@ describe("capture-phase events", () => {
   })
 
   it("signal-bound capture handler replaces without listener churn", async () => {
-    const sig = createSignal(() => {})
+    const sig = createSignal<() => void>(() => {})
     let hits = 0
     const container = document.createElement("div")
     document.body.appendChild(container)
@@ -51,6 +51,40 @@ describe("capture-phase events", () => {
     await new Promise<void>(r => queueMicrotask(r))
     fireClick(container.querySelector("button")!)
     // Capture runs (10) and propagation continues to the target (+1).
+    expect(hits).toBe(11)
+    // Replacing again must not accumulate listeners: only the newest capture
+    // handler runs.
+    sig.set(() => {
+      hits += 100
+    })
+    await new Promise<void>(r => queueMicrotask(r))
+    fireClick(container.querySelector("button")!)
+    expect(hits).toBe(112)
+    dispose()
+    container.remove()
+  })
+
+  it("clearing a signal-bound capture handler removes the direct listener", async () => {
+    const sig = createSignal<unknown>(() => {})
+    let hits = 0
+    const container = document.createElement("div")
+    document.body.appendChild(container)
+    const dispose = render(
+      jsx("div", { onClickCapture: sig, children: button(() => hits++) }) as Node,
+      container,
+    )
+    sig.set(() => {
+      hits += 10
+    })
+    await new Promise<void>(r => queueMicrotask(r))
+    fireClick(container.querySelector("button")!)
+    expect(hits).toBe(11)
+
+    sig.set(null)
+    await new Promise<void>(r => queueMicrotask(r))
+    fireClick(container.querySelector("button")!)
+    // Capture is gone; only the target handler runs.
+    expect(hits).toBe(12)
     dispose()
     container.remove()
   })
@@ -373,5 +407,124 @@ describe("event delegation", () => {
     expect(outer).toBe(1)
     disposeOuter()
     outerContainer.remove()
+  })
+})
+
+describe("event delegation — target contract", () => {
+  it("delegated handlers receive the real target and the element that owns the handler as currentTarget", () => {
+    const seen: Array<{ target: string; currentTarget: string }> = []
+    const container = document.createElement("div")
+    document.body.appendChild(container)
+    const dispose = render(
+      jsx("div", {
+        onClick: (e: Event) => {
+          seen.push({
+            target: (e.target as Element).tagName,
+            currentTarget: (e.currentTarget as Element).tagName,
+          })
+        },
+        children: button(() => {}),
+      }) as Node,
+      container,
+    )
+    fireClick(container.querySelector("button")!)
+    expect(seen).toEqual([{ target: "BUTTON", currentTarget: "DIV" }])
+    dispose()
+    container.remove()
+  })
+
+  it("delegates input events: typing reaches the handler with the live element value", async () => {
+    let fired = 0
+    let seen = ""
+    const value = createSignal("")
+    const container = document.createElement("div")
+    document.body.appendChild(container)
+    const dispose = render(
+      jsx("input", {
+        value,
+        onInput: (e: Event) => {
+          fired++
+          seen = (e.target as HTMLInputElement).value
+        },
+      }) as Node,
+      container,
+    )
+    const input = container.querySelector("input")!
+    input.value = "typed"
+    input.dispatchEvent(new window.InputEvent("input", { bubbles: true }))
+    expect(fired).toBe(1)
+    expect(seen).toBe("typed")
+    dispose()
+    container.remove()
+  })
+
+  it("signal-bound input handler is replaced, not accumulated", async () => {
+    const handler = createSignal<unknown>((e: Event) => {
+      seen.push(`a:${(e.target as HTMLInputElement).value}`)
+    })
+    const seen: string[] = []
+    const container = document.createElement("div")
+    document.body.appendChild(container)
+    const dispose = render(jsx("input", { onInput: handler }) as Node, container)
+    const input = container.querySelector("input")!
+    input.value = "one"
+    input.dispatchEvent(new window.InputEvent("input", { bubbles: true }))
+    handler.set((e: Event) => {
+      seen.push(`b:${(e.target as HTMLInputElement).value}`)
+    })
+    await new Promise<void>(r => queueMicrotask(r))
+    input.value = "two"
+    input.dispatchEvent(new window.InputEvent("input", { bubbles: true }))
+    expect(seen).toEqual(["a:one", "b:two"])
+    dispose()
+    container.remove()
+  })
+
+  it("a stale dispose from a re-rendered container does not remove the newer root's listeners", () => {
+    let clicks = 0
+    const container = document.createElement("div")
+    document.body.appendChild(container)
+    const disposeFirst = render(
+      button(() => clicks++),
+      container,
+    )
+    const disposeSecond = render(
+      button(() => clicks++),
+      container,
+    )
+    // Superseded render's disposer must not detach the current delegation root.
+    disposeFirst()
+    fireClick(container.querySelector("button")!)
+    expect(clicks).toBe(1)
+    const detached = container.querySelector("button")!
+    disposeSecond()
+    fireClick(detached)
+    expect(clicks).toBe(1)
+    container.remove()
+  })
+
+  it("stopImmediatePropagation in a delegated handler stops ancestor handlers", () => {
+    // The delegated walk sits on the root listener, after the native dispatch
+    // path; it must treat stopImmediatePropagation like a native bubble walk.
+    const order: string[] = []
+    const container = document.createElement("div")
+    document.body.appendChild(container)
+    const dispose = render(
+      jsx("div", {
+        onClick: () => order.push("parent"),
+        children: jsx("button", {
+          onClick: (e: Event) => {
+            order.push("child")
+            e.stopImmediatePropagation()
+          },
+          children: "b",
+        }),
+      }) as Node,
+      container,
+    )
+    fireClick(container.querySelector("button")!)
+    expect(order).toEqual(["child"])
+    dispose()
+    container.remove()
   })
 })

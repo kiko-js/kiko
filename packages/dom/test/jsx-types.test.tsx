@@ -3,15 +3,16 @@ import { describe, it, expect, beforeAll } from "bun:test"
 import { jsx, Fragment, type Component, type JSX } from "../src/jsx-runtime"
 import { realizeLazy as realize } from "../src/lazy-node"
 import { createSignal } from "../src/signal"
-import { Show } from "../src/flow"
+import { Show, For } from "../src/flow"
 
 beforeAll(async () => {
   await import("./setup")
 })
 
-// This file is a compile-time check as much as a runtime one: the JSX below
-// must type-check against `JSX.IntrinsicElements` and the generic `Component`.
-
+// This file is a compile-time contract as much as a runtime one: the JSX below
+// must type-check against `JSX.IntrinsicElements` and the generic `Component`,
+// and the `@ts-expect-error` cases must stay errors (if the type surface
+// regresses to `any`, the directive itself fails the build).
 describe("JSX types", () => {
   it("types an intrinsic element with attrs, children, ref, and events", () => {
     const ref: { current: HTMLInputElement | null } = { current: null }
@@ -30,16 +31,34 @@ describe("JSX types", () => {
     expect(ref.current).toBe(el)
   })
 
-  it("rejects an event handler with the wrong type (type-level)", () => {
+  it("rejects a wrongly typed event handler at the call site", () => {
     // @ts-expect-error onClick must be a MouseEvent handler, not a number
     const bad: NonNullable<JSX.IntrinsicElements["div"]["onClick"]> = 123
     void bad
   })
 
-  it("rejects a component called with missing required props (type-level)", () => {
+  it("rejects a component called with missing required props", () => {
     type Needs = { name: string }
     // @ts-expect-error missing `name`
     const bad: Parameters<Component<Needs>>[0] = {}
+    void bad
+  })
+
+  it("rejects a class component (kiko only has function components)", () => {
+    class Legacy {
+      render(): Node {
+        return document.createTextNode("x")
+      }
+    }
+    // @ts-expect-error class components are not valid JSX element types
+    const bad = <Legacy />
+    void bad
+  })
+
+  it("rejects an invalid `when`/`children` mismatch on Show", () => {
+    const user = createSignal<{ name: string } | null>(null)
+    // @ts-expect-error `u` is inferred as { name: string }, so `.nope` does not exist
+    const bad = Show({ when: user, children: (u: { name: string }) => u.nope })
     void bad
   })
 
@@ -81,5 +100,15 @@ describe("JSX types", () => {
     // `u` must infer as SessionUser: an implicit-any here fails typecheck (TS7006).
     const frag = Show({ when: user, children: u => jsx("span", { children: u.name }) })
     expect(frag.textContent).toBe("Ada")
+  })
+
+  it("infers the keyed For item accessor type from `each`", () => {
+    const rows = createSignal<{ id: number; label: string }[]>([])
+    const frag = For({
+      each: rows,
+      getKey: row => row.id,
+      children: row => jsx("span", { children: row().label }),
+    })
+    expect(frag.childNodes.length).toBe(1)
   })
 })

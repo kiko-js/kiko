@@ -84,6 +84,201 @@ describe("history adapters share identical method semantics", () => {
   })
 })
 
+describe("path history base + state boundaries", () => {
+  beforeEach(() => {
+    window.history.replaceState(null, "", "/")
+  })
+
+  it("does not strip a base that only shares a string prefix", () => {
+    // "/app2..." is a different deployment root: the base must not be treated
+    // as a prefix match, or the route would silently become "2/search".
+    window.history.replaceState(null, "", "/app2/search")
+    expect(createPathHistory("/app").location.get().path).toBe("/app2/search")
+    // A sibling segment below no base is left untouched as well.
+    window.history.replaceState(null, "", "/other")
+    expect(createPathHistory("/app").location.get().path).toBe("/other")
+  })
+
+  it("strips the base from the exact base path (root route) and nested paths", () => {
+    window.history.replaceState(null, "", "/app")
+    expect(createPathHistory("/app").location.get().path).toBe("/")
+    window.history.replaceState(null, "", "/app/")
+    expect(createPathHistory("/app").location.get().path).toBe("/")
+    window.history.replaceState(null, "", "/app/users/42")
+    expect(createPathHistory("/app").location.get().path).toBe("/users/42")
+  })
+
+  it("push prepends the base and normalizes a path without a leading slash", () => {
+    const history = createPathHistory("/app")
+    history.push("search?q=1")
+    expect(window.location.pathname).toBe("/app/search")
+    expect(window.location.search).toBe("?q=1")
+    expect(history.location.get().path).toBe("/search?q=1")
+  })
+
+  it("push accepts a same-origin absolute URL without prepending the base", () => {
+    // buildFullPath's absolute-URL escape hatch must not double-prefix the base.
+    const history = createPathHistory("/app")
+    history.push("http://localhost/search?q=1")
+    expect(window.location.pathname).toBe("/search")
+    expect(window.location.search).toBe("?q=1")
+    expect(history.location.get().path).toBe("/search?q=1")
+  })
+
+  it("round-trips user state and entry scroll together, preserving user state", () => {
+    const history = createPathHistory()
+    history.push("/a", { draft: "keep" })
+    expect(history.location.get().state).toEqual({ draft: "keep" })
+    expect(history.getEntryScroll()).toBeUndefined()
+
+    history.setEntryScroll({ top: 120, left: 8 })
+    expect(history.location.get().state).toEqual({ draft: "keep" })
+    expect(history.getEntryScroll()).toEqual({ top: 120, left: 8 })
+
+    // A second scroll write updates the same entry instead of losing user state.
+    history.setEntryScroll({ top: 400, left: 0 })
+    expect(window.history.state).toEqual({
+      __kiko__: { user: { draft: "keep" }, scroll: { top: 400, left: 0 } },
+    })
+    expect(history.getEntryScroll()).toEqual({ top: 400, left: 0 })
+  })
+
+  it("treats external (unwrapped) history state as raw user state", () => {
+    // Another script or an SSR page wrote plain state without the __kiko__ wrapper.
+    window.history.replaceState({ token: "x" }, "", "/a")
+    const history = createPathHistory()
+    expect(history.location.get().state).toEqual({ token: "x" })
+    expect(history.getEntryScroll()).toBeUndefined()
+    // Writing scroll wraps the external state but keeps it as user state.
+    history.setEntryScroll({ top: 5, left: 0 })
+    expect(history.location.get().state).toEqual({ token: "x" })
+    expect(history.getEntryScroll()).toEqual({ top: 5, left: 0 })
+  })
+
+  it("syncs location and state from a popstate event", () => {
+    const history = createPathHistory()
+    history.push("/a", { page: 1 })
+    history.push("/b", { page: 2 })
+    window.history.back()
+    window.dispatchEvent(new Event("popstate"))
+    expect(history.location.get().path).toBe("/a")
+    expect(history.location.get().state).toEqual({ page: 1 })
+    history.dispose()
+  })
+})
+
+describe("hash history replace and entry scroll", () => {
+  beforeEach(() => {
+    window.history.replaceState(null, "", "/")
+    window.history.replaceState(null, "", "#/")
+  })
+
+  it("replace overwrites the hash URL and location without adding an entry", () => {
+    window.history.replaceState(null, "", "#/a")
+    const history = createHashHistory()
+    const before = window.history.length
+    history.replace("/b?x=1#frag", { from: "replace" })
+    expect(window.location.hash).toBe("#/b?x=1#frag")
+    expect(history.location.get().path).toBe("/b?x=1")
+    expect(history.location.get().hash).toBe("frag")
+    expect(history.location.get().state).toEqual({ from: "replace" })
+    expect(window.history.length).toBe(before)
+  })
+
+  it("persists entry scroll on the current hash entry while keeping user state", () => {
+    window.history.replaceState(null, "", "#/a")
+    const history = createHashHistory()
+    history.replace("/a", { tab: "info" })
+    history.setEntryScroll({ top: 33, left: 0 })
+    // The write must stay in hash mode: the pathname/search must not be touched.
+    expect(window.location.hash).toBe("#/a")
+    expect(window.location.pathname).toBe("/")
+    expect(history.getEntryScroll()).toEqual({ top: 33, left: 0 })
+    expect(history.location.get().state).toEqual({ tab: "info" })
+  })
+
+  it("splits #frag out of the hash path and defaults an empty hash to /", () => {
+    window.history.replaceState(null, "", "#")
+    expect(createHashHistory().location.get().path).toBe("/")
+    window.history.replaceState(null, "", "#/docs#section")
+    const history = createHashHistory()
+    expect(history.location.get()).toMatchObject({ path: "/docs", hash: "section" })
+  })
+})
+
+describe("adapter back/forward/go semantics", () => {
+  beforeEach(() => {
+    window.history.replaceState(null, "", "/")
+  })
+
+  it("path history back/forward/go drive history and sync on popstate", () => {
+    window.history.replaceState(null, "", "/a")
+    const history = createPathHistory()
+    history.push("/b")
+    history.push("/c")
+    expect(history.location.get().path).toBe("/c")
+
+    history.back()
+    expect(window.location.pathname).toBe("/b")
+    window.dispatchEvent(new Event("popstate"))
+    expect(history.location.get().path).toBe("/b")
+
+    history.forward()
+    expect(window.location.pathname).toBe("/c")
+    window.dispatchEvent(new Event("popstate"))
+    expect(history.location.get().path).toBe("/c")
+
+    history.go(-2)
+    expect(window.location.pathname).toBe("/a")
+    window.dispatchEvent(new Event("popstate"))
+    expect(history.location.get().path).toBe("/a")
+    history.dispose()
+  })
+
+  it("hash history back/forward/go drive the hash and sync on hashchange", () => {
+    window.history.replaceState(null, "", "#/a")
+    const history = createHashHistory()
+    history.push("/b")
+    history.push("/c")
+    expect(history.location.get().path).toBe("/c")
+
+    history.back()
+    expect(window.location.hash).toBe("#/b")
+    window.dispatchEvent(new Event("hashchange"))
+    expect(history.location.get().path).toBe("/b")
+
+    history.forward()
+    expect(window.location.hash).toBe("#/c")
+    window.dispatchEvent(new Event("hashchange"))
+    expect(history.location.get().path).toBe("/c")
+
+    history.go(-2)
+    expect(window.location.hash).toBe("#/a")
+    window.dispatchEvent(new Event("hashchange"))
+    expect(history.location.get().path).toBe("/a")
+    history.dispose()
+  })
+
+  it("memory history back/forward/go clamp at the stack edges", () => {
+    const history = createMemoryHistory("/a")
+    history.push("/b")
+    history.push("/c")
+    expect(history.location.get().path).toBe("/c")
+
+    history.back()
+    expect(history.location.get().path).toBe("/b")
+    history.forward()
+    expect(history.location.get().path).toBe("/c")
+    history.go(-5)
+    expect(history.location.get().path).toBe("/a")
+    history.go(5)
+    expect(history.location.get().path).toBe("/c")
+    // Edges are no-ops that do not throw.
+    history.forward()
+    expect(history.location.get().path).toBe("/c")
+  })
+})
+
 describe("memory history", () => {
   it("push/go/back work entirely in memory", () => {
     const memory = createMemoryHistory("/")

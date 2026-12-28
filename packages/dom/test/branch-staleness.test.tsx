@@ -6,7 +6,7 @@
  * 修复依赖 jsx-runtime 的快照注册表(swap 时按 old 反查宿主数组补丁)。
  */
 import { describe, it, expect, beforeAll, afterAll } from "bun:test"
-import { jsx } from "../src/jsx-runtime"
+import { jsx, cleanupWatchers } from "../src/jsx-runtime"
 import { Show, For } from "../src/flow"
 import { createSignal } from "../src/signal"
 import { renderToFragment, ssrRuntime } from "../src/ssr"
@@ -447,5 +447,151 @@ describe("nested control-flow snapshot staleness", () => {
     await flush()
     expect(container.innerHTML).toBe("<!--show-->none")
     dispose()
+  })
+})
+
+describe("branch staleness — additional hidden/detached cases", () => {
+  it("multi-node inner Show flips: visible, then outer hides, inner flips while hidden", async () => {
+    const outer = createSignal(true)
+    const inner = createSignal(true)
+    const el = jsx("div", {
+      children: Show({
+        when: outer,
+        fallback: "outer-off",
+        children: [
+          "A",
+          Show({
+            when: inner,
+            fallback: [jsx("i", { children: "i-off" }), jsx("b", { children: "2" })],
+            children: [jsx("span", { children: "on1" }), jsx("span", { children: "on2" })],
+          }),
+          "Z",
+        ],
+      }),
+    }) as HTMLElement
+    expect(el.textContent).toBe("Aon1on2Z")
+    inner.set(false)
+    await flush()
+    expect(el.textContent).toBe("Ai-off2Z")
+    inner.set(true)
+    await flush()
+    expect(el.textContent).toBe("Aon1on2Z")
+
+    // Hide the outer branch, then flip the multi-node inner branch while
+    // detached (the outer snapshot must be patched with both new nodes).
+    outer.set(false)
+    await flush()
+    inner.set(false)
+    await flush()
+    outer.set(true)
+    await flush()
+    expect(el.textContent).toBe("Ai-off2Z")
+    // And again while visible after the re-show: the patched snapshot must be
+    // re-linked, otherwise a second inner flip misses the outer host array.
+    inner.set(true)
+    await flush()
+    expect(el.textContent).toBe("Aon1on2Z")
+    outer.set(false)
+    await flush()
+    expect(el.textContent).toBe("outer-off")
+  })
+
+  it("signal child inside a hidden retained Show keeps updating when shown again", async () => {
+    const outer = createSignal(true)
+    const label = createSignal("a")
+    const el = jsx("div", {
+      children: Show({ when: outer, fallback: "off", children: ["[", label, "]"] }),
+    }) as HTMLElement
+    expect(el.textContent).toBe("[a]")
+    outer.set(false)
+    await flush()
+    expect(el.textContent).toBe("off")
+
+    // Mutate the signal while the static branch is retained away: the detached
+    // binding must patch the retained snapshot, not vanish.
+    label.set("b")
+    await flush()
+    outer.set(true)
+    await flush()
+    expect(el.textContent).toBe("[b]")
+    label.set("c")
+    await flush()
+    expect(el.textContent).toBe("[c]")
+  })
+
+  it("function Show toggled while hidden re-renders on re-show with fresh children", async () => {
+    const outer = createSignal(true)
+    const inner = createSignal(true)
+    const el = jsx("div", {
+      children: Show({
+        when: outer,
+        fallback: "outer-off",
+        children: () => [
+          "A",
+          Show({
+            when: inner,
+            fallback: "i-off",
+            children: () => [jsx("span", { children: "x" }), jsx("span", { children: "y" })],
+          }),
+          "Z",
+        ],
+      }),
+    }) as HTMLElement
+    expect(el.textContent).toBe("AxyZ")
+
+    // Function children are fully cleaned when the outer branch swaps out, so
+    // the inner flip while detached is ignored; re-showing rebuilds it.
+    outer.set(false)
+    await flush()
+    inner.set(false)
+    await flush()
+    outer.set(true)
+    await flush()
+    expect(el.textContent).toBe("Ai-offZ")
+
+    inner.set(true)
+    await flush()
+    expect(el.textContent).toBe("AxyZ")
+    outer.set(false)
+    await flush()
+    expect(el.textContent).toBe("outer-off")
+  })
+
+  it("unmounted function Show cleans up its detached signal snapshot (no resurrection)", async () => {
+    const outer = createSignal(true)
+    const label = createSignal("a")
+    const el = jsx("div", {
+      children: Show({
+        when: outer,
+        fallback: "off",
+        children: () => ["[", label, "]"],
+      }),
+    }) as HTMLElement
+    expect(el.textContent).toBe("[a]")
+
+    outer.set(false)
+    await flush()
+    expect(el.textContent).toBe("off")
+    // The detached signal binding was cleaned; mutating it must not rebuild
+    // or throw (the old snapshot is gone, the branch rebuilds on re-show).
+    expect(() => label.set("b")).not.toThrow()
+    await flush()
+    expect(el.textContent).toBe("off")
+    outer.set(true)
+    await flush()
+    expect(el.textContent).toBe("[b]")
+  })
+
+  it("removing the whole subtree before a signal write keeps the detached snapshot inert", async () => {
+    const label = createSignal("a")
+    const el = jsx("div", { children: ["[", label, "]"] }) as HTMLElement
+    expect(el.textContent).toBe("[a]")
+    // Detach every node (marker included) without going through cleanup.
+    while (el.firstChild) el.removeChild(el.firstChild)
+    expect(() => label.set("b")).not.toThrow()
+    await flush()
+    // The detached binding must not re-attach itself to the DOM.
+    expect(el.innerHTML).toBe("")
+    cleanupWatchers(el)
   })
 })

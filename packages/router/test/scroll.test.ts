@@ -145,6 +145,72 @@ describe("scrollBehavior", () => {
     expect(window.history.scrollRestoration).toBe("auto")
   })
 
+  it("reports a throwing scrollBehavior handler and still commits the navigation", async () => {
+    const reported: unknown[] = []
+    const prev = globalThis.reportError
+    globalThis.reportError = (e: unknown) => reported.push(e)
+    try {
+      const router = createRouter({
+        mode: "path",
+        routes,
+        scrollBehavior: () => {
+          throw new Error("scroll hook failed")
+        },
+      })
+      await router.navigate("/a")
+      await waitFor(() => reported.length > 0)
+      expect(router.location.get().path).toBe("/a")
+      expect(reported.map(e => (e as Error).message)).toContain("scroll hook failed")
+      router.dispose()
+    } finally {
+      globalThis.reportError = prev
+    }
+  })
+
+  it("saves the scroll position through requestAnimationFrame when available", async () => {
+    const history = createMemoryHistory("/")
+    const router = createRouter({
+      history,
+      routes,
+      scrollBehavior: () => false,
+    })
+    await router.ready
+    const prevRaf = (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame
+    ;(globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame = (cb: () => void) =>
+      setTimeout(cb, 0)
+    try {
+      fakeScrollY = 88
+      window.dispatchEvent(new Event("scroll"))
+      await waitFor(() => history.getEntryScroll()?.top === 88)
+      // Browsers batch scroll writes to the next frame; the position must still
+      // land on the current entry so back/forward can restore it.
+      expect(history.getEntryScroll()).toMatchObject({ top: 88 })
+    } finally {
+      ;(globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame = prevRaf
+      router.dispose()
+      history.dispose()
+    }
+  })
+
+  it("accepts an element reference for el (not only a CSS selector)", async () => {
+    const target = document.createElement("div")
+    document.body.appendChild(target)
+    let calls = 0
+    target.scrollIntoView = (() => {
+      calls++
+    }) as unknown as typeof target.scrollIntoView
+    const router = createRouter({
+      mode: "path",
+      routes,
+      scrollBehavior: () => ({ el: target, behavior: "smooth" }),
+    })
+    await router.navigate("/a")
+    await waitFor(() => calls > 0)
+    expect(calls).toBeGreaterThan(0)
+    router.dispose()
+    target.remove()
+  })
+
   it("works with memory history", async () => {
     const history = createMemoryHistory("/")
     const router = createRouter({

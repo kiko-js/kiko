@@ -3,7 +3,8 @@ import { describe, it, expect, beforeAll } from "bun:test"
 import { jsx } from "../src/jsx-runtime"
 import { render } from "../src/render"
 import { NoSSR } from "../src/flow"
-import { isLazy } from "../src/lazy-node"
+import { isLazy, realizeLazy } from "../src/lazy-node"
+import { createSignal } from "../src/signal"
 import { toArray as childrenToArray, childTag, childProps } from "../src/children"
 
 beforeAll(async () => {
@@ -94,5 +95,46 @@ describe("NoSSR 裸 children", () => {
       host,
     )
     expect(host.textContent).toBe("fn")
+  })
+})
+
+describe("children inspection tools — edge cases", () => {
+  it("keeps a signal opaque in toArray (never evaluates it)", () => {
+    const count = createSignal(1)
+    const out = childrenToArray([count, [jsx("b", { children: "y" })]])
+    expect(out.length).toBe(2)
+    expect(out[0]).toBe(count)
+    // childTag/childProps treat a signal as non-lazy.
+    expect(childTag(count)).toBeUndefined()
+    expect(childProps(count)).toBeUndefined()
+  })
+
+  it("flattens deeply nested arrays and drops empty values at every level", () => {
+    const a = jsx("span", { children: "a" })
+    const b = jsx("span", { children: "b" })
+    const out = childrenToArray([null, [undefined, [[a], false]], true, b])
+    expect(out).toEqual([a, b])
+  })
+
+  it("childProps omits ref (ref is a jsx-layer prop, not passed to the component)", () => {
+    const Card = (props: { title: string }): Node => jsx("span", { children: props.title })
+    const lazy = jsx(Card, { title: "t", ref: () => {} })
+    expect(childProps(lazy)).toEqual({ title: "t" })
+    expect(Object.keys(childProps(lazy) as object)).toEqual(["title"])
+    // The component still receives no ref when realized.
+    const received: Record<string, unknown>[] = []
+    const Spy = (props: Record<string, unknown>): Node => {
+      received.push(props)
+      return jsx("span", { children: "spy" })
+    }
+    realizeLazy(jsx(Spy, { ref: () => {}, title: "x" }))
+    expect(received).toEqual([{ title: "x" }])
+  })
+
+  it("a lazy component with a ref is still a KikoLazy placeholder", () => {
+    const Comp = (): Node => jsx("span", { children: "x" })
+    const lazy = jsx(Comp, { ref: () => {} })
+    expect(isLazy(lazy)).toBe(true)
+    expect(childTag(lazy)).toBe(Comp)
   })
 })

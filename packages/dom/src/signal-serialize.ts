@@ -357,6 +357,9 @@ export function restoreSignals(state: string | SerializedSignalState): void {
       throw new Error('[kiko hydrate] malformed signal state envelope: "s" must be an array')
     }
     values = envelope.s
+    if (envelope.l !== undefined && !Array.isArray(envelope.l)) {
+      throw new Error('[kiko hydrate] malformed signal state envelope: "l" must be an array')
+    }
     lossy = envelope.l ?? []
   } else {
     throw new Error(

@@ -173,6 +173,9 @@ export function createForCore<T>(opts: ForCoreOptions<T>): ForCore<T> {
       for (const entry of core.entries.values()) {
         if (entry.dispose) droppedOwners.push(entry.dispose)
       }
+      // 模式切换（identity → keyed）：旧 plain 条目的 watcher 也一并清理，
+      // 不能只释放 owner——否则旧节点换出后绑定仍留在信号图上。
+      for (const nodes of core.plain.values()) dropped.push(nodes)
       // 模式切换（identity → keyed）：旧 plain 条目的 owner 也一并释放
       droppedOwners.push(...plainOwners.values(), ...extraOwners)
       core.current = reconcileForList(parent, marker, core.current, next, dropped)
@@ -229,6 +232,7 @@ export function createForCore<T>(opts: ForCoreOptions<T>): ForCore<T> {
       }
       // 模式切换（keyed → identity）：旧 keyed 条目的 owner 一并释放
       for (const entry of core.entries.values()) {
+        dropped.push(entry.nodes)
         if (entry.dispose) droppedOwners.push(entry.dispose)
       }
       droppedOwners.push(...extraOwners)

@@ -49,16 +49,25 @@ describe("createSignal", () => {
   })
 
   it("P5: isSignal uses duck-typing, not instanceof (dual-package safe)", () => {
-    // A signal-shaped object from an unrelated `Signal.State` copy (or a hand
-    // rolled one) must still be recognised.
-    const fakeState = Object.create(Signal.State.prototype)
-    fakeState.get = () => 1
-    fakeState.set = () => {}
-    expect(isSignal(fakeState)).toBe(true)
-    // A read-only Computed-shaped object is also recognised.
-    const fakeComputed = Object.create(Signal.Computed.prototype)
-    fakeComputed.get = () => 2
-    expect(isSignal(fakeComputed)).toBe(true)
+    // An unrelated copy of signal-polyfill (or a hand-rolled compatible
+    // implementation) is duck-typed by constructor name + accessor shape.
+    class State {
+      get() {
+        return 1
+      }
+      set() {}
+    }
+    class Computed {
+      get() {
+        return 2
+      }
+    }
+    expect(isSignal(new State())).toBe(true)
+    expect(isSignal(new Computed())).toBe(true)
+    // Same shape without a State/Computed constructor name: get+set is treated
+    // as a State-like signal, get-only is rejected (not writable).
+    expect(isSignal({ get: () => 1, set: () => {} })).toBe(true)
+    expect(isSignal({ get: () => 1 })).toBe(false)
     // A store proxy node (a callable proxy) must NOT be mistaken for a signal.
     const store = createStore({ a: 1 })
     expect(isSignal(store.a)).toBe(false)
@@ -85,5 +94,23 @@ describe("isSignal edge cases", () => {
     expect(isSignal(new Map())).toBe(false)
     expect(isSignal(new Headers())).toBe(false)
     expect(isSignal(new URLSearchParams("a=1"))).toBe(false)
+  })
+
+  it("rejects collection-tagged objects even when they lack has()", () => {
+    // A cross-realm/fake collection can expose only get/set plus a collection
+    // tag (native Map/Set/Headers also have has(), which is rejected earlier).
+    for (const tag of ["Map", "Set", "WeakMap", "WeakSet", "Headers", "URLSearchParams"]) {
+      const forged = { get: () => 1, set: () => {}, [Symbol.toStringTag]: tag }
+      expect(isSignal(forged)).toBe(false)
+    }
+    // Plain object with get+set and a non-collection tag stays a signal.
+    const stateLike = { get: () => 1, set: () => {}, [Symbol.toStringTag]: "StateLike" }
+    expect(isSignal(stateLike)).toBe(true)
+  })
+
+  it("does not treat a callable (function) signal-shaped object as a signal", () => {
+    // Store nodes and other callables must not satisfy the object guard.
+    const callable = Object.assign(() => 1, { get: () => 1, set: () => {} })
+    expect(isSignal(callable)).toBe(false)
   })
 })

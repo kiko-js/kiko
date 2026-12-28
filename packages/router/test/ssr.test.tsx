@@ -3,7 +3,7 @@ import { describe, it, expect, beforeAll, afterAll } from "bun:test"
 import { Router, Link, Outlet, Navigate } from "../src/components"
 import { createRouter } from "../src/router"
 import { createMemoryHistory } from "../src/history"
-import { useRouter } from "../src/hooks"
+import { useLoaderData, useRouter } from "../src/hooks"
 import { withSSRRouter } from "../src/server"
 import { setSSRRuntime } from "@kikojs/dom"
 import { renderToFragment, ssrRuntime } from "../../dom/src/ssr"
@@ -198,6 +198,40 @@ describe("router SSR", () => {
       </Router>
     ))
     expect(html).toBe('<main><a href="/users">Users</a><p>U</p></main>')
+  })
+
+  it("Outlet renders empty until the initial loader resolves, then renders the data", async () => {
+    // SSR must await router.ready before rendering; rendering early must not
+    // execute the route component with a stale/undefined data snapshot.
+    const { promise, resolve } = Promise.withResolvers<string>()
+    let runs = 0
+    const User = (): Node => {
+      runs++
+      const data = useLoaderData<string>()
+      return <p>{data() ?? "loading"}</p>
+    }
+    const router = createRouter({
+      history: createMemoryHistory("/u/1"),
+      routes: [
+        {
+          path: "/u/:id",
+          loader: ({ params }) => {
+            void params
+            return promise
+          },
+          component: User,
+        },
+      ],
+    })
+    const before = await renderToFragment(() => <Outlet router={router} />)
+    expect(before).toBe("")
+    expect(runs).toBe(0)
+    resolve("DATA")
+    await router.ready
+    const after = await renderToFragment(() => <Outlet router={router} />)
+    expect(after).toBe("<p>DATA</p>")
+    expect(runs).toBe(1)
+    router.dispose()
   })
 
   it("component-less layout routes pass through to the child route", async () => {

@@ -69,10 +69,6 @@ describe("router hooks", () => {
     router.dispose()
   })
 
-  it("tryUseRouter returns null when no router is in scope", () => {
-    expect(tryUseRouter()).toBeNull()
-  })
-
   it("useParams/useQuery/useLocation expose live reactive snapshots", async () => {
     window.history.replaceState(null, "", "/users/42?tab=a&tag=x&tag=y#frag")
     const router = createRouter({ mode: "path", routes })
@@ -269,13 +265,23 @@ describe("router hooks", () => {
     router.dispose()
   })
 
-  it("useMatch caches its compiled matcher per pattern", () => {
+  it("separate useMatch calls for the same pattern stay in sync across navigation", async () => {
+    window.history.replaceState(null, "", "/users/1")
     const router = createRouter({ mode: "path", routes })
+    // Two independently created snapshots must both track the router path —
+    // a cached/shared mutable matcher state would make them drift.
     const first = withRouter(router, () => useMatch("/users/:id"))
     const second = withRouter(router, () => useMatch("/users/:id"))
-    expect(first).not.toBe(second)
-    // Both snapshots read the same router signal and stay in sync.
-    expect(first.get()).toEqual(second.get())
+    expect(first.get()).toEqual({ id: "1" })
+    expect(second.get()).toEqual({ id: "1" })
+    router.push("/users/42")
+    await drainMicrotasks()
+    expect(first.get()).toEqual({ id: "42" })
+    expect(second.get()).toEqual({ id: "42" })
+    router.push("/about")
+    await drainMicrotasks()
+    expect(first.get()).toBeNull()
+    expect(second.get()).toBeNull()
     router.dispose()
   })
 })

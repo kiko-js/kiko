@@ -62,11 +62,14 @@ describe("createRouter path mode", () => {
     router.dispose()
   })
 
-  it("replaces current path", async () => {
+  it("replaces current path without adding a history entry", async () => {
     const router = createRouter({ mode: "path", routes: createRoutes() })
+    const before = window.history.length
     router.replace("/about")
     await flushMicrotasks()
     expect(router.location.get().path).toBe("/about")
+    // replace must overwrite the current entry instead of pushing a new one.
+    expect(window.history.length).toBe(before)
     router.dispose()
   })
 
@@ -1014,23 +1017,50 @@ describe("global hook registration details", () => {
   })
 
   it("does not mutate the caller's beforeEach/afterEach arrays", async () => {
-    const before = [() => true]
-    const after = [() => {}]
+    const beforeCalls: string[] = []
+    const afterCalls: string[] = []
+    const before = [
+      () => {
+        beforeCalls.push("before")
+        return true
+      },
+    ]
+    const after = [
+      () => {
+        afterCalls.push("after")
+      },
+    ]
     const router = createRouter({
       mode: "path",
       routes: createRoutes(),
       beforeEach: before,
       afterEach: after,
     })
+    // Registering/removing router-level hooks must not splice the arrays the
+    // caller still owns (they may be shared/reused).
     const stop = router.beforeEach(() => true)
     stop()
     expect(before.length).toBe(1)
     expect(after.length).toBe(1)
+    // The original hooks still work after the router-level mutations.
+    await router.ready
+    beforeCalls.length = 0
+    afterCalls.length = 0
+    await router.navigate("/about")
+    expect(router.location.get().path).toBe("/about")
+    expect(beforeCalls).toEqual(["before"])
+    expect(afterCalls).toEqual(["after"])
     router.dispose()
+    // Leave the shared window history at a known location for following tests.
+    window.history.replaceState(null, "", "/")
   })
 })
 
 describe("applyScroll error isolation", () => {
+  beforeEach(() => {
+    window.history.replaceState(null, "", "/")
+  })
+
   it("reports a throwing scrollTo and keeps navigating", async () => {
     const reported: unknown[] = []
     const prevReport = globalThis.reportError
