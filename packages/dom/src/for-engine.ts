@@ -91,7 +91,7 @@ function reconcileForList(
   }
   // 外层展平快照持有本表全部节点:先补丁(去 dropped、入新节点、更新顺序),
   // 外层后续换出的 removeChild 才不会踩到脱离节点、也不会漏掉新条目
-  syncSnapshots(currentNodes, next)
+  syncSnapshots(currentNodes, next, marker)
   if (!parent) {
     untrackSnapshot(currentNodes)
     trackSnapshot(next)

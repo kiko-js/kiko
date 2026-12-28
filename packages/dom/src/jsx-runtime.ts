@@ -308,8 +308,26 @@ export function untrackSnapshot(nodes: Node[]): void {
   }
 }
 
-export function syncSnapshots(old: Node[], next: Node[]): number {
-  if (old.length === 0) return 0
+export function syncSnapshots(old: Node[], next: Node[], marker?: Node): number {
+  if (old.length === 0) {
+    if (next.length === 0 || !marker) return 0
+    // 空区域变非空:外层快照(Show 静态分支 / For 条目 / signal 子节点等)里
+    // 只登记了本控制流的 marker,新节点没有可反查的旧节点。按 marker 找回
+    // 所有持有它的宿主快照,把 next 插到 marker 之后——否则这些快照停留在
+    // 「只有 marker」的状态,外层换出/清理时会漏掉后续填入的节点。
+    const set = nodeSnapshots.get(marker)
+    if (!set) return 0
+    let patched = 0
+    for (const arr of set) {
+      if (arr === old || arr === next) continue
+      const idx = arr.indexOf(marker)
+      if (idx === -1 || arr.lastIndexOf(marker) !== idx) continue
+      arr.splice(idx + 1, 0, ...next)
+      linkSnapshot(arr, next)
+      patched++
+    }
+    return patched
+  }
   // 收集期先做长度过滤:hits ≤ arr.length,装不下整批 old 的数组必然
   // 拒绝,提前跳过(For 协调时数千条目数组否则全部进 targets 再被全扫)。
   // oldSet 延迟到确有 target 再分配:顶层无嵌套翻转时 targets 恒空,
@@ -387,7 +405,7 @@ export function swapNodes(marker: Node, old: Node[], next: Node[]): Node[] {
   trackSnapshot(next)
   // 先补丁后动 DOM:宿主快照(swapBranch 的 old / For 条目)可能正持有本批
   // 被移除的节点,替换后它们的 removeChild 才不会踩到已脱离的节点。
-  const patched = syncSnapshots(old, next)
+  const patched = syncSnapshots(old, next, marker)
   const parent = marker.parentNode
   if (!parent) {
     // 区域被祖先保留(如外层 Show 静态分支换出):祖先快照已被补丁为 next,
@@ -454,7 +472,7 @@ function placeNodesAfterMarker(
  */
 export function swapBranch(marker: Node, old: Node[], next: Node[], retainOld: boolean): Node[] {
   trackSnapshot(next)
-  const patched = syncSnapshots(old, next)
+  const patched = syncSnapshots(old, next, marker)
   const parent = marker.parentNode
   if (!parent) {
     // 同 swapNodes 的 detached 分支:祖先快照已补丁为 next。old 按保留语义

@@ -310,4 +310,142 @@ describe("nested control-flow snapshot staleness", () => {
     await flush()
     expect(el.textContent).toBe("[in-on]")
   })
+
+  // 空区域陷阱:外层快照里只登记了内层控制流的 marker(区域初始为空),
+  // 内层随后填入的节点没有任何旧节点可供反查,外层换出时会漏掉它们。
+  it("empty For inside Show fills after mount, then Show hides", async () => {
+    const show = createSignal(true)
+    const items = createSignal<string[]>([])
+    const el = jsx("div", {
+      children: Show({
+        when: show,
+        fallback: "none",
+        children: For({ each: items, children: (x: string) => jsx("span", { children: x }) }),
+      }),
+    }) as HTMLElement
+    items.set(["a", "b"])
+    await flush()
+    expect(el.textContent).toBe("ab")
+
+    show.set(false)
+    await flush()
+    // 修复前:外层快照只有 <!--for--> marker,新条目节点残留
+    expect(el.innerHTML).toBe("<!--show-->none")
+    expect(el.querySelectorAll("span").length).toBe(0)
+
+    show.set(true)
+    await flush()
+    expect(el.textContent).toBe("ab")
+  })
+
+  it("signal child starting empty inside Show, then filled, then Show hides", async () => {
+    const outer = createSignal(true)
+    const inner = createSignal<unknown>(null)
+    const el = jsx("div", {
+      children: Show({ when: outer, fallback: "outer-off", children: ["[", inner, "]"] }),
+    }) as HTMLElement
+    inner.set(jsx("span", { children: "x" }))
+    await flush()
+    outer.set(false)
+    await flush()
+    // 修复前:信号子节点的 span 残留在 fallback 之后
+    expect(el.textContent).toBe("outer-off")
+    expect(el.querySelector("span")).toBeNull()
+  })
+
+  it("For entry with inner Show: inspector inserted, unselected, then outer Show hides", async () => {
+    const { Signal } = await import("signal-polyfill")
+    const show = createSignal(true)
+    const items = createSignal(["a", "b"])
+    const checked = createSignal<Record<string, boolean>>({})
+    const el = jsx("div", {
+      children: Show({
+        when: show,
+        fallback: "none",
+        children: For({
+          each: items,
+          getKey: (x: string) => x,
+          children: (get: () => string) => {
+            const id = get()
+            const checkedSignal = new Signal.Computed(() => checked.get()[id] ?? false)
+            return [
+              jsx("label", {
+                children: jsx("input", {
+                  type: "checkbox",
+                  checked: new Signal.Computed(() => checked.get()[id] ?? false),
+                }),
+              }),
+              Show({
+                when: checkedSignal,
+                children: () => jsx("div", { children: `inspector-${id}` }),
+              }),
+            ]
+          },
+        }),
+      }),
+    }) as HTMLElement
+
+    checked.set({ a: true })
+    await flush()
+    checked.set({ a: true, b: true })
+    await flush()
+    checked.set({ b: true })
+    await flush()
+    expect(el.textContent).toContain("inspector-b")
+    expect(el.textContent).not.toContain("inspector-a")
+
+    show.set(false)
+    await flush()
+    // 修复前:b 的检查器(内层空白 Show 后来填入)残留在 fallback 之后
+    expect(el.innerHTML).toBe("<!--show-->none")
+
+    show.set(true)
+    await flush()
+    expect(el.textContent).toContain("inspector-b")
+    expect(el.textContent).not.toContain("inspector-a")
+  })
+
+  it("hydrate: empty For inside Show fills after hydration, then Show hides", async () => {
+    setSSRRuntime(ssrRuntime)
+    const container = document.createElement("div")
+    try {
+      container.innerHTML = await renderToFragment(() =>
+        Show({
+          when: true,
+          fallback: "none",
+          children: For({ each: ["a"], children: (x: string) => jsx("span", { children: x }) }),
+        }),
+      )
+    } finally {
+      setSSRRuntime(null)
+    }
+
+    const show = createSignal(true)
+    const items = createSignal<string[]>(["a"])
+    const dispose = hydrate(
+      () =>
+        Show({
+          when: show as never,
+          fallback: "none",
+          children: For({
+            each: items,
+            children: (x: string) => jsx("span", { children: x }),
+          }),
+        }),
+      container,
+    )
+    expect(container.textContent).toBe("a")
+
+    items.set([])
+    await flush()
+    expect(container.textContent).toBe("")
+    items.set(["b", "c"])
+    await flush()
+    expect(container.textContent).toBe("bc")
+
+    show.set(false)
+    await flush()
+    expect(container.innerHTML).toBe("<!--show-->none")
+    dispose()
+  })
 })
