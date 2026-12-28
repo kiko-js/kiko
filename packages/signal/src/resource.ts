@@ -19,6 +19,13 @@ export interface ResourceOptions<T> {
   initial?: T
   /** 依赖源 getter：其信号依赖变化时自动重新拉取 */
   source?: () => unknown
+  /**
+   * 手动模式：不创建自动监听 source 的 effect，改由调用方通过
+   * `load()` / `refetch()` 显式驱动拉取，也不随组件 owner 自动 dispose
+   * （由调用方负责 `dispose()`）。路由 loader 需要在提交导航前等待结果、
+   * 且不希望中间态提前暴露时使用。
+   */
+  manual?: boolean
 }
 
 /** 传给 fetcher 的请求上下文：`signal` 在中止/新请求/refetch/dispose 时触发。 */
@@ -33,10 +40,21 @@ export interface Resource<T> {
   loading: Signal.State<boolean>
   /** 最近一次错误；无错误为 null */
   error: Signal.State<unknown>
+  /**
+   * 执行一次拉取并返回本次结果承诺（错误仍经 `error` 信号暴露，不 reject）。
+   * 显式传入 `source` 时使用该值，否则读取 `options.source`（若提供）。
+   */
+  load(source?: unknown): Promise<T | undefined>
   /** 手动重新拉取（使用当前 source 值） */
   refetch(): void
   /** 停止监听与在途请求 */
   dispose(): void
+  /**
+   * 当前（最近一次）拉取的完成承诺：resolve 为本次拉取的数据（错误经
+   * `error` 信号暴露，不 reject）。用于需要在提交前等待数据的场景
+   * （路由 loader 的阻塞语义），或搭配 `refetch()` 显式等待重拉。
+   */
+  readonly ready: Promise<T | undefined>
 }
 
 export function createResource<T>(
@@ -44,14 +62,15 @@ export function createResource<T>(
   options: ResourceOptions<T> = {},
 ): Resource<T> {
   const data = new Signal.State<T | undefined>(options.initial)
-  const loading = new Signal.State<boolean>(true)
+  const loading = new Signal.State<boolean>(!options.manual)
   const error = new Signal.State<unknown>(null)
 
   let seq = 0
   let disposed = false
   let controller: AbortController | null = null
-  async function run(): Promise<void> {
-    if (disposed) return
+  let currentRun: Promise<T | undefined> = Promise.resolve(undefined)
+  async function run(sourceOverride?: unknown, hasSource = false): Promise<T | undefined> {
+    if (disposed) return undefined
     const mySeq = ++seq
     // 新请求开始前中止上一笔在途请求（fetcher 可用 context.signal 取消）。
     controller?.abort()
@@ -63,31 +82,45 @@ export function createResource<T>(
     // loading，而不是变成未处理的同步异常 / unhandled rejection。
     let source: unknown
     try {
-      source = options.source?.()
+      source = hasSource ? sourceOverride : options.source?.()
     } catch (err) {
-      if (disposed || mySeq !== seq) return
+      if (disposed || mySeq !== seq) return undefined
       error.set(err)
       loading.set(false)
-      return
+      return undefined
     }
     try {
       // fetcher 在 untrack 内调用：它内部同步读取的信号不应成为本 effect 的
       // 依赖（否则 fetcher 里的任意读取都会触发整笔重新拉取）。source
       // getter 的读取发生在 untrack 之外，依赖仍然保留。
       const value = await untrack(() => fetcher(source, { signal: ac.signal }))
-      if (disposed || mySeq !== seq) return
+      if (disposed || mySeq !== seq) return undefined
       data.set(value)
+      return value
     } catch (err) {
-      if (disposed || mySeq !== seq) return
-      if (ac.signal.aborted) return
+      if (disposed || mySeq !== seq) return undefined
+      if (ac.signal.aborted) return undefined
       error.set(err)
+      return undefined
     } finally {
       if (!disposed && mySeq === seq) loading.set(false)
     }
   }
 
+  /** 启动一次拉取并同步登记为当前 `ready`（effect / load / refetch 共用）。 */
+  function startRun(sourceOverride?: unknown, hasSource = false): Promise<T | undefined> {
+    const promise = run(sourceOverride, hasSource)
+    currentRun = promise
+    return promise
+  }
+
+  /** 显式执行一次拉取：传入 source 时使用该值，否则走 options.source。 */
+  function load(...args: [source?: unknown]): Promise<T | undefined> {
+    return startRun(args[0], args.length > 0)
+  }
+
   function refetch(): void {
-    run()
+    void startRun()
   }
 
   function dispose(): void {
@@ -101,12 +134,28 @@ export function createResource<T>(
     stop()
   }
 
-  const stop = effect(() => {
-    run()
-  })
-  // Inside an effect: dispose when the effect re-runs/disposes. Inside a
-  // component (no effect scope): dispose with the component owner.
-  onCleanup(dispose)
+  // 手动模式不建自动 effect（也不会被组件 owner 自动释放）：由调用方显式
+  // load()/refetch() 与 dispose()。自动模式保持既有的 source 驱动语义。
+  const stop = options.manual
+    ? () => {}
+    : effect(() => {
+        void startRun()
+      })
+  if (!options.manual) {
+    // Inside an effect: dispose when the effect re-runs/disposes. Inside a
+    // component (no effect scope): dispose with the component owner.
+    onCleanup(dispose)
+  }
 
-  return { data, loading, error, refetch, dispose }
+  return {
+    data,
+    loading,
+    error,
+    load,
+    refetch,
+    dispose,
+    get ready() {
+      return currentRun
+    },
+  }
 }

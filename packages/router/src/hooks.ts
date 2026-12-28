@@ -1,4 +1,5 @@
 import {
+  currentFrame,
   currentRouter,
   setActiveRouter as setActiveRouterContext,
   useRouter as useRouterContext,
@@ -98,6 +99,19 @@ export function useMatch(pattern: string): ReactiveSnapshot<RouteParams | null> 
     const matches = matcher.matchAll(router.path.get())
     return matches.length > 0 ? matches[matches.length - 1]!.params : null
   })
+  return toReactive(signal)
+}
+
+/**
+ * 读取当前路由组件所属匹配项的 loader 数据（响应式快照）。组件函数只执行
+ * 一次：参数/query 变化重新运行 loader 后，经快照读取的绑定会更新。路由
+ * 没有 loader 时返回 undefined。可传 `index` 读取匹配链上指定深度的数据。
+ */
+export function useLoaderData<T = unknown>(index?: number): ReactiveSnapshot<T | undefined> {
+  const router = useRouter()
+  const depth = currentFrame()?.depth ?? 0
+  const ownIndex = index ?? Math.max(depth - 1, 0)
+  const signal = new Signal.Computed(() => router.loaderData.get()[ownIndex] as T | undefined)
   return toReactive(signal)
 }
 

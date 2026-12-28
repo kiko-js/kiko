@@ -243,3 +243,65 @@ describe("createResource — abort support", () => {
     resource.dispose()
   })
 })
+
+describe("createResource — manual mode", () => {
+  it("does not auto-load or subscribe until load() is called", async () => {
+    let calls = 0
+    const resource = createResource(
+      async (source: unknown) => {
+        calls++
+        return `got:${String(source)}`
+      },
+      { manual: true },
+    )
+    expect(calls).toBe(0)
+    expect(resource.loading.get()).toBe(false)
+    expect(resource.data.get()).toBeUndefined()
+
+    const result = await resource.load("x")
+    expect(result).toBe("got:x")
+    expect(calls).toBe(1)
+    expect(resource.data.get()).toBe("got:x")
+    expect(await resource.ready).toBe("got:x")
+    resource.dispose()
+  })
+
+  it("refetch re-runs and ready tracks the latest promise", async () => {
+    let calls = 0
+    const resource = createResource(
+      async () => {
+        calls++
+        return calls
+      },
+      { manual: true },
+    )
+    void resource.load()
+    await resource.ready
+    expect(resource.data.get()).toBe(1)
+    resource.refetch()
+    await resource.ready
+    expect(resource.data.get()).toBe(2)
+    resource.dispose()
+  })
+
+  it("source getter is read on explicit load when no override is passed", async () => {
+    const id = createSignal(1)
+    let calls = 0
+    const resource = createResource(
+      async (source: unknown) => {
+        calls++
+        return `v${String(source)}`
+      },
+      { manual: true, source: () => id.get() },
+    )
+    await resource.load()
+    expect(calls).toBe(1)
+    expect(resource.data.get()).toBe("v1")
+    id.set(2)
+    await tick()
+    expect(calls).toBe(1)
+    await resource.load()
+    expect(resource.data.get()).toBe("v2")
+    resource.dispose()
+  })
+})

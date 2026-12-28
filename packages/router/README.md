@@ -62,6 +62,68 @@ const router = createRouter({
 })
 ```
 
+根路由带 `children` 时同理：`path: "*"` 的顶层 catch-all 只作为最终兜底，未匹配路径
+会保留能作为布局前缀的父级匹配项。`router.status` 是响应式状态码（200 / 404 等），
+`router.notFound` 表示是否 404；catch-all 路由缺省为 404，也可以用路由上的
+`status` 字段覆盖。`await router.ready` 落定为 `{ ...location, status, head, notFound }`，
+服务端据此设置 HTTP 响应状态。
+
+### loader / useLoaderData
+
+路由记录的 `loader` 在导航提交前并行执行并**阻塞本次导航**（旧页面保持可见）：
+结果按匹配深度存入 `router.loaderData`，组件通过 `useLoaderData()` 读取响应式快照。
+组件函数仍然只执行一次——参数/query 变化时 loader 重新执行，快照驱动的绑定原地更新：
+
+```tsx
+import { useLoaderData } from "@kikojs/router"
+import { computed } from "@kikojs/signal"
+
+const routes = [
+  {
+    path: "/users/:id",
+    loader: async ({ params, signal }) =>
+      fetch(`/api/users/${params.id}`, { signal }).then(r => r.json()),
+    component: () => {
+      const data = useLoaderData<{ name: string }>()
+      return <h1>{computed(() => data().name)}</h1>
+    },
+  },
+]
+```
+
+- `loader` 接收 `{ params, query, location, route, router, signal }`；`signal` 在新导航
+  覆盖、导航重定向或 router dispose 时 abort（配合 `@kikojs/signal` 的 `createResource`
+  使用的同一套 AbortSignal 约定）。
+- loader 可以抛出或返回 `redirect("/login")` / `redirectReplace(...)`（改为导航到目标）
+  或 `notFound(data?)`（以 404 落定并渲染 catch-all，保留布局前缀的 loader 数据）。
+- 初始路由带 loader 时，`<Outlet>` 会等数据落定再执行路由组件，保证组件首次执行时
+  数据已就绪；普通导航期间旧页面保持挂载，提交时 location 与 loaderData 同时更新。
+- SSR 在水合数据中携带 loader 结果：`serializeRouterData(router)` /
+  `renderRouterDataScript(router)` 生成 `#kiko-router-data` 脚本，客户端自动扫描或通过
+  `createRouter({ hydrationData })` 传入，路径与匹配链一致时直接采用，不重复执行 loader。
+
+### head
+
+路由记录的 `head` 描述 title / meta / links（字符串等价于 `{ title }`）：匹配链上按
+父→子合并（子级 title 覆盖父级，meta / links 追加）。函数形式在 loader 完成后执行，
+可读取本路由的 loader 数据；客户端 `<Router>` 自动同步 `document.head` 并在卸载时清理：
+
+```tsx
+{
+  path: "/posts/:id",
+  loader: ({ params }) => loadPost(params.id),
+  head: ({ data }) => ({
+    title: data.title,
+    meta: [{ name: "description", content: data.summary }],
+  }),
+  component: Post,
+}
+```
+
+服务端在 `await router.ready` 后用 `renderHead(router)`（或 `router.head.get()` 配合
+`renderHead(descriptor)`）输出 `<title>` / `<meta>` / `<link>` HTML 到页面的 `<head>`；
+客户端会采纳同形的服务端标签，不重复插入。
+
 ### 匹配优先级与可选参数
 
 同一层路由按逐段特异性稳定排序（静态段 > 可选参数 > 必选参数 > 通配），与声明顺序无关：
@@ -218,7 +280,8 @@ const stop = hydrate(
 - **创建**：`createRouter(options)`（`mode: "path" | "hash" | "memory"`）、`getRouteProps`
 - **组件**：`Router`、`Link`、`Outlet`、`Navigate`
 - **Hooks**：`useRouter`、`useRoute`、`useParams`、`useQuery`、`useLocation`、`useIsActive`、`useMatch`、`useNavigate`
-- **导航**：`useNavigate`、`redirect`、`redirectReplace`、`buildPath`
+- **数据**：路由 `loader` / `head`、`useLoaderData`、`notFound`、`router.loaderData` / `head` / `status` / `notFound`、`renderHead`、`serializeRouterData`、`renderRouterDataScript`
+- **导航**：`useNavigate`、`redirect`、`redirectReplace`、`notFound`、`buildPath`
 - **守卫**：`createAuthGuard`、`combineGuards`
 - **历史**：`createPathHistory`、`createHashHistory`、`createMemoryHistory`
 - **SSR**：`withSSRRouter`（`@kikojs/router/server`）

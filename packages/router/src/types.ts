@@ -63,6 +63,28 @@ export interface RouteRecord<T extends string = string> {
   /** 匹配成功后渲染的组件 */
   component?: (props: RouteComponentProps<ParamsOf<T>>) => Node
   /**
+   * 路由数据加载器：在导航提交前执行并**阻塞本次导航**（并行加载当前匹配
+   * 链上的所有 loader），结果通过 `useLoaderData()` 以响应式快照读取。
+   * 同一路由身份下参数 / query 变化时组件不会重建，但 loader 会重新执行
+   * 并更新数据。接收 `{ params, query, location, route, router, signal }`，
+   * 可返回任意值或 Promise；`signal` 在新导航覆盖 / router dispose 时 abort。
+   * 也可以抛出 `redirect(...)`（改为导航到目标）或 `notFound()`（404 +
+   * 渲染 catch-all 路由）。
+   */
+  loader?: RouteLoader<unknown, ParamsOf<T>>
+  /**
+   * 路由级 head 描述：title / meta / links。匹配链上的 head 按父→子合并
+   * （子路由的 title 覆盖父路由，meta / links 追加）。函数形式在 loaders
+   * 完成后执行，可读到本路由的 loader 数据；服务端用 `renderHead()` 输出，
+   * 客户端由 `<Router>` 自动写入 `document.head`。
+   */
+  head?: RouteHead<ParamsOf<T>>
+  /**
+   * 该路由的 HTTP 状态码（如 404 / 403）；缺省 200，catch-all（`*`）缺省
+   * 404。通过 `router.status` 读取，供 SSR 设置响应状态。
+   */
+  status?: number
+  /**
    * 切走时离屏保留该路由子树（组件不重跑、状态不丢失），再次进入时原样恢复。
    * 子树内的后代路由标记了 keepAlive 时，祖先层级也会连带保留。
    */
@@ -79,6 +101,69 @@ export interface RouteRecord<T extends string = string> {
   redirect?:
     | NavPath
     | ((to: RouteLocation, from: RouteLocation | null) => NavPath | Promise<NavPath>)
+}
+
+/** loader 执行上下文 */
+export interface LoaderContext<P extends RouteParams = RouteParams> {
+  /** 当前匹配链合并后的路由参数 */
+  params: P
+  query: RouteQuery
+  location: RouteLocation
+  route: RouteRecord
+  router: Router
+  /** 被新导航覆盖 / router dispose / 重定向时 abort */
+  signal: AbortSignal
+}
+
+/** 路由 loader：可在导航提交前阻塞（支持异步） */
+export type RouteLoader<T = unknown, P extends RouteParams = RouteParams> = (
+  context: LoaderContext<P>,
+) => T | Promise<T>
+
+/** head 描述（title / meta / links） */
+export interface HeadDescriptor {
+  title?: string
+  /** 例如 `{ name: "description", content: "..." }` */
+  meta?: ReadonlyArray<Record<string, string>>
+  /** 例如 `{ rel: "canonical", href: "/..." }` */
+  links?: ReadonlyArray<Record<string, string>>
+}
+
+/** head 函数上下文：在 loader 完成后执行，可读取本路由的 loader 数据 */
+export interface HeadContext<P extends RouteParams = RouteParams> extends LoaderContext<P> {
+  /** 本路由 loader 的返回值（无 loader 时为 undefined） */
+  data: unknown
+}
+
+/** 路由 head：静态描述或基于 loader 数据的函数（支持异步） */
+export type RouteHead<P extends RouteParams = RouteParams> =
+  | HeadDescriptor
+  | string
+  | ((context: HeadContext<P>) => HeadDescriptor | string | Promise<HeadDescriptor | string>)
+
+/** `notFound()` 的返回值；loader 抛出它会让导航以 404 落定并渲染 catch-all */
+export interface NotFoundDescriptor {
+  readonly notFound: true
+  data?: unknown
+}
+
+/**
+ * 服务端 → 客户端传递的路由水合数据（loader 数据 / 状态 / head）。
+ * 生产环境由 `serializeRouterData(router)` 生成，客户端 `createRouter`
+ * 通过 `hydrationData` 或页面中的 `kiko-router-data` 脚本恢复。
+ */
+export interface RouterHydrationData {
+  v: 1
+  /** 落定后的完整路径（含 query / hash） */
+  location: string
+  /** 匹配链（按深度顺序），客户端据此校验并还原路由记录 */
+  matched: Array<{ path: string; params: RouteParams }>
+  /** 非 undefined 的 loader 结果；index 对应 matched 下标 */
+  data: Array<{ index: number; value: unknown }>
+  status: number
+  head?: HeadDescriptor | null
+  /** loader 抛出 notFound() 导致的兜底匹配 */
+  notFound?: boolean
 }
 
 /**
@@ -316,12 +401,24 @@ export interface Router {
   readonly matched: Signal.Computed<RouteMatch[]>
   readonly currentRoute: Signal.Computed<RouteRecord | null>
   /**
-   * 初始导航（深链进来的首次守卫管线）落定后 resolve 的最终
-   * `RouteLocation`。守卫重定向会在 resolve 前应用；守卫中止则按当前
-   * 位置 resolve。服务端在 `renderToFragment` 前必须 await 它，否则
-   * 重定向页会按重定向前的内容渲染。
+   * 当前匹配链各路由的 loader 数据（按匹配深度下标；无 loader 的位置为
+   * undefined）。loader 在导航提交前并行执行并阻塞提交，结果写入这里，
+   * 组件通过 `useLoaderData()` 响应式读取。
    */
-  readonly ready: Promise<RouteLocation>
+  readonly loaderData: Signal.State<readonly unknown[]>
+  /** 当前匹配链合并后的 head 描述（无 head 时为 null） */
+  readonly head: Signal.State<HeadDescriptor | null>
+  /** 当前路由的 HTTP 状态码（默认 200；未匹配 / catch-all / notFound 为 404） */
+  readonly status: Signal.Computed<number>
+  /** 当前是否 404（未匹配、catch-all 或 loader 抛出 notFound()） */
+  readonly notFound: Signal.Computed<boolean>
+  /**
+   * 初始导航（深链进来的首次守卫 + loader 管线）落定后 resolve 的最终
+   * 位置与状态。守卫重定向会在 resolve 前应用；守卫中止则按当前位置
+   * resolve。服务端在 `renderToFragment` 前必须 await 它，否则重定向页
+   * 会按重定向前的内容渲染，loader 数据也尚未就绪。
+   */
+  readonly ready: Promise<RouterReadyResult>
   navigate(to: NavPath | number, options?: NavigateOptions): Promise<void>
   push(to: NavPath, state?: unknown): void
   replace(to: NavPath, state?: unknown): void
@@ -354,4 +451,20 @@ export interface RouterOptions {
     | ((to: RouteLocation, from: RouteLocation | null) => void)[]
   /** 基础路径（path 模式下生效） */
   base?: string
+  /**
+   * 服务端 → 客户端的水合数据（`serializeRouterData(router)` 或页面
+   * `kiko-router-data` 脚本）。提供时初始导航匹配且路径一致则不重复执行
+   * loader，直接采用其中的数据 / 状态 / head；不一致时按普通导航重新加载。
+   */
+  hydrationData?: RouterHydrationData | string | null
+}
+
+/** `router.ready` 的落定结果：最终位置 + 状态码 + head */
+export interface RouterReadyResult extends RouteLocation {
+  /** 当前路由的 HTTP 状态码（404 等；服务端据此设置响应状态） */
+  status: number
+  /** 当前匹配链合并后的 head 描述 */
+  head: HeadDescriptor | null
+  /** 是否 404 */
+  notFound: boolean
 }

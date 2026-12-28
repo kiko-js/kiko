@@ -30,6 +30,8 @@ import {
   withFrame,
 } from "./context"
 import { getRouteProps } from "./router"
+import { getRouterDataWait } from "./data-state"
+import { installRouterHead } from "./head"
 import type { KeepAlive, NavPath, RouteMatch, RouteRecord, Router } from "./types"
 
 interface RouterProps {
@@ -57,7 +59,9 @@ export function Router(props: RouterProps): Node {
     // 的 cleanup 会随交换丢失。
     setActiveRouter(router)
     retainRouter(router)
+    const stopHead = installRouterHead(router)
     onHydrateCleanup(() => {
+      stopHead()
       clearActiveRouter(router)
       if (releaseRouter(router)) router.dispose()
     })
@@ -85,7 +89,9 @@ export function Router(props: RouterProps): Node {
   // 永远够不到它。放末尾：children 顺序不变（既有测试依赖 firstChild）。
   const marker = document.createComment("router")
   container.appendChild(marker)
+  const stopHead = installRouterHead(router)
   trackCleanup(marker, () => {
+    stopHead()
     clearActiveRouter(router)
     if (releaseRouter(router)) router.dispose()
   })
@@ -325,6 +331,7 @@ export function Outlet(props: OutletProps): Node {
     // SSR 边界：无 router / 无匹配组件时输出空（客户端同语义）；类型层面
     // Node 在 SSR 下实际为序列化字符串，空即空串。
     if (!staticRouter) return null as unknown as Node
+    if (getRouterDataWait(staticRouter)?.get()) return null as unknown as Node
     const found = findRenderable(staticRouter.matched.get(), depth)
     const component = found?.entry.route.component
     if (!found || !component) return null as unknown as Node
@@ -425,6 +432,9 @@ function attachOutletLoop(
     const router = resolve()
     if (!router)
       return { router: null, component: null, key: null, keep: null, frameDepth: depth + 1 }
+    if (getRouterDataWait(router)?.get()) {
+      return { router, component: null, key: null, keep: null, frameDepth: depth + 1 }
+    }
     const matched = router.matched.get()
     const found = findRenderable(matched, depth)
     const entry = found?.entry

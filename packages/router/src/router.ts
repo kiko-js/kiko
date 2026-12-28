@@ -3,11 +3,18 @@ import { createSignal, effect } from "@kikojs/signal"
 import { createHashHistory, createMemoryHistory, createPathHistory } from "./history"
 import { createMatcher } from "./matcher"
 import { toReactive } from "./reactive"
+import { mergeHeads, normalizeHead } from "./head"
+import { setRouterDataWait } from "./data-state"
+import { isNotFoundHelper, isRedirectHelper } from "./utils"
 import type {
   EntryScroll,
+  HeadDescriptor,
+  HeadContext,
   HistoryAdapter,
   HistoryLocation,
+  LoaderContext,
   NavigateOptions,
+  NotFoundDescriptor,
   RedirectDescriptor,
   RouteComponentProps,
   RouteGuard,
@@ -15,8 +22,12 @@ import type {
   RouteMode,
   RouteParams,
   RouteQuery,
+  RouteMatch,
+  RouteLoader,
   Router,
+  RouterHydrationData,
   RouterOptions,
+  RouterReadyResult,
   ScrollPosition,
 } from "./types"
 import { claimManualScrollRestoration, releaseManualScrollRestoration } from "./history"
@@ -54,6 +65,118 @@ type GuardOutcome = RedirectDescriptor | false | null
 
 /** 一次 commit 管线的落定结果（供初始管线判断是否应用滚动等） */
 type CommitResult = "committed" | "blocked" | "stale" | "noop"
+
+/**
+ * 一次导航的数据阶段结果（loader + head）。`matches` / `values` 已经反映
+ * notFound 兜底后的显示链（catch-all 替换尾部），`notFoundAt` 是当前匹配链
+ * 的替换下标（null 表示未启用 notFound 兜底）。
+ */
+type DataPhase =
+  | {
+      kind: "ok"
+      matches: RouteMatch[]
+      values: unknown[]
+      head: HeadDescriptor | null
+      notFound: boolean
+      /** 显示链与 path 派生链不同（loader notFound 兜底到 catch-all）时写入 matchedOverride */
+      override: RouteMatch[] | null
+    }
+  | { kind: "redirect"; redirect: RedirectDescriptor }
+  | { kind: "stale" }
+  | { kind: "error"; error: unknown }
+
+type LoaderResult =
+  | { kind: "ok"; value: unknown }
+  | { kind: "redirect"; redirect: RedirectDescriptor }
+  | { kind: "notFound"; index: number; data: unknown }
+  | { kind: "error"; error: unknown }
+  | { kind: "aborted" }
+
+const REDIRECT_KEYS = new Set(["path", "replace", "state"])
+
+/** 把控制流描述符与普通返回值区分开（helper 构造的优先识别）。 */
+function isRedirectLike(value: unknown): value is RedirectDescriptor {
+  if (isRedirectHelper(value)) return true
+  if (typeof value !== "object" || value === null) return false
+  const record = value as Record<string, unknown>
+  if (typeof record.path !== "string") return false
+  for (const key of Object.keys(record)) {
+    if (!REDIRECT_KEYS.has(key)) return false
+  }
+  return true
+}
+
+function isNotFoundLike(value: unknown): value is NotFoundDescriptor {
+  return (
+    isNotFoundHelper(value) ||
+    (typeof value === "object" && value !== null && (value as NotFoundDescriptor).notFound === true)
+  )
+}
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    (typeof value === "object" || typeof value === "function") &&
+    value !== null &&
+    typeof (value as { then?: unknown }).then === "function"
+  )
+}
+
+function matchChainDiffers(a: RouteMatch[], b: RouteMatch[]): boolean {
+  if (a.length !== b.length) return true
+  for (let i = 0; i < a.length; i++) {
+    if (a[i]!.route !== b[i]!.route) return true
+  }
+  return false
+}
+
+function sameParams(a: RouteParams, b: RouteParams): boolean {
+  const aKeys = Object.keys(a)
+  const bKeys = Object.keys(b)
+  if (aKeys.length !== bKeys.length) return false
+  for (const key of aKeys) {
+    if (!Object.prototype.hasOwnProperty.call(b, key) || a[key] !== b[key]) return false
+  }
+  return true
+}
+
+function chainHasBlockingData(list: RouteMatch[]): boolean {
+  return list.some(
+    match => match.route.loader !== undefined || typeof match.route.head === "function",
+  )
+}
+
+function parseHydrationData(
+  input: RouterHydrationData | string | null | undefined,
+): RouterHydrationData | null {
+  if (input === null || input === undefined) return null
+  let value: unknown = input
+  if (typeof input === "string") {
+    try {
+      value = JSON.parse(input)
+    } catch {
+      return null
+    }
+  }
+  if (typeof value !== "object" || value === null) return null
+  const data = value as Partial<RouterHydrationData>
+  if (
+    data.v !== 1 ||
+    typeof data.location !== "string" ||
+    typeof data.status !== "number" ||
+    !Array.isArray(data.matched) ||
+    !Array.isArray(data.data)
+  ) {
+    return null
+  }
+  return data as RouterHydrationData
+}
+
+function readHydrationScript(): RouterHydrationData | null {
+  if (typeof document === "undefined") return null
+  const script = document.getElementById("kiko-router-data")
+  if (!script) return null
+  return parseHydrationData(script.textContent)
+}
 
 function normalizeGuardResult(result: boolean | string | RedirectDescriptor | void): GuardOutcome {
   if (result === false) return false
@@ -243,8 +366,17 @@ export function createRouter(options: RouterOptions): Router {
   // 让 matched 及依赖它的订阅不被 query/hash 变化无效化。
   const path = createSignal(initialLocation.path)
 
+  // loader / head 状态。loaderData 按显示匹配链下标存储；matchedOverride 用于
+  // loader 抛出 notFound() 时把叶子替换为 catch-all（路径本身没变，单纯
+  // path 派生的 matched 无法表达）。
+  const loaderData = createSignal<readonly unknown[]>([])
+  const head = createSignal<HeadDescriptor | null>(null)
+  const matchedOverride = createSignal<RouteMatch[] | null>(null)
+  const notFoundFlag = createSignal(false)
+  const statusFixed = createSignal<number | null>(null)
+
   const matched = new Signal.Computed(() => {
-    return matcher.matchAll(path.get())
+    return matchedOverride.get() ?? matcher.matchAll(path.get())
   })
 
   const currentRoute = new Signal.Computed(() => {
@@ -263,11 +395,331 @@ export function createRouter(options: RouterOptions): Router {
 
   const query = new Signal.Computed(() => location.get().query)
 
+  const status = new Signal.Computed(() => {
+    const fixed = statusFixed.get()
+    if (fixed !== null) return fixed
+    if (notFoundFlag.get()) return 404
+    const list = matched.get()
+    const last = list[list.length - 1]
+    if (!last) return 404
+    if (last.route.path === "*") return last.route.status ?? 404
+    // 未完整消费路径（无 catch-all 兜底）也是 404，而不是把部分前缀布局
+    // 当成命中返回 200。
+    if (!matcher.isComplete(path.get())) return 404
+    return last.route.status ?? 200
+  })
+
+  const notFound = new Signal.Computed(() => status.get() === 404)
+
+  const dataWait = createSignal(false)
+
+  /** 当前在途 loader / head 的 AbortController；新导航覆盖或 dispose 时 abort。 */
+  const activeControllers = new Set<AbortController>()
+  function abortActiveLoaders(): void {
+    for (const controller of activeControllers) controller.abort()
+    activeControllers.clear()
+  }
+
+  /** 匹配链上到第 index 项为止合并后的参数（loader / head 的 ctx.params）。 */
+  function paramsUpTo(list: RouteMatch[], index: number): RouteParams {
+    const result: RouteParams = {}
+    for (let i = 0; i <= index && i < list.length; i++) {
+      Object.assign(result, list[i]!.params)
+    }
+    return result
+  }
+
+  function classifyLoaderValue(value: unknown, index: number): LoaderResult {
+    if (isRedirectLike(value)) return { kind: "redirect", redirect: value }
+    if (isNotFoundLike(value)) return { kind: "notFound", index, data: value.data }
+    return { kind: "ok", value }
+  }
+
+  function classifyLoaderError(err: unknown, index: number, signal: AbortSignal): LoaderResult {
+    if (isRedirectLike(err)) return { kind: "redirect", redirect: err }
+    if (isNotFoundLike(err)) return { kind: "notFound", index, data: err.data }
+    if (signal.aborted) return { kind: "aborted" }
+    reportError(err)
+    return { kind: "ok", value: undefined }
+  }
+
+  function evaluateHeadsSync(list: RouteMatch[]): HeadDescriptor | null {
+    let merged: HeadDescriptor | null = null
+    for (const match of list) {
+      const routeHead = match.route.head
+      if (routeHead === undefined || typeof routeHead === "function") continue
+      merged = mergeHeads(merged, normalizeHead(routeHead))
+    }
+    return merged
+  }
+
+  async function evaluateHeadsAsync(
+    list: RouteMatch[],
+    values: unknown[],
+    to: RouteLocation,
+    signal: AbortSignal,
+  ): Promise<HeadDescriptor | null> {
+    let merged: HeadDescriptor | null = null
+    for (let i = 0; i < list.length; i++) {
+      const match = list[i]!
+      const routeHead = match.route.head
+      if (routeHead === undefined) continue
+      if (typeof routeHead === "function") {
+        const context: HeadContext = {
+          params: paramsUpTo(list, i),
+          query: to.query,
+          location: to,
+          route: match.route,
+          router,
+          signal,
+          data: values[i],
+        }
+        try {
+          const result = await routeHead(context)
+          merged = mergeHeads(merged, normalizeHead(result))
+        } catch (err) {
+          // head 出错不阻断导航；控制流描述符也不在 head 里生效。
+          if (!isRedirectLike(err) && !isNotFoundLike(err) && !signal.aborted) {
+            reportError(err)
+          }
+        }
+      } else {
+        merged = mergeHeads(merged, normalizeHead(routeHead))
+      }
+    }
+    return merged
+  }
+
+  function evaluateHeads(
+    list: RouteMatch[],
+    values: unknown[],
+    to: RouteLocation,
+    signal: AbortSignal,
+  ): HeadDescriptor | null | Promise<HeadDescriptor | null> {
+    if (!list.some(match => typeof match.route.head === "function")) {
+      return evaluateHeadsSync(list)
+    }
+    return evaluateHeadsAsync(list, values, to, signal)
+  }
+
+  function finishDataPhase(
+    matches: RouteMatch[],
+    cells: Array<LoaderResult | undefined>,
+    to: RouteLocation,
+    signal: AbortSignal,
+  ): DataPhase | Promise<DataPhase> {
+    const values: unknown[] = new Array(matches.length).fill(undefined)
+    let control:
+      | { kind: "redirect"; redirect: RedirectDescriptor }
+      | { kind: "notFound"; index: number; data: unknown }
+      | null = null
+    for (let i = 0; i < matches.length; i++) {
+      const cell = cells[i]
+      if (!cell) continue
+      if (cell.kind === "ok") {
+        values[i] = cell.value
+      } else if (cell.kind === "redirect" || cell.kind === "notFound") {
+        if (!control) control = cell
+      }
+    }
+    if (control?.kind === "redirect") {
+      return { kind: "redirect", redirect: control.redirect }
+    }
+
+    let display: RouteMatch[] = matches
+    let displayValues: unknown[] = values
+    let notFoundHit = false
+    let override: RouteMatch[] | null = null
+    if (control?.kind === "notFound") {
+      notFoundHit = true
+      const fallback = matcher.matchNotFound(to.path)
+      if (fallback) {
+        // 布局前缀保留原 loader 值；新换入的 catch-all 叶子取 notFound(data)。
+        const mapped: unknown[] = new Array(fallback.length).fill(undefined)
+        for (let i = 0; i < fallback.length; i++) {
+          const entry = fallback[i]!
+          if (i < matches.length && matches[i]!.route === entry.route) {
+            mapped[i] = values[i]
+          }
+        }
+        mapped[fallback.length - 1] = control.data
+        display = fallback
+        displayValues = mapped
+        if (matchChainDiffers(fallback, matches)) override = fallback
+      }
+    }
+
+    const headResult = evaluateHeads(display, displayValues, to, signal)
+    const build = (resolvedHead: HeadDescriptor | null): DataPhase => ({
+      kind: "ok",
+      matches: display,
+      values: displayValues,
+      head: resolvedHead,
+      notFound: notFoundHit,
+      override,
+    })
+    if (isPromiseLike(headResult)) {
+      return Promise.resolve(headResult).then(result => build(result ?? null))
+    }
+    return build(headResult)
+  }
+
+  function runDataPhase(
+    matches: RouteMatch[],
+    to: RouteLocation,
+    parentSignal: AbortSignal,
+  ): DataPhase | Promise<DataPhase> {
+    // 每个 loader 独立 controller（受导航级 controller 联动）：
+    // - redirect：立即中止所有兄弟 loader；
+    // - notFound：只中止比它更深的 loader，保留布局前缀 loader 的数据；
+    // - 新导航 / dispose：导航级 parentSignal 一并中止全部。
+    const controllers: AbortController[] = []
+    for (let i = 0; i < matches.length; i++) {
+      const c = new AbortController()
+      if (parentSignal.aborted) c.abort()
+      else parentSignal.addEventListener("abort", () => c.abort(), { once: true })
+      controllers[i] = c
+    }
+    const cells: Array<LoaderResult | undefined> = new Array(matches.length)
+    const taskByIdx = new Map<number, Promise<void>>()
+    const tasks: Array<Promise<void>> = []
+    let control: { index: number; result: LoaderResult } | null = null
+    let resolveControl: (() => void) | null = null
+    const controlPromise = new Promise<void>(resolve => {
+      resolveControl = resolve
+    })
+    const abortFrom = (index: number): void => {
+      for (let i = index; i < controllers.length; i++) controllers[i]!.abort()
+    }
+    const setControl = (index: number, result: LoaderResult): void => {
+      if (control) return
+      control = { index, result }
+      // redirect 改道时其它 loader 全部作废；notFound 只作废更深层。
+      abortFrom(result.kind === "redirect" ? 0 : index + 1)
+      resolveControl?.()
+    }
+    for (let i = 0; i < matches.length; i++) {
+      const match = matches[i]!
+      const loader = match.route.loader as RouteLoader<unknown> | undefined
+      if (!loader) continue
+      const controller = controllers[i]!
+      const context: LoaderContext = {
+        params: paramsUpTo(matches, i),
+        query: to.query,
+        location: to,
+        route: match.route,
+        router,
+        signal: controller.signal,
+      }
+      let raw: unknown
+      try {
+        raw = loader(context)
+      } catch (err) {
+        const result = classifyLoaderError(err, i, controller.signal)
+        cells[i] = result
+        if (result.kind === "redirect" || result.kind === "notFound") {
+          setControl(i, result)
+          break
+        }
+        continue
+      }
+      if (isPromiseLike(raw)) {
+        const task = Promise.resolve(raw).then(
+          value => {
+            const result = classifyLoaderValue(value, i)
+            cells[i] = result
+            if (result.kind === "redirect" || result.kind === "notFound") {
+              setControl(i, result)
+            }
+          },
+          err => {
+            const result = classifyLoaderError(err, i, controller.signal)
+            cells[i] = result
+            if (result.kind === "redirect" || result.kind === "notFound") {
+              setControl(i, result)
+            }
+          },
+        )
+        taskByIdx.set(i, task)
+        tasks.push(task)
+      } else {
+        const result = classifyLoaderValue(raw, i)
+        cells[i] = result
+        if (result.kind === "redirect" || result.kind === "notFound") {
+          setControl(i, result)
+          break
+        }
+      }
+    }
+
+    const finishWithControl = (): DataPhase | Promise<DataPhase> => {
+      const current = control
+      if (!current) return finishDataPhase(matches, cells, to, parentSignal)
+      if (current.result.kind === "redirect") {
+        // 立即改道，不等兄弟 loader。
+        return { kind: "redirect", redirect: current.result.redirect }
+      }
+      // notFound：等前缀布局的 loader 落定，保留其数据后再替换叶子。
+      const prefix: Array<Promise<void>> = []
+      for (const [index, task] of taskByIdx) {
+        if (index < current.index) prefix.push(task)
+      }
+      return Promise.all(prefix).then(() => finishDataPhase(matches, cells, to, parentSignal))
+    }
+
+    if (control) return finishWithControl()
+    if (tasks.length === 0) return finishDataPhase(matches, cells, to, parentSignal)
+    return Promise.race([Promise.all(tasks), controlPromise]).then(finishWithControl)
+  }
+
   function updateLocation(pathname: string, state: unknown, key: string): void {
     const loc = resolveLocation(pathname, state, key)
     location.set(loc)
     // State.set 对相同值不通知：query/hash 变化时 path 信号保持静默
     if (loc.path !== path.get()) path.set(loc.path)
+  }
+
+  function sameHydratedChain(
+    chain: RouteMatch[],
+    hydrated: Array<{ path: string; params: RouteParams }>,
+  ): boolean {
+    if (chain.length !== hydrated.length) return false
+    for (let i = 0; i < chain.length; i++) {
+      const match = chain[i]!
+      const entry = hydrated[i]!
+      if (match.route.path !== entry.path) return false
+      if (!sameParams(match.params, entry.params)) return false
+    }
+    return true
+  }
+
+  /** 采用服务端序列化的路由数据（loader / head / status）；不匹配返回 false。 */
+  function adoptHydration(input: RouterHydrationData | null | undefined): boolean {
+    const hydration = parseHydrationData(input)
+    if (!hydration) return false
+    if (hydration.location !== initialLocation.fullPath) return false
+    const natural = matcher.matchAll(initialLocation.path)
+    let display: RouteMatch[] | null = null
+    if (hydration.notFound === true) {
+      const fallback = matcher.matchNotFound(initialLocation.path)
+      if (fallback && sameHydratedChain(fallback, hydration.matched)) display = fallback
+      else if (sameHydratedChain(natural, hydration.matched)) display = natural
+    } else if (sameHydratedChain(natural, hydration.matched)) {
+      display = natural
+    }
+    if (!display) return false
+    const values: unknown[] = new Array(display.length).fill(undefined)
+    for (const entry of hydration.data) {
+      if (Number.isInteger(entry.index) && entry.index >= 0 && entry.index < display.length) {
+        values[entry.index] = entry.value
+      }
+    }
+    loaderData.set(values)
+    head.set(hydration.head ?? null)
+    matchedOverride.set(matchChainDiffers(display, natural) ? display : null)
+    notFoundFlag.set(hydration.notFound === true)
+    statusFixed.set(hydration.status)
+    return true
   }
 
   async function runGuards(
@@ -347,6 +799,9 @@ export function createRouter(options: RouterOptions): Router {
     skipLeave = false,
   ): Promise<CommitResult> {
     if (seq !== navigationSeq) return "stale"
+    // 新一次导航覆盖旧的在途 loader（守卫阶段也要中止，否则被快速导航
+    // 取代的 loader 会继续占用请求；自身重定向递归时上一阶段已移除 controller）。
+    abortActiveLoaders()
     if (redirectDepth > MAX_REDIRECT_DEPTH) {
       throw new Error(`Too many redirects when navigating to ${target}`)
     }
@@ -380,6 +835,49 @@ export function createRouter(options: RouterOptions): Router {
     }
 
     if (seq !== navigationSeq) return "stale"
+    // 数据阶段（loader / head）：在提交 location 之前完成，从而"阻塞"导航；
+    // 失败/重定向由数据阶段决定是否提交。无 loader 且无函数 head 时走同步
+    // 快路径，不引入额外微任务。
+    const dataMatches = matcher.matchAll(to.path)
+    let data: DataPhase
+    if (
+      !dataMatches.some(
+        match => match.route.loader !== undefined || typeof match.route.head === "function",
+      )
+    ) {
+      data = {
+        kind: "ok",
+        matches: dataMatches,
+        values: [],
+        head: evaluateHeadsSync(dataMatches),
+        notFound: false,
+        override: null,
+      }
+    } else {
+      abortActiveLoaders()
+      const controller = new AbortController()
+      activeControllers.add(controller)
+      const phase = runDataPhase(dataMatches, to, controller.signal)
+      data = isPromiseLike(phase) ? await phase : phase
+      activeControllers.delete(controller)
+      if (seq !== navigationSeq) return "stale"
+      if (data.kind === "stale") return "stale"
+      if (data.kind === "error") {
+        reportError(data.error)
+        return "blocked"
+      }
+      if (data.kind === "redirect") {
+        return commit(
+          data.redirect.path,
+          { state: data.redirect.state, replace: data.redirect.replace ?? true },
+          redirectDepth + 1,
+          seq,
+          initial,
+          true,
+        )
+      }
+    }
+    if (seq !== navigationSeq) return "stale"
     // 初始管线在没有发生重定向时不需要写 history：location 本来就来自
     // 当前条目，写回会覆盖初始加载期间（守卫 await 期间）已经发生的
     // popstate / 外部导航，并被自写入识别静默吞掉。
@@ -395,6 +893,11 @@ export function createRouter(options: RouterOptions): Router {
       const written = history.location.get()
       if (written !== lastRaw) selfWrites.add(rawKey(written))
     }
+    loaderData.set(data.values)
+    head.set(data.head)
+    matchedOverride.set(data.override)
+    notFoundFlag.set(data.notFound)
+    statusFixed.set(null)
     updateLocation(target, state, to.key)
     // 初始管线不是一次“导航完成”：不触发全局 afterEach（沿用既有语义），
     // 滚动目标由 ready 用条目保存的位置应用（见下方 applyScroll 调用）。
@@ -461,6 +964,8 @@ export function createRouter(options: RouterOptions): Router {
   function dispose(): void {
     if (disposed) return
     disposed = true
+    abortActiveLoaders()
+    dataWait.set(false)
     stopObserving()
     detachScrollListener?.()
     if (scrollOwned) releaseManualScrollRestoration()
@@ -503,6 +1008,7 @@ export function createRouter(options: RouterOptions): Router {
     // 目标条目离开时存储的滚动位置（manual 模式下浏览器不会自动恢复，
     // 此刻页面仍停在原位置，读取安全）
     const savedPosition = scrollHandler ? history.getEntryScroll() : undefined
+    abortActiveLoaders()
     runGuards(to, from)
       .then(async outcome => {
         if (seq !== navigationSeq) return
@@ -521,18 +1027,66 @@ export function createRouter(options: RouterOptions): Router {
           await commit(outcome.path, { state: outcome.state, replace: true }, 0, seq, false, true)
           return
         }
-        updateLocation(to.fullPath, to.state, to.key)
-        for (const hook of [...globalAfter]) {
-          hook(to, from)
-        }
-        void applyScroll(to, from, savedPosition ?? null, seq)
+        await applyExternalData(to, from, seq, savedPosition ?? null)
       })
       .catch(err => {
         reportError(err)
       })
   })
 
-  let ready!: Promise<RouteLocation>
+  /** popstate 等外部变化的数据阶段：守卫通过后先加载数据再同步 location。 */
+  async function applyExternalData(
+    to: RouteLocation,
+    from: RouteLocation | null,
+    seq: number,
+    savedPosition: ScrollPosition | null,
+  ): Promise<void> {
+    const chain = matcher.matchAll(to.path)
+    if (!chainHasBlockingData(chain)) {
+      if (seq !== navigationSeq) return
+      loaderData.set([])
+      head.set(evaluateHeadsSync(chain))
+      matchedOverride.set(null)
+      notFoundFlag.set(false)
+      statusFixed.set(null)
+      updateLocation(to.fullPath, to.state, to.key)
+      for (const hook of [...globalAfter]) hook(to, from)
+      void applyScroll(to, from, savedPosition, seq)
+      return
+    }
+    abortActiveLoaders()
+    const controller = new AbortController()
+    activeControllers.add(controller)
+    const phase = runDataPhase(chain, to, controller.signal)
+    const resolved = isPromiseLike(phase) ? await phase : phase
+    activeControllers.delete(controller)
+    if (seq !== navigationSeq || resolved.kind === "stale") return
+    if (resolved.kind === "error") {
+      reportError(resolved.error)
+      return
+    }
+    if (resolved.kind === "redirect") {
+      await commit(
+        resolved.redirect.path,
+        { state: resolved.redirect.state, replace: true },
+        0,
+        seq,
+        false,
+        true,
+      )
+      return
+    }
+    loaderData.set(resolved.values)
+    head.set(resolved.head)
+    matchedOverride.set(resolved.override)
+    notFoundFlag.set(resolved.notFound)
+    statusFixed.set(null)
+    updateLocation(to.fullPath, to.state, to.key)
+    for (const hook of [...globalAfter]) hook(to, from)
+    void applyScroll(to, from, savedPosition, seq)
+  }
+
+  let ready!: Promise<RouterReadyResult>
   const router: Router = {
     mode,
     base,
@@ -542,6 +1096,10 @@ export function createRouter(options: RouterOptions): Router {
     query,
     matched,
     currentRoute,
+    loaderData,
+    head,
+    status,
+    notFound,
     get ready() {
       return ready
     },
@@ -556,31 +1114,57 @@ export function createRouter(options: RouterOptions): Router {
     afterEach,
   }
 
-  // 受保护内容。`ready` 让服务端能在渲染前 await 这次管线——否则重定向页
-  // 会按重定向前的内容输出。初始管线与编程式导航共用 commit 递归：重定向
-  // 目标会重新跑守卫（含 beforeEnter / 链式重定向与 MAX_REDIRECT_DEPTH），
-  // 而不是只跑一次就 replace。若守卫返回前用户已发起导航，则放弃本次结果，
-  // 避免覆盖更新的导航意图。
-  const initialSeq = ++navigationSeq
-  ready = commit(
-    initialLocation.fullPath,
-    { replace: true, state: initialRaw.state },
-    0,
-    initialSeq,
-    true,
-  )
-    .then(status => {
-      if (disposed || initialSeq !== navigationSeq) return location.get()
-      // 刷新/重开：恢复该条目上次离开时的滚动位置（scrollRestoration 已是 manual）
-      if (status === "committed") {
-        void applyScroll(location.get(), null, history.getEntryScroll() ?? null, initialSeq)
-      }
-      return location.get()
-    })
-    .catch(err => {
-      reportError(err)
-      return location.get()
-    })
+  setRouterDataWait(router, dataWait)
+
+  const readyResult = (): RouterReadyResult => ({
+    ...location.get(),
+    status: status.get(),
+    head: head.get(),
+    notFound: notFound.get(),
+  })
+
+  // 服务端序列化的初始数据（显式传入或自动扫描 #kiko-router-data）。
+  const hydrationInput =
+    options.hydrationData !== undefined
+      ? parseHydrationData(options.hydrationData)
+      : readHydrationScript()
+  const hydrated = adoptHydration(hydrationInput)
+
+  if (hydrated) {
+    dataWait.set(false)
+    ready = Promise.resolve(readyResult())
+  } else {
+    // 初始路由自身带 loader / 函数 head 时，Outlet 等到数据落定再渲染组件，
+    // 使组件首次执行时数据已就绪（组件函数只执行一次）。
+    dataWait.set(chainHasBlockingData(matcher.matchAll(initialLocation.path)))
+    // 受保护内容。`ready` 让服务端能在渲染前 await 这次管线——否则重定向页
+    // 会按重定向前的内容输出。初始管线与编程式导航共用 commit 递归：重定向
+    // 目标会重新跑守卫（含 beforeEnter / 链式重定向与 MAX_REDIRECT_DEPTH），
+    // 而不是只跑一次就 replace。若守卫返回前用户已发起导航，则放弃本次结果，
+    // 避免覆盖更新的导航意图。
+    const initialSeq = ++navigationSeq
+    ready = commit(
+      initialLocation.fullPath,
+      { replace: true, state: initialRaw.state },
+      0,
+      initialSeq,
+      true,
+    )
+      .then(committed => {
+        if (!disposed && initialSeq === navigationSeq && committed === "committed") {
+          // 刷新/重开：恢复该条目上次离开时的滚动位置（scrollRestoration 已是 manual）
+          void applyScroll(location.get(), null, history.getEntryScroll() ?? null, initialSeq)
+        }
+        return readyResult()
+      })
+      .catch(err => {
+        reportError(err)
+        return readyResult()
+      })
+      .finally(() => {
+        dataWait.set(false)
+      })
+  }
 
   return router
 }

@@ -2,6 +2,16 @@ import type { RouteMatch, RouteParams, RouteRecord } from "./types"
 
 export interface Matcher {
   matchAll(path: string): RouteMatch[]
+  /** 顶层 catch-all（`path: "*"`）路由；不存在时为 null */
+  readonly catchAll: RouteRecord | null
+  /** 路径是否被路由表完整匹配（忽略 catch-all 兜底） */
+  isComplete(path: string): boolean
+  /**
+   * 为 loader 抛出 `notFound()` 计算显示链：保留能作为布局前缀的父路由，
+   * 以 catch-all 路由替换命中的叶子。没有 catch-all 时返回 null（调用方
+   * 继续显示原匹配链，仅把状态码置为 404）。
+   */
+  matchNotFound(path: string): RouteMatch[] | null
 }
 
 interface CompiledRoute {
@@ -141,10 +151,10 @@ export function createMatcher(routes: RouteRecord[]): Matcher {
   // 顶层 catch-all：path === "*" 作为 404 兜底，仅当没有任何其他路由匹配
   // 完整路径时才被使用。
   const catchAll = compiled.find(item => item.route.path === "*")?.route ?? null
+  const top = compiled.filter(item => item.route !== catchAll)
 
   function matchAll(path: string): RouteMatch[] {
     const normalized = normalizeForMatch(path)
-    const top = compiled.filter(item => item.route !== catchAll)
     // 先尝试“完整消费路径”的候选链：父级前缀路由（如 /users 带 children）
     // 命中后若子树无法消费剩余路径，回退尝试同层更具体的兄弟路由
     // （如 /users/:id），避免父前缀遮蔽更具体的兄弟路由。
@@ -214,5 +224,33 @@ export function createMatcher(routes: RouteRecord[]): Matcher {
     return null
   }
 
-  return { matchAll }
+  function isComplete(path: string): boolean {
+    const normalized = normalizeForMatch(path)
+    return matchFull(top, stripLeadingSlash(normalized)) !== null
+  }
+
+  function matchNotFound(path: string): RouteMatch[] | null {
+    const original = matchAll(path)
+    // 优先用当前布局层级下的嵌套 catch-all（保留布局外壳），把命中的叶子
+    // 路由替换为 catch-all；没有嵌套 catch-all 时退到顶层 `*`。
+    for (let i = original.length - 1; i >= 0; i--) {
+      const entry = original[i]!
+      if (entry.route.path === "*") continue
+      const nested = entry.route.children?.find(child => child.path === "*")
+      if (nested) {
+        return [...original.slice(0, i + 1), { route: nested, params: {}, remaining: "" }]
+      }
+    }
+    if (!catchAll) return null
+    // 顶层 `*`：保留能作为布局外壳的前缀路由（带 children 的匹配项）。
+    const layouts: RouteMatch[] = []
+    for (const entry of original) {
+      if (!entry.route.children || entry.route.children.length === 0) break
+      if (entry.route.path === "*") break
+      layouts.push(entry)
+    }
+    return [...layouts, { route: catchAll, params: {}, remaining: "" }]
+  }
+
+  return { matchAll, catchAll, isComplete, matchNotFound }
 }

@@ -39,6 +39,9 @@ count.set(1) // count = 1, doubled = 2
   `computed` 内写 store 会在提交 root 前被拒绝（冷热路径一致）。
 - **资源**：`createResource`（异步数据加载）。`fetcher(source, { signal })` 收到 `AbortSignal`：新请求 / `refetch()` / `dispose()`
   会中止在途请求；`source` getter 的依赖会被追踪，而 fetcher 内部的信号读取不会成为重新拉取的依赖。
+  `manual: true` 时不自动拉取、也不随组件 owner 释放：由调用方 `load(source?)` / `refetch()`
+  显式驱动并负责 `dispose()`（路由 loader 等需要阻塞导航的场景）；`resource.ready` 是最近一次
+  拉取的完成承诺，resolve 为数据（错误仍经 `error` 信号暴露）。
 - **事件**：`createEmitter`（类型化事件管道）
 
 ## 文档
