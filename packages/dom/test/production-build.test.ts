@@ -1,6 +1,5 @@
 import { describe, it, expect } from "bun:test"
 import { mkdtemp, rm } from "node:fs/promises"
-import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 /**
@@ -95,12 +94,18 @@ describe("production build — client entry", () => {
     // Smoke-test the actual emitted artifact: a build that tree-shakes the
     // wrong thing or emits a broken facade fails here even when marker checks
     // pass.
-    const dir = await mkdtemp(join(tmpdir(), "kiko-build-"))
+    // `signal-polyfill` is a peer dependency: keep it external so the temporary
+    // artifact resolves the same installed copy as the rest of the process.
+    // Bundling it would create a second polyfill instance and the runtime
+    // singleton guard would (correctly) reject it. Build inside the package so
+    // node resolution from the temp directory still reaches workspace deps.
+    const dir = await mkdtemp(join(import.meta.dir, ".kiko-build-"))
     const result = await Bun.build({
       entrypoints: [ENTRY],
       target: "browser",
       format: "esm",
       define: { "process.env.NODE_ENV": JSON.stringify("production") },
+      external: ["signal-polyfill"],
       outdir: dir,
     })
     expect(result.success).toBe(true)

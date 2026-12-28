@@ -355,14 +355,24 @@ describe("connectHmr", () => {
   })
 
   it("keeps a relative ws URL unchanged when there is no location", () => {
+    // Other test files (e.g. router/test/setup.ts) install a process-wide
+    // `location`; this case tests the DOM-less fallback, so hide it locally.
+    const g = globalThis as { location?: unknown }
+    const savedLocation = g.location
+    delete g.location
     const client = connectHmr({
       url: "/hmr",
       transport: "ws",
       cacheBust: false,
       createWebSocket: url => new FakeWebSocket(url),
     })
-    expect(FakeWebSocket.instances[0]!.url).toBe("/hmr")
-    client.close()
+    try {
+      expect(FakeWebSocket.instances[0]!.url).toBe("/hmr")
+      client.close()
+    } finally {
+      if (savedLocation === undefined) delete g.location
+      else g.location = savedLocation
+    }
   })
 
   it("reports disconnected when an explicit ws transport has no WebSocket", () => {

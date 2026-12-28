@@ -439,6 +439,11 @@ describe("hmr registry — component hot swap", () => {
 
   it("warns instead of reloading when an unknown module is updated without a location", async () => {
     const { hmr } = setup()
+    // Other test files may have installed a process-wide `location`; this case
+    // exercises the no-location fallback, so remove it just for this test.
+    const g = globalThis as { location?: unknown }
+    const savedLocation = g.location
+    delete g.location
     const warnings: unknown[][] = []
     const originalWarn = console.warn
     console.warn = (...args: unknown[]) => warnings.push(args)
@@ -448,6 +453,8 @@ describe("hmr registry — component hot swap", () => {
       expect(String(warnings[0]![0])).toContain("unknown module update: never-loaded.tsx")
     } finally {
       console.warn = originalWarn
+      if (savedLocation === undefined) delete g.location
+      else g.location = savedLocation
     }
   })
 

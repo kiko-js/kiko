@@ -1,5 +1,5 @@
 /** @jsxImportSource @kikojs/dom */
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from "bun:test"
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "bun:test"
 import { Router, Outlet } from "../src/components"
 import { createRouter } from "../src/router"
 import { createMemoryHistory } from "../src/history"
@@ -34,6 +34,13 @@ afterAll(() => {
 })
 
 beforeEach(() => {
+  resetDocument()
+})
+
+// 这些用例把 SSR 产出的 head / data script 写进进程级 document；运行器不带
+// `--isolate` 时后续测试文件会看见残留的 #kiko-router-data 并误走水合。
+// 每个用例结束后同样清理，保持文件间不共享页面状态。
+afterEach(() => {
   resetDocument()
 })
 
