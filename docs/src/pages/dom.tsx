@@ -24,6 +24,7 @@ const TOC: TocItem[] = [
     children: [
       { id: "renderapi", label: "render" },
       { id: "ref", label: "ref 清理" },
+      { id: "onmount", label: "onMount" },
       { id: "realize", label: "realize 显式物化" },
       { id: "portal", label: "createPortal" },
     ],
@@ -59,7 +60,9 @@ render(
         <div class="note">
           @kikojs/dom <strong>不依赖</strong> @kikojs/signal，它重新实现了自己需要的最小 signal
           封装，保持 DOM 包自包含。如需应用层状态管理，可同时使用{" "}
-          <a href="./signal.html">@kikojs/signal</a>（二者可直接互操作）。
+          <a href="./signal.html">@kikojs/signal</a>（二者可直接互操作）。store 节点、{" "}
+          <code>For</code> 访问器与路由快照等响应式节点与标准信号同等对待（
+          <code>isSignal</code> 识别），可直接用于 JSX / 控制流 / props。
         </div>
       </section>
 
@@ -100,7 +103,12 @@ render(
               <td>
                 <code>jsx(tag: string | Component, props: Props | null): Node</code>
               </td>
-              <td>JSX 工厂，创建真实 DOM 节点。</td>
+              <td>
+                JSX 工厂，创建真实 DOM 节点。<code>Component</code> 可返回任意可渲染值（
+                <code>Node</code> / <code>string</code> / <code>number</code> / <code>boolean</code>{" "}
+                / <code>null</code> / <code>undefined</code> / 信号 / 响应式节点 / 数组 /
+                惰性占位）；<code>JSX.Element</code> 即该可渲染形状，不再 限于 <code>Node</code>。
+              </td>
             </tr>
             <tr>
               <td>
@@ -122,6 +130,13 @@ render(
             </tr>
           </tbody>
         </table>
+        <p class="note">
+          类型导出：<code>Component</code>、<code>Props</code>、<code>Renderable</code>、{" "}
+          <code>MaybeSignal</code>、<code>ReactiveAccessor</code> 等；
+          <code>MaybeSignal&lt;T&gt;</code> 表示 <code>T | Signal | 响应式节点</code>，
+          <code>ReactiveAccessor&lt;T&gt;</code> 是可调用 / <code>.get()</code> / 可直接绑定的
+          响应式访问器。
+        </p>
         <p>没有 JSX 编译器时可以直接调用工厂（htm 标签模板走的也是这条路）：</p>
         <CodeBlock src="./assets/snippets/dom-jsx.ts" lang="ts" />
 
@@ -160,9 +175,11 @@ render(
             </tr>
             <tr>
               <td>
-                <code>children</code> 为 <code>Signal</code>
+                <code>children</code> 为 <code>Signal</code> / 响应式节点
               </td>
-              <td>创建 Text 并订阅细粒度更新。</td>
+              <td>
+                创建 Text 并订阅细粒度更新。store 节点、<code>For</code> 访问器与路由快照同样 适用。
+              </td>
             </tr>
             <tr>
               <td>
@@ -178,15 +195,26 @@ render(
             </tr>
             <tr>
               <td>
-                <code>children</code> 为 <code>Signal&lt;Node | Node[]&gt;</code>
+                <code>children</code> 为 <code>Signal&lt;Node | Node[]&gt;</code> / 响应式节点
               </td>
               <td>基于 marker 的结构性子树替换（Show / For 的底层机制）。</td>
             </tr>
             <tr>
               <td>
-                任意 prop 值为 <code>Signal</code>
+                任意 prop 值为 <code>Signal</code> / 响应式节点
               </td>
               <td>创建 watcher，值变化时细粒度更新该属性（class、style、onXxx、data-* 等）。</td>
+            </tr>
+            <tr>
+              <td>children 为普通函数</td>
+              <td>
+                普通元素 / Fragment / <code>{"<style>"}</code> 的 children 槽位不接受函数（会抛{" "}
+                <code>TypeError</code>）；只有控制流组件的渲染 thunk（<code>Show</code> /{" "}
+                <code>For</code> / <code>ErrorBoundary</code> / <code>Suspend</code> /{" "}
+                <code>NoSSR</code>）接受函数。事件处理器、<code>ref</code>、<code>getKey</code> 等
+                prop 仍然接受函数；<code>For</code> 访问器这类带响应式节点标记的可调用值可正常
+                作为子节点绑定。
+              </td>
             </tr>
             <tr>
               <td>
@@ -197,8 +225,9 @@ render(
                 等）按类型委托到挂载根统一分发；
                 <code>Capture</code> 变体与非冒泡事件（<code>focus</code>、<code>blur</code>{" "}
                 等）直接 <code>addEventListener</code>；值为 signal
-                时变化自动替换监听器（不泄漏）。委托 handler 内 <code>e.currentTarget</code>{" "}
-                是挂载根而非当前元素，取当前元素请用 <code>ref</code>。
+                时变化自动替换/移除监听器（不泄漏）。委托 handler 的 <code>e.currentTarget</code>{" "}
+                是持有该 handler 的元素（调用期间临时遮蔽、之后恢复）；直接（非委托）监听器在
+                节点清理时一并移除。
               </td>
             </tr>
             <tr>
@@ -225,14 +254,31 @@ render(
               <td>
                 <code>style</code> 为 <code>string | object</code>
               </td>
-              <td>字符串直接设置；对象逐个设置 CSS 属性。</td>
+              <td>
+                字符串直接设置；对象逐个设置 CSS 属性。键支持 camelCase 与{" "}
+                <code>--custom-properties</code>，例如 <code>fontSize</code> →{" "}
+                <code>font-size</code>、<code>WebkitTransform</code> →{" "}
+                <code>-webkit-transform</code>、<code>msTransform</code> →{" "}
+                <code>-ms-transform</code>；更新与移除走同一转换，SSR 输出保持一致。
+              </td>
             </tr>
             <tr>
               <td>
-                布尔属性（<code>disabled</code>、<code>checked</code> 等）
+                <code>dataset</code> 为 <code>object</code>
               </td>
               <td>
-                按存在性渲染，<code>false</code> / <code>null</code> 时移除。
+                映射到 <code>data-*</code> 属性（camelCase → kebab，如 <code>userName</code> →{" "}
+                <code>data-user-name</code>）；signal 更新时消失的键会被移除，SSR 序列化一致。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                布尔属性（<code>disabled</code>、<code>checked</code>、<code>selected</code> 等）
+              </td>
+              <td>
+                按存在性渲染，<code>false</code> / <code>null</code> 时移除。<code>checked</code> /{" "}
+                <code>selected</code> 同时赋 IDL 布尔属性并同步属性，SSR / <code>outerHTML</code>{" "}
+                表现一致。
               </td>
             </tr>
             <tr>
@@ -241,6 +287,16 @@ render(
               </td>
               <td>
                 回调接收元素；返回函数则注册为卸载清理回调（见 <a href="#ref">ref 清理</a>）。
+                在子节点追加后、文档连接前触发；对象 ref 在卸载时清回 <code>null</code>。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>key</code>
+              </td>
+              <td>
+                已从 JSX 类型移除：kiko 不做 reconciliation，运行时仍会忽略它。列表复用请用{" "}
+                <code>For</code> 的 <code>getKey</code>。
               </td>
             </tr>
           </tbody>
@@ -262,12 +318,16 @@ render(
           <tbody>
             <tr>
               <td>
-                <code>render(root: Node, container: Element): () =&gt; void</code>
+                <code>
+                  render(root: Renderable | (() =&gt; Renderable), container: Element): () =&gt;
+                  void
+                </code>
               </td>
               <td>
-                将 JSX 树挂载到 DOM 容器，返回 <code>dispose()</code> 用于卸载并清理所有 watcher
-                和事件监听；<code>dispose()</code> 同时释放组件体里的 <code>effect</code> /{" "}
-                <code>createResource</code> / <code>onCleanup</code>。
+                将 JSX 树挂载到 DOM 容器。<code>root</code> 可以是节点、Fragment、数组、信号或
+                返回节点的 thunk。返回 <code>dispose()</code> 用于卸载并清理所有 watcher、事件
+                监听与清理回调；<code>dispose()</code> 同时释放组件体里的 <code>effect</code> /{" "}
+                <code>createResource</code> / <code>onCleanup</code> / <code>onMount</code> 清理。
               </td>
             </tr>
           </tbody>
@@ -278,14 +338,27 @@ render(
         <p>
           <code>ref</code> 回调接收 DOM 元素。如果回调返回一个函数，该函数会被注册为清理回调：当 DOM
           子树被卸载（如 <code>Show</code> / structural swap / <code>dispose</code>）时自动
-          调用。intrinsic 元素的 <code>ref</code> 在元素创建时触发；
+          调用。intrinsic 元素的 <code>ref</code> 在元素的子节点追加完成后、文档连接前触发（仍在
+          构造期间同步执行）；对象形式的 <code>ref</code>（<code>{"{ current }"}</code>）在卸载时
+          会把 <code>current</code> 清回 <code>null</code>（仅当它仍指向该元素）；
           <strong>
             组件级 <code>ref</code>
           </strong>
           是 jsx 层属性（组件收不到），在组件体物化出根元素后触发一次
-          （水合期在元素采纳完成后）；组件返回多节点时没有唯一根，ref 被忽略并告警。
+          （水合期在元素采纳完成后）；组件返回多节点时没有唯一根，ref 被忽略并告警。需要「已连接
+          文档」的初始化请用 <code>onMount</code>。
         </p>
         <CodeBlock src="./assets/snippets/dom-ref.tsx" lang="tsx" />
+        <h3 id="onmount">onMount</h3>
+        <p>
+          <code>onMount(fn)</code> 从 <code>@kikojs/dom</code> 导出，用于 post-render 初始化：在
+          当前同步渲染/插入栈之后的<strong>微任务</strong>运行，若 owner 已被释放则跳过；回调会
+          重新进入所属 owner，因此其中创建的 <code>effect</code> / <code>createResource</code> /{" "}
+          <code>onCleanup</code> 与返回的清理函数都随 owner 释放，错误经 <code>reportError</code>{" "}
+          上报。SSR 渲染窗口内是 no-op。 没有 owner 上下文（如模块顶层
+          直接调用）时仍会运行，但返回的清理没有归属，需要自行处理。
+        </p>
+        <CodeBlock src="./assets/snippets/dom-onmount.tsx" lang="tsx" />
         <h3 id="realize">realize — 显式物化</h3>
         <p>
           组件的 JSX 在放进页面时才真正创建。需要节点对象本身时用
@@ -330,36 +403,54 @@ render(<Card ref={node => console.log(node)} />, container)`}
                 <code>when</code>
               </td>
               <td>
-                <code>T | null | undefined | false</code>（支持 signal）
+                <code>T | null | undefined | false</code>（支持 signal / 响应式节点）
               </td>
-              <td>条件值。</td>
+              <td>
+                条件值，按 JS 真值判断（<code>NaN</code> / <code>0n</code> 为假）。传 getter 函数会
+                报错；请传值、signal / 响应式节点或 <code>computed</code>。
+              </td>
             </tr>
             <tr>
               <td>
                 <code>children</code>
               </td>
               <td>
-                <code>Node | ((value: T) =&gt; Node)</code>
+                <code>Node | ((value: T) =&gt; unknown)</code>
               </td>
-              <td>条件为真时渲染的内容。</td>
+              <td>
+                条件为真时渲染的内容。静态（非函数）分支换出时保留绑定与副作用，换回复用；函数
+                分支每次 <code>when</code> 通知重跑，换出即释放。
+              </td>
             </tr>
             <tr>
               <td>
                 <code>fallback</code>
               </td>
               <td>
-                <code>Node</code>
+                <code>Node | ((value: T | false | null | undefined) =&gt; unknown)</code>
               </td>
-              <td>条件为假时渲染的内容（可选）。</td>
+              <td>
+                条件为假时渲染的内容（可选）。静态分支换出时保留绑定、换回复用；函数分支每次{" "}
+                <code>when</code> 通知重跑，收到当前假值，换出即释放。
+              </td>
             </tr>
           </tbody>
         </table>
         <CodeBlock src="./assets/snippets/dom-show.tsx" lang="tsx" />
         <p class="note">
-          <code>when</code> 为信号时才订阅更新：<code>{"when={count.get() > 0}"}</code> 求值后是纯
-          boolean，快照后不再响应；需 <code>computed(() =&gt; count.get() &gt; 0)</code> 或直接{" "}
-          <code>{"when={count}"}</code> / <code>{"when={visibleSignal}"}</code>。子节点中的{" "}
-          <code>{"{count}"}</code> 另行通过 JSX 绑定响应。
+          <strong>求值时机：</strong>JSX 表达式在 JSX 构造时求值——
+          <code>{"<Show when={false}>{expensive()}</Show>"}</code> 里的 <code>expensive()</code>{" "}
+          仍会在父组件体执行；只有把内容放进渲染 thunk（函数）才延迟到分支需要时执行（组件 JSX
+          仍是惰性占位）。静态 Show 分支在首次显示时才构造，但其中的 JavaScript 表达式已在父组件
+          体求值。
+        </p>
+        <p class="note">
+          <code>when</code> 为信号或响应式节点时才订阅更新：<code>{"when={count.get() > 0}"}</code>{" "}
+          求值后是纯 boolean，快照后不再响应；需 <code>computed(() =&gt; count.get() &gt; 0)</code>{" "}
+          或直接 <code>{"when={count}"}</code> / <code>{"when={visibleSignal}"}</code>。子节点中的{" "}
+          <code>{"{count}"}</code> 另行通过 JSX 绑定响应。<code>when=&#123;() =&gt; …&#125;</code>{" "}
+          这类 getter 函数会被拒绝（报错提示改用 <code>computed</code> 或直接传 signal /
+          响应式节点）。
         </p>
 
         <h3 id="for">For — 列表渲染</h3>
@@ -377,19 +468,23 @@ render(<Card ref={node => console.log(node)} />, container)`}
                 <code>each</code>
               </td>
               <td>
-                <code>readonly T[] | Signal&lt;readonly T[]&gt;</code>
+                <code>readonly T[] | Signal&lt;readonly T[]&gt; | 响应式节点</code>
               </td>
-              <td>列表数据。</td>
+              <td>
+                列表数据（支持 signal / 响应式节点；getter 函数会被拒绝，请改用{" "}
+                <code>computed</code>）。
+              </td>
             </tr>
             <tr>
               <td>
                 <code>children</code>
               </td>
               <td>
-                <code>(item: T, index: () =&gt; number) =&gt; unknown</code>
+                <code>(item: T, index: ReactiveAccessor&lt;number&gt;) =&gt; unknown</code>
               </td>
               <td>
-                渲染函数，<code>index</code> 为访问器。
+                非 keyed 模式的渲染函数。<code>index</code> 是响应式访问器，可调用 /{" "}
+                <code>.get()</code> / 直接 <code>{"{index}"}</code> 绑定，重排时也会更新。
               </td>
             </tr>
             <tr>
@@ -403,12 +498,20 @@ render(<Card ref={node => console.log(node)} />, container)`}
                 可选。默认按<strong>条目身份</strong>
                 复用节点（对象引用换位即移动，children 不重跑；
                 重复条目回退整表重建）。显式提供后进入 <strong>keyed 模式</strong>
-                ：按自定义 key 复用， children 的 <code>item</code> 变为访问器{" "}
-                <code>() =&gt; T</code>，原位更新不重跑渲染函数。
+                ：按自定义 key 复用，children 的 <code>item</code> 与 <code>index</code> 都是
+                响应式访问器（可调用 / <code>.get()</code> / 直接绑定），原位更新不重跑渲染函数。
+                重复 key 会抛 <code>TypeError</code>。
               </td>
             </tr>
           </tbody>
         </table>
+        <p class="note">
+          keyed 模式：<code>{"{item}"}</code> / <code>{"{index}"}</code> 可直接绑定；对象字段 请用{" "}
+          <code>computed(() =&gt; item().field)</code> 保持响应式（
+          <code>item().field</code> 本身是时点读取）。<code>getKey</code> 出现重复 key 会在
+          客户端、水合与 SSR 所有渲染路径抛 <code>TypeError</code>；身份模式的重复条目仍回退整表
+          重建。非 keyed 模式的 <code>item</code> 是值，<code>index</code> 在重排时响应式更新。
+        </p>
         <CodeBlock src="./assets/snippets/dom-for.tsx" lang="tsx" />
 
         <h3 id="errorboundary">ErrorBoundary — 错误边界</h3>
@@ -492,18 +595,24 @@ render(<Card ref={node => console.log(node)} />, container)`}
                 <code>children</code>
               </td>
               <td>
-                <code>Promise&lt;Node&gt; | (Promise&lt;Node&gt; | Node)[] | Node | 信号</code>
+                <code>
+                  Promise&lt;Node&gt; | (Promise&lt;Node&gt; | Node)[] | Node | 信号 | () =&gt;
+                  unknown
+                </code>
               </td>
-              <td>异步加载的内容；信号值变化时重新挂起。</td>
+              <td>
+                异步加载的内容；信号 / 响应式节点值变化时重新挂起。函数形式是渲染 thunk，每次渲染
+                调用一次。
+              </td>
             </tr>
             <tr>
               <td>
                 <code>fallback</code>
               </td>
               <td>
-                <code>Node</code>
+                <code>Node | (() =&gt; unknown)</code>
               </td>
-              <td>等待时渲染的占位内容。</td>
+              <td>等待时渲染的占位内容；函数形式为渲染 thunk。</td>
             </tr>
           </tbody>
         </table>
@@ -517,7 +626,13 @@ render(<Card ref={node => console.log(node)} />, container)`}
         <p>
           <code>children</code> 也可以是<strong>信号</strong>
           （值可为 Promise / 数组 / 普通 节点）：信号变化时重新挂起，迟到的旧结果会被丢弃并清理其
-          watcher——适合由路由参数、 用户输入驱动的异步组件。
+          watcher——适合由路由参数、用户输入驱动的异步组件。响应式节点（store 节点、路由快照等）
+          同样可作为 children。
+        </p>
+        <p class="note">
+          <code>children</code> / <code>fallback</code> 也接受函数：<code>children</code>{" "}
+          函数在每次渲染调用一次，<code>fallback</code> 函数作为渲染 thunk 使用。组件函数仍只执行
+          一次，后续刷新由信号驱动的重新挂起完成。
         </p>
         <p>
           <code>lazy(loader): AsyncComponent</code> 提供代码分割：首次调用加载模块（并发调用
@@ -682,6 +797,15 @@ render(<Card ref={node => console.log(node)} />, container)`}
         <ul style="color: var(--muted); margin-bottom: 22px">
           <li>
             <strong>信号：</strong>取当前快照（SSR 无响应式）；props 与 children 中的信号 均支持。
+            <code>@kikojs/signal</code> 与 <code>@kikojs/dom</code> 的 <code>createSignal</code>{" "}
+            都会进入信号捕获/恢复；响应式节点（store 节点、<code>For</code> 访问器、路由快照）
+            同样按当前快照渲染。
+          </li>
+          <li>
+            <strong>副作用跳过：</strong>SSR 渲染窗口内 <code>effect</code> /{" "}
+            <code>createResource</code> 的自动拉取 / <code>onMount</code> 均不执行（
+            <code>effect</code> 返回 no-op disposer）。需要请求态数据时请在渲染前显式{" "}
+            <code>load()</code> 并等待结果，或使用路由 loader。
           </li>
           <li>
             <strong>异步：</strong>
@@ -694,7 +818,7 @@ render(<Card ref={node => console.log(node)} />, container)`}
           </li>
           <li>
             <strong>事件处理器被丢弃</strong>（无法序列化）；<code>ref</code> / <code>key</code>{" "}
-            忽略。
+            忽略（<code>key</code> 已不在 JSX 类型中，运行时同样忽略）。
           </li>
           <li>
             <strong>客户端专属：</strong>
@@ -709,8 +833,9 @@ render(<Card ref={node => console.log(node)} />, container)`}
             <strong>请求态（cookie / 登录）：</strong>渲染器是匿名的——在 <code>withSSRScope</code>{" "}
             内先读 <code>req.headers</code>（cookie / token）， 以 props 或 context
             传进组件树；渲染期间创建的 <code>createSignal(会话派生初值)</code>{" "}
-            会被信号捕获一并序列化，客户端水合后首帧即登录态、无闪烁。请求相关状态不要放模块级
-            signal（跨请求污染，且创建于捕获窗口之外、不会被序列化）。
+            会被信号捕获一并序列化（两个包的 <code>createSignal</code> 均可），客户端水合后首帧即
+            登录态、无闪烁。请求相关状态不要放模块级 signal（跨请求污染，且创建于捕获窗口之外、
+            不会被序列化）。
           </li>
         </ul>
         <CodeBlock src="./assets/snippets/dom-ssr.tsx" lang="tsx" />
@@ -718,6 +843,7 @@ render(<Card ref={node => console.log(node)} />, container)`}
         <h3 id="hydrate">hydrate — 客户端水合</h3>
         <p>
           <code>hydrate(root, container, opts?): () =&gt; void</code> 采纳 SSR 产出的现有 DOM：
+          <code>root</code> 可以是节点或返回节点的 thunk（也接受片段、数组、信号与响应式 节点）。
           组件树按 SSR 输出的注释标记（<code>&lt;!----&gt;</code>、<code>&lt;!--show--&gt;</code>{" "}
           等）逐节点对齐，挂上事件监听与信号绑定， 不重建 DOM。假设客户端初始状态与 SSR
           一致（信号快照、分支选择、列表内容）。页面内嵌了信号状态脚本块 （<code>renderToPage</code>{" "}
@@ -732,7 +858,8 @@ render(<Card ref={node => console.log(node)} />, container)`}
         <ul style="color: var(--muted); margin-bottom: 22px">
           <li>
             <strong>信号 / Show / For：</strong>采纳现有内容后照常挂 watcher，后续更新 走 marker
-            交换，与客户端渲染一致。
+            交换，与客户端渲染一致。响应式节点（store 节点、<code>For</code> 访问器、路由快照）
+            与信号一样可作为绑定与 <code>Show</code> / <code>For</code> 的源。
           </li>
           <li>
             <strong>Suspend / lazy：</strong>模块内容在客户端构建后整体换入，内部绑定随之
@@ -772,8 +899,9 @@ render(<Card ref={node => console.log(node)} />, container)`}
           <code>children</code> 在服务端不执行。客户端水合采纳骨架后，微任务填充真实内容：
         </p>
         <p class="note">
-          <code>children</code> 直接写组件，服务端不会执行它； 洞内异步内容请自行包{" "}
-          <code>Suspend</code>；宿主在填充前 dispose 会取消填充并保留骨架。
+          <code>children</code> 直接写组件，服务端不会执行它；也可以传函数，在客户端填充时调用
+          一次。洞内异步内容请自行包 <code>Suspend</code>；宿主在填充前 dispose 会取消填充并保留
+          骨架。
         </p>
       </section>
 
@@ -850,13 +978,18 @@ render(<Card ref={node => console.log(node)} />, container)`}
               <td>
                 <code>createSignal&lt;T&gt;(initial): Signal.State&lt;T&gt;</code>
               </td>
-              <td>自包含的信号创建。</td>
+              <td>
+                自包含的信号创建，同样参与 SSR 信号捕获/恢复与 HMR 状态复用（与{" "}
+                <code>@kikojs/signal</code> 的 <code>createSignal</code> 行为一致）。
+              </td>
             </tr>
             <tr>
               <td>
-                <code>isSignal(value): value is WatchableSignal</code>
+                <code>isSignal(value): value is WatchableSignal | 响应式节点</code>
               </td>
-              <td>Signal 类型守卫。</td>
+              <td>
+                Signal 类型守卫；也识别 store 节点、<code>For</code> 访问器与路由快照等响应式 节点。
+              </td>
             </tr>
             <tr>
               <td>
@@ -869,7 +1002,9 @@ render(<Card ref={node => console.log(node)} />, container)`}
         <CodeBlock src="./assets/snippets/dom-signals.ts" lang="ts" />
         <p class="note">
           对于完整的 signal 工具集（computed, effect, batch, on, emitter 等），请使用{" "}
-          <a href="./signal.html">@kikojs/signal</a>。
+          <a href="./signal.html">@kikojs/signal</a>。两包共享同一响应式节点约定：任意一方创建的
+          signal / store 节点 / 路由快照都能被另一方的绑定、<code>Show</code> / <code>For</code>{" "}
+          与控制流消费。
         </p>
       </section>
     </div>

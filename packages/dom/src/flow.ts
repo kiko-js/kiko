@@ -6,6 +6,8 @@ import { isSignal, reportError, watchSignal } from "./signal"
 import type { WatchableSignal } from "./signal"
 import { cleanupWatchers, toNodes, trackCleanup, trackWatcher } from "./jsx-runtime"
 import { isTruthy, unwrap, settleChildren } from "./shared"
+import { assertReactiveSource, isReactiveNode } from "./reactive"
+import type { MaybeSignal, ReactiveAccessor } from "./reactive"
 import { getSSRRuntime } from "./ssr-mode"
 import { createForCore } from "./for-engine"
 import { createBranchManager } from "./branch-engine"
@@ -36,21 +38,54 @@ import {
  * disposes them when the host subtree is torn down.
  */
 
-type MaybeSignal<T> = T | WatchableSignal<T>
+/**
+ * 纯函数才是渲染 thunk;带 reactive-node brand 的可调用值(accessor、store
+ * 节点、router snapshot)是响应式值,不能当 thunk 调用。
+ */
+function isRenderThunk(value: unknown): value is () => unknown {
+  return typeof value === "function" && !isReactiveNode(value)
+}
 
 /**
  * Conditionally render `children` when `when` is truthy, else `fallback`.
  *
- * `when` may be a plain value or a `Signal.State`/`Signal.Computed`. When it
- * is a signal, the rendered content swaps reactively — truthy transitions
- * mount `children`, falsy transitions mount `fallback` and dispose the
- * previous subtree. `children` may be a function receiving the truthy value
- * (narrowed to `T`); it re-runs on every `when` change while truthy.
+ * `when` may be a plain value or any reactive source (`Signal.State` /
+ * `Signal.Computed`, a store node, a control-flow accessor, a router
+ * snapshot). A plain getter function is rejected with a `TypeError` — pass the
+ * signal itself instead. When `when` is reactive, the rendered content swaps
+ * reactively; truthy transitions mount `children`, falsy transitions mount
+ * `fallback` and dispose the previously visible function branch.
  *
- * 静态（非函数）children / fallback 是同一批节点：切换分支时保留其 watcher
- * （`swapBranch` 保留式换出），换回时内部信号绑定仍然存活——否则
- * cleanupWatchers 删除 watcher 集后重挂载的节点是"死"的。
+ * Lifecycle contract:
+ * - **Static branches** (a non-function `children` / `fallback` value, e.g.
+ *   JSX, a string, an array, a signal) are materialized once and cached. While
+ *   hidden they are retained — their watchers/effects stay alive — so toggling
+ *   back reuses the same nodes with bindings intact. Static branches also
+ *   short-circuit when `when`'s truthiness is unchanged (no DOM churn).
+ * - **Function branches** are render thunks, not cached:
+ *   `children(value)` receives the truthy `when` value (narrowed to `T`) and
+ *   re-runs on every `when` notification while the truthy branch is selected;
+ *   `fallback(value)` receives the current falsy `when` value and re-runs on
+ *   every `when` notification while the falsy branch is selected. Each run
+ *   gets a fresh owner and the previous run's nodes/owner are disposed when the
+ *   branch is swapped out (returning `null`/empty output still lives until the
+ *   branch is swapped out). Function branches never short-circuit.
+ *
+ * Static (non-function) `children` / `fallback` are the same node batch:
+ * `swapBranch` retains them on the way out, so internal signal bindings stay
+ * alive across toggles — otherwise `cleanupWatchers` would retire the watcher
+ * set and a remounted node would be "dead".
  */
+export function Show<T>(props: {
+  when: MaybeSignal<T | false | null | undefined>
+  fallback?: (value: T | false | null | undefined) => unknown
+  children: (item: NoInfer<T>) => unknown
+}): DocumentFragment
+export function Show<T>(props: {
+  when: MaybeSignal<T | false | null | undefined>
+  fallback?: (value: T | false | null | undefined) => unknown
+  children: unknown
+}): DocumentFragment
 export function Show<T>(props: {
   when: MaybeSignal<T | false | null | undefined>
   fallback?: unknown
@@ -61,15 +96,16 @@ export function Show<T>(props: {
   fallback?: unknown
   children: unknown
 }): DocumentFragment
-// Implementation signature is loose on the children arg type; the two public
-// overloads above keep function-children out of a `unknown` union so the
-// call-site arrow param gets contextual typing and `T` infers from `when`
-// (mirrors the `For` overloads below).
+// Implementation signature is loose on the branch args; the four public
+// overloads keep function branches out of `unknown` so call-site arrow params
+// get contextual typing (`children` scaled to `T`, `fallback` to the falsy
+// `when` value) and `T` infers from `when`.
 export function Show<T>(props: {
   when: MaybeSignal<T | false | null | undefined>
   fallback?: unknown
-  children: unknown | ((item: T) => unknown)
+  children: unknown
 }): DocumentFragment {
+  assertReactiveSource(props.when, "Show", "when")
   if (isHydrating()) {
     return hydrateShow(
       props as unknown as Parameters<typeof hydrateShow>[0],
@@ -90,13 +126,13 @@ export function Show<T>(props: {
   const render = (): void => {
     const cond = unwrap(props.when)
     const truthy = isTruthy(cond)
-    // 真值不变且命中缓存分支时,换入只是同批缓存节点的重插,直接跳过。
-    // 函数 children 的契约是每次 when 变化重跑(见文件头注释),不在此列。
-    const skippable = truthy ? typeof props.children !== "function" : true
+    // 真值不变且当前选中分支是静态(缓存)分支时,换入只是同批节点的重插,
+    // 直接跳过。函数 children/fallback 的契约是每次 when 通知重跑,不在此列。
+    const skippable = truthy ? !isRenderThunk(props.children) : !isRenderThunk(props.fallback)
     if (truthy === lastCond && skippable) return
     lastCond = truthy
     if (truthy) {
-      if (typeof props.children === "function") {
+      if (isRenderThunk(props.children)) {
         // 函数 children 每次求值建立独立 owner：其中的组件可以返回
         // null/空数组而仍在可见期间存活，换出时由分支簿记释放。
         const { value: nodes, dispose } = runWithOwner(() =>
@@ -109,6 +145,14 @@ export function Show<T>(props: {
         branches.swap(truthyNodes, currentRetained)
         currentRetained = true
       }
+    } else if (isRenderThunk(props.fallback)) {
+      // 函数 fallback 收到当前 falsy 的 when 值;每次 when 通知重建,
+      // 换出(或下一次重跑)时释放本次 owner。
+      const { value: nodes, dispose } = runWithOwner(() =>
+        toNodes((props.fallback as (value: unknown) => unknown)(cond)),
+      )
+      branches.swap(nodes, currentRetained, dispose)
+      currentRetained = false
     } else {
       if (!fallbackNodes) fallbackNodes = toNodes(props.fallback)
       branches.swap(fallbackNodes, currentRetained)
@@ -145,15 +189,29 @@ export function Show<T>(props: {
  *   nodes and children-fn state, removed keys are disposed, new keys are
  *   created and inserted in the right position — so the children function
  *   runs at most once per key over the list's lifetime.
+ *
+ * Accessor contract (both modes):
+ * - keyed `item` is a branded `ReactiveAccessor<T>`: callable (`item()`),
+ *   readable via `.get()`, and directly bindable as a child (`{item}`).
+ * - `index` is always a branded `ReactiveAccessor<number>` (callable, `.get()`,
+ *   directly bindable); it updates in place on reorder, in both keyed and
+ *   identity modes, without re-running children.
+ * - identity-mode `item` stays the plain item value `T`.
+ *
+ * `each` may be any reactive source (signal, store node, accessor, router
+ * snapshot) or a plain array. A plain getter function is rejected with a
+ * `TypeError` — pass the signal itself. Keyed duplicate keys throw a
+ * `TypeError` (client, hydration and SSR alike); identity duplicates fall back
+ * to a full rebuild.
  */
 export function For<T>(props: {
   each: MaybeSignal<readonly T[]>
   getKey: (item: T, index: number) => unknown
-  children: (item: () => NoInfer<T>, index: () => number) => unknown
+  children: (item: ReactiveAccessor<NoInfer<T>>, index: ReactiveAccessor<number>) => unknown
 }): DocumentFragment
 export function For<T>(props: {
   each: MaybeSignal<readonly T[]>
-  children: (item: NoInfer<T>, index: () => number) => unknown
+  children: (item: NoInfer<T>, index: ReactiveAccessor<number>) => unknown
 }): DocumentFragment
 // Implementation signature is loose on the children arg type; the two public
 // overloads above provide precise contextual typing (value for non-keyed,
@@ -161,8 +219,9 @@ export function For<T>(props: {
 export function For<T>(props: {
   each: MaybeSignal<readonly T[]>
   getKey?: (item: T, index: number) => unknown
-  children: (item: T | (() => T), index: () => number) => unknown
+  children: (item: T | ReactiveAccessor<T>, index: ReactiveAccessor<number>) => unknown
 }): DocumentFragment {
+  assertReactiveSource(props.each, "For", "each")
   if (isHydrating()) {
     return hydrateFor(
       props as unknown as Parameters<typeof hydrateFor>[0],
@@ -259,8 +318,7 @@ export function ErrorBoundary(props: {
   // 初始挂载的 throw 同样能捕获。裸形态与 thunk 形态的唯一差异是重试语义：
   // 裸形态复用同一个惰性占位（组件体缓存，reset 后复挂同一批节点），thunk
   // 形态每次产生新 JSX（reset 后组件体重跑）。需要"重试即重执行"时用 thunk。
-  const thunk =
-    typeof props.children === "function" ? (props.children as () => unknown) : () => props.children
+  const thunk = isRenderThunk(props.children) ? props.children : () => props.children
   const normalized = { ...props, children: thunk }
   if (isHydrating()) {
     return hydrateErrorBoundary(
@@ -293,7 +351,7 @@ export function ErrorBoundary(props: {
 
   // 静态 fallback 缓存复用;函数 fallback 每次按错误重建,换出时完整清理
   const mountFallback = (errorValue: unknown): void => {
-    if (typeof props.fallback === "function") {
+    if (isRenderThunk(props.fallback)) {
       const { value: nodes, dispose } = runWithOwner(() =>
         toNodes((props.fallback as (error: unknown) => unknown)(errorValue)),
       )
@@ -352,7 +410,9 @@ export function ErrorBoundary(props: {
     reset.get()
     error.set(null)
     render()
-    watcher.watch(childrenComputed)
+    // `watcher` is already watching `childrenComputed`; re-arm without
+    // re-adding the source (passing it again duplicates producer entries).
+    watcher.watch()
   })
   trackWatcher(marker, resetWatcher)
 
@@ -369,6 +429,10 @@ export function ErrorBoundary(props: {
  * swap to the resolved DOM once every promise has settled.
  *
  * `children` may be:
+ * - A zero-argument render thunk `() => value` (a plain function, not a
+ *   branded reactive accessor). It is called once per render, inside the
+ *   generation's owner, so components/effects it creates belong to this
+ *   suspended branch and are released with it or superseded by a newer one.
  * - A signal whose value is a promise / array-with-promises / plain node.
  *   When the signal changes, the pending promise is superseded — its late
  *   result is discarded (and its watchers cleaned) instead of overwriting
@@ -381,6 +445,13 @@ export function ErrorBoundary(props: {
  * Multiple promises are treated as a single unit via `Promise.all`; the
  * fallback stays on screen until all promises resolve. If any promise rejects,
  * the error is reported via `reportError` and `fallback` stays on screen.
+ *
+ * `fallback` may be:
+ * - a **static** value, cached and retained across pendings (its watchers and
+ *   bindings stay alive while resolved content is shown, and can be shown
+ *   again unchanged); or
+ * - a zero-argument **render thunk** `() => value`, re-created on each pending
+ *   and disposed when the resolved content swaps in.
  */
 export function Suspend(props: { fallback?: unknown; children: unknown }): DocumentFragment {
   if (isHydrating()) {
@@ -394,8 +465,9 @@ export function Suspend(props: { fallback?: unknown; children: unknown }): Docum
   const marker = document.createComment(SUSPEND_MARKER)
   frag.appendChild(marker)
   const branches = createBranchManager(marker)
-  // fallback 是 eager 值：同一批节点反复换入换出，保留 watcher（否则
-  // 挂起 → 解析 → 再挂起后 fallback 内部绑定死亡）
+  // 静态 fallback 是 eager 值：同一批节点反复换入换出，保留 watcher（否则
+  // 挂起 → 解析 → 再挂起后 fallback 内部绑定死亡）；函数 fallback 每次
+  // 挂起重建,换出/下一次挂起时由分支簿记释放其 owner。
   let fallbackNodes: Node[] | null = null
   let currentIsFallback = false
   // 代际计数器：每次重渲染 +1，令在途 promise 的迟到结果失效（supersede）
@@ -410,9 +482,16 @@ export function Suspend(props: { fallback?: unknown; children: unknown }): Docum
   }
 
   const renderFallback = (): void => {
-    if (!fallbackNodes) fallbackNodes = toNodes(props.fallback)
-    branches.swap(fallbackNodes, currentIsFallback)
-    currentIsFallback = true
+    const fallback = props.fallback
+    if (isRenderThunk(fallback)) {
+      const { value: nodes, dispose } = runWithOwner(() => toNodes(fallback()))
+      branches.swap(nodes, currentIsFallback, dispose)
+      currentIsFallback = false
+    } else {
+      if (!fallbackNodes) fallbackNodes = toNodes(fallback)
+      branches.swap(fallbackNodes, currentIsFallback)
+      currentIsFallback = true
+    }
   }
 
   // 被 supersede / 清理时丢弃的已解析节点：清理其内部 watcher，避免泄漏
@@ -424,16 +503,25 @@ export function Suspend(props: { fallback?: unknown; children: unknown }): Docum
     reportError(error)
   }
 
+  // 读取并物化 children:纯函数是渲染 thunk(每次 render 调用一次,在代际
+  // owner 内求值);带 reactive-node brand 的可调用值仍是响应式源,不能当
+  // thunk 调用。
+  const readChildren = (): unknown => {
+    const source = props.children
+    return isRenderThunk(source) ? source() : unwrap(source as MaybeSignal<unknown>)
+  }
+
   // 收集 children 中的 promise(单个/数组,见 settleChildren):挂起则先渲染
   // fallback,settle 后换入结果;代际 seq 令迟到结果失效(supersede → discard)
-  const renderValue = (value: unknown): void => {
+  const renderValue = (): void => {
     const mySeq = ++seq
     activeOwner?.dispose()
     activeOwner = null
     const owner = createOwner()
     let realized: unknown
     try {
-      realized = runInOwner(owner, () => realizeLazy(value))
+      // thunk 在 owner 内调用:它创建的组件/effect 归本代挂起分支所有
+      realized = runInOwner(owner, () => realizeLazy(readChildren()))
     } catch (err) {
       owner.dispose()
       throw err
@@ -449,11 +537,12 @@ export function Suspend(props: { fallback?: unknown; children: unknown }): Docum
     })
   }
 
-  renderValue(unwrap(props.children))
+  renderValue()
 
   if (isSignal(props.children)) {
     const signal = props.children as WatchableSignal<unknown>
-    const watcher = watchSignal(signal, () => renderValue(unwrap(signal)))
+    // 信号驱动的重渲染:挂起时先换回 fallback,代际 seq 丢弃迟到结果
+    const watcher = watchSignal(signal, renderValue)
     trackWatcher(marker, watcher)
   }
 
@@ -490,7 +579,7 @@ export function NoSSR(props: { fallback?: unknown; children: unknown }): Documen
   const branches = createBranchManager(marker)
   let dispose: (() => void) | undefined
   let nodes: Node[]
-  if (typeof props.children === "function") {
+  if (isRenderThunk(props.children)) {
     const result = runWithOwner(() => toNodes((props.children as () => unknown)()))
     nodes = result.value
     dispose = result.dispose

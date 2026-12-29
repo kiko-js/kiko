@@ -11,6 +11,7 @@
 - **无虚拟 DOM、无 diff**——JSX 编译为真实节点，响应式来自信号绑定。
 - **细粒度响应式**——信号在 props / children 里按「读取点」建 watcher，精准更新对应节点；值解析为节点/数组时整棵子树替换。
 - **标准信号接口**——所有信号都是标准 TC39 `Signal.State` / `Signal.Computed`，任何消费该接口的库都能直接使用。
+- **统一响应式节点**——`createSignal`（`@kikojs/signal` 与 `@kikojs/dom` 行为一致）、`createStore` 节点、`For` 的 `item` / `index` 访问器与路由快照都可直接作为响应式源（`isSignal` 识别），放进 JSX / `Show` / `For` / props。
 - **SSR + 水合**——`@kikojs/dom/server` 输出字符串，客户端 `hydrate` 对齐既有 DOM。
 - **作用域 CSS**——`<style>` 内联元素即作用域样式组件，Vue 风格 scoped css 而无需模板编译器。
 - **控制流组件**——`Show` / `For` / `ErrorBoundary` / `Suspend` / `lazy`。
@@ -22,7 +23,7 @@
 | 包               | 入口                                                                           | 作用                                                                                                                                                 |
 | ---------------- | ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `@kikojs/signal` | `@kikojs/signal`                                                               | `createSignal` / `computed` / `effect` / `batch` / `untrack` / `on` / `createStore` / `createResource` / `createEmitter`                             |
-| `@kikojs/dom`    | `@kikojs/dom`、`@kikojs/dom/jsx-runtime`、`@kikojs/dom/server`                 | JSX 工厂、`render` / `hydrate`、控制流组件、`lazy`、`Style`、`createPortal`、SSR 入口                                                                |
+| `@kikojs/dom`    | `@kikojs/dom`、`@kikojs/dom/jsx-runtime`、`@kikojs/dom/server`                 | JSX 工厂、`render` / `hydrate`、`onMount`、控制流组件、`lazy`、`Style`、`createPortal`、SSR 入口                                                     |
 | `@kikojs/router` | `@kikojs/router`                                                               | `createRouter`、`Router` / `Link` / `Outlet` / `Navigate`、hooks、守卫                                                                               |
 | `@kikojs/hmr`    | `@kikojs/hmr`、`/client`、`/server`、`/transform`、`/watcher`、`/bun`、`/node` | HMR 运行时 + 独立 `/hmr` 端点（SSE / WebSocket，Fetch API 无关框架）+ 通用改写 / watcher + Bun 与 Node 两个接入入口，`@kikojs/dom/hmr` 为 DOM 接线层 |
 
@@ -30,7 +31,17 @@
 
 `signal-polyfill` 是各包的 **peer dependency**（`bun add` / `npm install` 会自动装）；同一运行时里只能有一份实例，包入口加载时会用 `globalThis[Symbol.for("kiko:signal-polyfill")]` 检查，检测到重复副本会直接抛错（重复副本会让 watcher/effect 静默失效）。`@kikojs/hmr` 是 `@kikojs/dom` 的**可选 peer**（只有用 HMR 接线层时才需要）；`@kikojs/hmr` 的 `oxc-parser` 也是可选 peer（仅在 `@kikojs/hmr/transform` / Bun 插件做模块改写时需要，首次调用时懒加载）。
 
-组件体内直接创建的 `effect` / `createResource` / `onCleanup` 归属当前组件 owner：`render` / `hydrate` 卸载、For 条目移除、Show 函数 children 换出或路由切换时自动释放（Show 静态 children 换出期间保留绑定、换回复用）。
+组件体内直接创建的 `effect` / `createResource` / `onCleanup` 归属当前组件 owner：`render` / `hydrate` 卸载、For 条目移除、Show 函数 children 换出或路由切换时自动释放（Show 静态 children / 静态 fallback 换出期间保留绑定、换回复用；函数 children / 函数 fallback 每次 `when` 通知重跑、换出即释放）。`onMount(fn)` 在渲染/插入栈之后的微任务运行，回调会重新进入所属 owner，因此其中创建的 `effect` / `createResource` / `onCleanup` 与返回的清理都随 owner 释放。异步回调（`await` 之后、事件处理器）里创建的 `effect` / `createResource` 不在组件 owner 内，需要自行调用返回的 `dispose()`。SSR 渲染窗口内 `effect`、`createResource` 自动拉取与 `onMount` 均不执行；直接（非委托）事件监听器随节点清理一并移除。
+
+## 行为要点
+
+- **Show**：`when` 按 JS 真值判断（`NaN` / `0n` 为假）；`when` 必须是值或信号/响应式节点，传 getter 函数会报错。静态 children / fallback 换出时保留（绑定与副作用继续存活），换回复用；函数 children 与函数 fallback 在每次 `when` 通知时重跑，换出即释放；函数 fallback 收到当前假值。
+- **For**：keyed 模式下 `item` 与 `index` 都是响应式访问器——可调用、可 `.get()`，也可直接 `{item}` / `{index}` 绑定；对象字段用 `computed(() => item().field)` 保持响应式。keyed 重复 key 抛 `TypeError`；非 keyed 的 `index` 在重排时也会响应式更新。
+- **Store**：store 节点可直接用于 JSX / `Show` / `For` / props（`isSignal` 识别），`.signal` / `.get()` 保留；初始输入会被深克隆（不会冻结调用方对象）；`ref()` 包裹的节点不参与信号追踪。
+- **事件与 props**：委托 handler 的 `e.currentTarget` 是持有该 handler 的元素；`style` 支持 camelCase 与 `--custom-properties`；`dataset` 映射 `data-*`；`checked` / `selected` 走 IDL 属性并同步属性；`key` 已从 JSX 类型移除（kiko 不做 reconciliation）。
+- **生命周期**：`ref` 在子节点追加后、文档连接前触发；对象 ref 在卸载时清回 `null`；`onMount` 在微任务（post-render）运行。SSR 窗口内 `effect`、`createResource` 自动拉取与 `onMount` 跳过。
+- **batch / createResource**：`batch()` 合并写入，刷新仍在微任务中（`batch()` 返回时副作用尚未同步执行）；`createResource` 的 `manual` 只关闭自动拉取，`autoDispose` 默认 `true`（仍随 owner 释放）。
+- **路由快照**：`useParams()` / `useQuery()` 等字段读取是时点快照，需要响应式时用 `computed(() => useParams().id)`；快照本身可作为 `Show` / `For` / 绑定的响应式源。
 
 ## 快速开始
 
@@ -54,6 +65,8 @@ const dispose = render(<App />, document.getElementById("app")!)
 ```
 
 `{count}` 直接把 `Signal.State` 放进子节点——kiko 为这个绑定建 watcher，点击后只更新该文本节点。
+
+`@kikojs/signal` 与 `@kikojs/dom` 的 `createSignal` 行为一致：都参与 SSR 信号捕获/恢复与 HMR 复用，所以用 `@kikojs/signal` 创建状态的组件同样能被 SSR 序列化，并在水合时恢复。
 
 ### 热更新（HMR）
 
@@ -80,7 +93,7 @@ Bun.serve({
 })
 ```
 
-插件把顶层组件改写为注册表包装，注入 `import.meta.hot` 粘合与端点登记（生产构建自动消除）。编辑组件文件：组件用新实现重跑、DOM 原位换入；组件内部信号按创建序恢复旧值，模块级信号直接复用旧信号对象——状态不丢。没有 `import.meta.hot` 的宿主则由端点驱动按模块 URL 重新导入。两个可直接运行的完整演示：纯前端 SPA（`examples/hmr-spa`，`bun run dev`，默认 3003；只有浏览器侧热替换）与全栈（`examples/hmr-fullstack`，`bun run dev`，默认 3004；客户端热替换 + `bun --hot` 服务端软重载 + `/hmr` 广播整页刷新）。API 参考见[文档站 HMR 页](./docs/src/pages/hmr.tsx)。
+插件把顶层组件改写为注册表包装，注入 `import.meta.hot` 粘合与端点登记（生产构建自动消除）。编辑组件文件：组件用新实现重跑、DOM 原位换入；组件内部信号按创建序恢复旧值，模块级信号直接复用旧信号对象——状态不丢（`@kikojs/signal` 与 `@kikojs/dom` 的 `createSignal` 都参与该机制）。没有 `import.meta.hot` 的宿主则由端点驱动按模块 URL 重新导入。两个可直接运行的完整演示：纯前端 SPA（`examples/hmr-spa`，`bun run dev`，默认 3003；只有浏览器侧热替换）与全栈（`examples/hmr-fullstack`，`bun run dev`，默认 3004；客户端热替换 + `bun --hot` 服务端软重载 + `/hmr` 广播整页刷新）。API 参考见[文档站 HMR 页](./docs/src/pages/hmr.tsx)。
 
 Node 接入复用同一套通用代码（协议 / Hub / 客户端 / `@kikojs/hmr/transform` / `@kikojs/hmr/watcher`）：
 

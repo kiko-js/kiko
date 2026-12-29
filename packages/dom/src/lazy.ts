@@ -1,4 +1,4 @@
-import type { AsyncComponent, Component, Props } from "./jsx-runtime"
+import type { AsyncComponent, Component, Props, Renderable } from "./jsx-runtime"
 import { getCurrentOwner, runInOwner } from "./owner"
 
 /**
@@ -18,13 +18,13 @@ export function lazy<P extends Props = Props>(
   let component: Component<P> | null = null
   let loading: Promise<Component<P>> | null = null
 
-  return (props?: P): Promise<Node> => {
+  return (props?: P): Promise<Renderable> => {
     // Capture the owner active at the call site (the owning component or the
     // Suspend generation). The component body runs later in a microtask, where
     // no owner is active; without re-entering this owner, effects/cleanups it
     // creates would belong to no one and survive disposal of the host.
     const owner = getCurrentOwner()
-    const render = (m: Component<P>): Node =>
+    const render = (m: Component<P>): Renderable =>
       owner ? runInOwner(owner, () => m(props as P)) : m(props as P)
     if (component) return Promise.resolve(render(component))
     if (!loading) {

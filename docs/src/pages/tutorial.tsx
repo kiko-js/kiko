@@ -192,7 +192,9 @@ bun add @kikojs/dom @kikojs/signal @kikojs/router`}
         </p>
         <div class="note">
           这里用 <code>createSignal</code> 就够了。需要按属性路径做细粒度更新的深层对象时，改用{" "}
-          <code>createStore</code>（见 <a href="./signal.html">signal API 参考</a>）。
+          <code>createStore</code>（见 <a href="./signal.html">signal API 参考</a>）。store 节点
+          可直接放进 JSX / <code>Show</code> / <code>For</code> / props，不需要手动包{" "}
+          <code>.signal</code>；初始输入会被深克隆，不会冻结你传入的对象。
         </div>
       </section>
 
@@ -215,7 +217,8 @@ bun add @kikojs/dom @kikojs/signal @kikojs/router`}
           kiko 没有模板指令，条件和列表通过组件表达，内部仍然只是信号加真实 DOM。
           <code>Show</code> 的 <code>when</code> 可以传
           signal：条件变化时整块分支替换，未选中的分支不执行；
-          <code>For</code> 的 <code>each</code> 同样可以传 signal：
+          <code>For</code> 的 <code>each</code> 同样可以传 signal。静态（非函数）children 换出时
+          保留绑定、换回复用；函数 children 每次 <code>when</code> 通知重跑：
         </p>
         <CodeBlock src="./assets/snippets/tutorial/src/pages/tasks.tsx" lang="tsx" />
         <p>
@@ -226,8 +229,11 @@ bun add @kikojs/dom @kikojs/signal @kikojs/router`}
         <div class="note">
           本例用的是 <code>For</code> 默认的<strong>条目身份</strong>
           模式：数据换成新对象时该行重建。数据有稳定 id、希望按 id 复用行（保留行内 DOM 状态）时传{" "}
-          <code>getKey</code>，此时 children 的 <code>item</code> 变成访问器。详见{" "}
-          <a href="./dom.html#for">dom API 参考 · For</a>。
+          <code>getKey</code>，此时 children 的 <code>item</code> 与 <code>index</code> 都是
+          响应式访问器（可调用、可 <code>.get()</code>、也可直接 <code>{"{item}"}</code> /{" "}
+          <code>{"{index}"}</code> 绑定；对象字段用 <code>computed(() =&gt; item().field)</code>）。
+          重复 key 会抛 <code>TypeError</code>。详见 <a href="./dom.html#for">dom API 参考 · For</a>
+          。
         </div>
       </section>
 
@@ -237,7 +243,8 @@ bun add @kikojs/dom @kikojs/signal @kikojs/router`}
           <code>/users/:id</code> 的参数用 <code>useParams()</code> 读取，查询串用{" "}
           <code>useQuery()</code>。两者返回的都是<strong>响应式快照</strong>：放进{" "}
           <code>computed</code> 后，URL 变化只更新绑定的节点，组件函数不会重跑，也不需要 key
-          强制重建：
+          强制重建（kiko 不做 reconciliation）。注意字段读取 <code>useParams().id</code>{" "}
+          本身是时点快照，必须包在 <code>computed</code> 里才持续响应：
         </p>
         <CodeBlock src="./assets/snippets/tutorial/src/pages/user.tsx" lang="tsx" />
         <div class="note">

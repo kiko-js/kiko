@@ -24,26 +24,30 @@ render(
 
     <section>
       <h2>Show 条件渲染</h2>
-      <p>根据 signal 布尔值切换 UI，支持函数 children 与 fallback。</p>
+      <p>
+        根据 signal 布尔值切换 UI；静态 children / fallback 换出时保留绑定，函数 children / fallback
+        每次通知重跑（函数 fallback 收到当前假值）。
+      </p>
       <CodeBlock src="./assets/snippets/dom-show.tsx" lang="tsx" />
     </section>
 
     <section>
       <h2>For 列表渲染</h2>
       <p>
-        列表变化时做最小 DOM 操作，<code>index</code> 是访问器。
+        列表变化时做最小 DOM 操作，<code>index</code> 是响应式访问器（重排时更新）；keyed 模式 下{" "}
+        <code>item</code> / <code>index</code> 都可直接绑定，重复 key 抛错。
       </p>
       <CodeBlock src="./assets/snippets/dom-for.tsx" lang="tsx" />
     </section>
 
     <section>
       <h2>ErrorBoundary / Suspend</h2>
-      <p>渲染错误捕获与一次性异步加载：</p>
+      <p>渲染错误捕获与异步挂起（信号 children 变化会重新挂起）：</p>
       <CodeBlock src="./assets/snippets/dom-errorboundary.tsx" lang="tsx" />
       <CodeBlock src="./assets/snippets/dom-suspend.tsx" lang="tsx" />
       <p class="note">
-        kiko 组件函数只执行一次，因此 Suspend 仅适合一次性初始化。需要响应式刷新时请使用
-        <code>effect</code> 配合 signal。
+        kiko 组件函数只执行一次；<code>Suspend</code> 的 children 可以是 Promise、节点、信号 /
+        响应式节点或渲染 thunk，信号变化时重新挂起并丢弃迟到的旧结果。
       </p>
     </section>
 

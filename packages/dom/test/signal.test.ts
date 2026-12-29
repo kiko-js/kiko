@@ -10,6 +10,8 @@ import {
   registerSignalPolyfill,
 } from "../src/signal"
 import { createStore } from "../../signal/src/store"
+import { isSignal as signalIsSignal } from "../../signal/src/signal"
+import { createReactiveAccessor } from "../src/reactive"
 
 beforeAll(async () => {
   await import("./setup")
@@ -61,13 +63,12 @@ describe("isSignal duck-typing", () => {
     expect(isSignal(foreignComputed)).toBe(true)
   })
 
-  it("rejects store proxy nodes (callable proxies expose get but are not signals)", () => {
+  it("accepts branded store proxy nodes (callable proxies) and their underlying signals", () => {
     const store = createStore({ name: "Alice" })
-    // store nodes are callable proxies: typeof === "function", so the object
-    // guard rejects them even though `.get` exists.
+    // store nodes are callable proxies branded with Symbol.for("kiko.reactive-node").
     expect(typeof store.name).toBe("function")
-    expect(isSignal(store.name)).toBe(false)
-    expect(isSignal(store)).toBe(false)
+    expect(isSignal(store.name)).toBe(true)
+    expect(isSignal(store)).toBe(true)
     // The underlying signal is accepted.
     expect(isSignal(store.name.signal)).toBe(true)
   })
@@ -77,6 +78,49 @@ describe("isSignal duck-typing", () => {
     expect(isSignal({ set: () => {} })).toBe(false)
     expect(isSignal([])).toBe(false)
     expect(isSignal(undefined)).toBe(false)
+  })
+})
+
+describe("isSignal parity with @kikojs/signal", () => {
+  it("agrees on every shape (brand, polyfill, constructor, collections, duck-typing)", () => {
+    const brand = Symbol.for("kiko.reactive-node")
+    const brandedCallable = Object.assign(() => 1, { get: () => 1 })
+    Object.defineProperty(brandedCallable, brand, { value: true })
+    const store = createStore({ a: 1 })
+    const accessor = createReactiveAccessor(() => 1, new Signal.State(1))
+    const cases: unknown[] = [
+      createSignal(0),
+      new Signal.Computed(() => 1),
+      { get: () => 1, set: () => {} },
+      { get: () => 1 },
+      { set: () => {} },
+      new Map(),
+      new Set(),
+      new WeakMap(),
+      new WeakSet(),
+      new Headers(),
+      new URLSearchParams("a=1"),
+      42,
+      "x",
+      true,
+      null,
+      undefined,
+      {},
+      [],
+      () => {},
+      Object.assign(() => 1, { get: () => 1, set: () => {} }),
+      brandedCallable,
+      { get: () => 1, [brand]: true },
+      { get: 1, [brand]: true },
+      store,
+      store.a,
+      accessor,
+    ]
+    for (const value of cases) {
+      expect(isSignal(value)).toBe(signalIsSignal(value))
+    }
+    expect(isSignal(store.a)).toBe(true)
+    expect(isSignal(accessor)).toBe(true)
   })
 })
 
@@ -210,5 +254,83 @@ describe("watchSignals", () => {
     await flush()
     expect(seen).toEqual([5])
     watcher.dispose()
+  })
+
+  it("normalises a branded store node to its .signal and re-arms across updates", async () => {
+    const store = createStore({ name: "Alice" })
+    const seen: string[] = []
+    const watcher = watchSignals([store.name], () => {
+      seen.push(store.name.get())
+    })
+    // The watcher watches the real underlying signal, never the wrapper.
+    const sources = Signal.subtle.introspectSources(watcher)
+    expect(sources).toHaveLength(1)
+    expect(sources[0]).toBe(store.name.signal)
+    store.name.set("Bob")
+    await flush()
+    store.name.set("Carol")
+    await flush()
+    expect(seen).toEqual(["Bob", "Carol"])
+    watcher.dispose()
+  })
+
+  it("normalises a callable reactive accessor via its .signal", async () => {
+    const source = createSignal(0)
+    const accessor = createReactiveAccessor(() => source.get(), source)
+    const seen: number[] = []
+    const watcher = watchSignal(accessor, () => {
+      seen.push(accessor())
+    })
+    const accessorSources = Signal.subtle.introspectSources(watcher)
+    expect(accessorSources).toHaveLength(1)
+    expect(accessorSources[0]).toBe(source)
+    source.set(1)
+    await flush()
+    source.set(2)
+    await flush()
+    expect(seen).toEqual([1, 2])
+    watcher.dispose()
+  })
+
+  it("falls back to a computed around value.get() when .signal is absent and re-arms", async () => {
+    const source = createSignal(1)
+    const brand = Symbol.for("kiko.reactive-node")
+    const node = { get: () => source.get() * 10, [brand]: true }
+    const seen: number[] = []
+    const watcher = watchSignal<number>(node, () => {
+      seen.push(node.get())
+    })
+    const sources = Signal.subtle.introspectSources(watcher)
+    expect(sources).toHaveLength(1)
+    expect(sources[0]).not.toBe(node)
+    expect(isSignal(sources[0])).toBe(true)
+    expect(typeof (sources[0] as { get(): number }).get).toBe("function")
+    source.set(2)
+    await flush()
+    source.set(3)
+    await flush()
+    expect(seen).toEqual([20, 30])
+    watcher.dispose()
+  })
+
+  it("unwatch accepts the original branded wrapper", async () => {
+    const store = createStore({ a: 1 })
+    let calls = 0
+    const watcher = watchSignal(store.a, () => calls++)
+    watcher.unwatch(store.a)
+    expect(Signal.subtle.introspectSources(watcher)).toHaveLength(0)
+    store.a.set(2)
+    await flush()
+    expect(calls).toBe(0)
+  })
+
+  it("unwatch accepts the underlying real signal of a branded node", async () => {
+    const store = createStore({ a: 1 })
+    let calls = 0
+    const watcher = watchSignal(store.a, () => calls++)
+    watcher.unwatch(store.a.signal!)
+    store.a.set(2)
+    await flush()
+    expect(calls).toBe(0)
   })
 })

@@ -1,5 +1,6 @@
 import { Signal } from "signal-polyfill"
 import { assertSignalWriteAllowed } from "./write-guard"
+import { REACTIVE_NODE_BRAND } from "./reactive-node"
 
 export const REF = Symbol("ref")
 /** Escape hatch for reading the raw store root when a data key collides with the store API. */
@@ -100,6 +101,31 @@ function isPlainObject(value: unknown): boolean {
   if (Array.isArray(value)) return true
   const proto = Object.getPrototypeOf(value)
   return proto === Object.prototype || proto === null
+}
+
+/**
+ * Deep-clone plain object/array containers at `createStore()` time so that
+ * `get()`'s `deepFreeze` never freezes the caller's initial-state objects.
+ * Refs and opaque terminals (class instances, Date, Map, Set, ...) are
+ * preserved by reference; cycles are reconstructed as cycles inside the clone.
+ */
+function cloneStoreValue(value: unknown, seen: Map<object, unknown>): unknown {
+  if (value === null || typeof value !== "object") return value
+  if (isRef(value) || !isPlainObject(value)) return value
+  const existing = seen.get(value)
+  if (existing !== undefined) return existing
+  const clone: Record<PropertyKey, unknown> = Array.isArray(value)
+    ? ([] as unknown as Record<PropertyKey, unknown>)
+    : (Object.create(Object.getPrototypeOf(value)) as Record<PropertyKey, unknown>)
+  seen.set(value, clone)
+  if (Array.isArray(value)) {
+    ;(clone as unknown as unknown[]).length = value.length
+  }
+  for (const key of Reflect.ownKeys(value)) {
+    if (Array.isArray(value) && key === "length") continue
+    clone[key] = cloneStoreValue((value as Record<PropertyKey, unknown>)[key], seen)
+  }
+  return clone
 }
 
 function readPath(
@@ -324,6 +350,19 @@ const MUTATING_ARRAY_METHODS = new Set([
 const DETACHED_PROXY_MESSAGE =
   "[kiko store] this store proxy was detached because its path no longer exists"
 
+const IDENTIFIER_PATTERN = /^[A-Za-z_$][A-Za-z0-9_$]*$/
+
+/** Render a store path for diagnostics, e.g. `store.user["first name"]`. */
+function formatStorePath(path: readonly PathKey[]): string {
+  let out = "store"
+  for (const key of path) {
+    if (typeof key === "symbol") out += `[${String(key)}]`
+    else if (typeof key === "string" && IDENTIFIER_PATTERN.test(key)) out += `.${key}`
+    else out += `[${JSON.stringify(key)}]`
+  }
+  return out
+}
+
 function createProxyNode<T>(context: StoreContext, path: PathKey[]): Store<T> {
   const trieNode = getTrieNode(context.signals, path, true)
   if (trieNode.proxy) return trieNode.proxy as Store<T>
@@ -356,6 +395,9 @@ function createProxyNode<T>(context: StoreContext, path: PathKey[]): Store<T> {
   // 可以安全地只返回数据键，`Object.keys(store)` 不会触发 Proxy invariant 错误。
   const node = new Proxy((() => {}) as unknown as StoreNode<T>, {
     get(_target, prop) {
+      // Reactive-node brand: store nodes are accepted as signals/reactive
+      // sources (JSX children/props, Show `when`, For `each`, watch helpers).
+      if (prop === REACTIVE_NODE_BRAND) return true
       if (trieNode.detached) {
         if (prop === "get") return () => undefined
         if (prop === "set") {
@@ -452,8 +494,12 @@ function createProxyNode<T>(context: StoreContext, path: PathKey[]): Store<T> {
       }
       return createProxyNode(context, [...path, prop])
     },
-    set() {
-      return false
+    set(_target, prop) {
+      const pathText = formatStorePath([...path, prop])
+      throw new TypeError(
+        `[kiko store] cannot assign directly to ${pathText}; ` +
+          `use ${pathText}.set(value) or ${pathText}.signal.set(value) instead`,
+      )
     },
     apply() {
       const { underRef } = readPath(context.root, path)
@@ -483,6 +529,7 @@ function createProxyNode<T>(context: StoreContext, path: PathKey[]): Store<T> {
       return desc
     },
     has(_target, prop) {
+      if (prop === REACTIVE_NODE_BRAND) return true
       const { value } = readPath(context.root, path)
       if (value === null || value === undefined || typeof value !== "object") return false
       return prop in value
@@ -543,7 +590,7 @@ function setNodeValue(context: StoreContext, path: PathKey[], value: unknown): v
 
 export function createStore<T>(initialState: T): Store<T> {
   const context: StoreContext = {
-    root: initialState,
+    root: cloneStoreValue(initialState, new Map()),
     signals: { children: new Map() },
   }
   return createProxyNode<T>(context, [])

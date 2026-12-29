@@ -8,6 +8,8 @@ import {
   trackCleanup,
 } from "./jsx-runtime"
 import { runWithOwner } from "./owner"
+import { resolveRootValue } from "./reactive"
+import type { Renderable } from "./jsx-types"
 
 /**
  * The currently active render per container. A later render() into the same
@@ -16,7 +18,7 @@ import { runWithOwner } from "./owner"
  */
 const activeRenders = new WeakMap<Element, { dispose: () => void }>()
 
-export function render(rootNode: Node, container: Element): () => void {
+export function render(root: Renderable | (() => Renderable), container: Element): () => void {
   // HMR：物化前声明渲染容器，让实例认领只作用于同一容器内的旧实例
   // （入口模块重求值重跑 render 时复用组件状态；全新 render 不抢别的树的实例）。
   //
@@ -36,7 +38,12 @@ export function render(rootNode: Node, container: Element): () => void {
   // cleanupWatchers 回收。
   const { value: realized, dispose: disposeRootOwner } = runWithOwner(() => {
     try {
-      return isLazy(rootNode) ? realizeLazy(rootNode) : rootNode
+      // `root` may be a node/fragment/array/signal/control-flow fragment or a
+      // thunk (`() => <App />`). Resolve thunks inside the root owner + HMR
+      // render scope so components they create keep their owner and HMR
+      // instance-claiming window.
+      const rootValue = resolveRootValue(root)
+      return isLazy(rootValue) ? realizeLazy(rootValue) : rootValue
     } finally {
       if (process.env.NODE_ENV !== "production") {
         const registry = (globalThis as Record<symbol, unknown>)[Symbol.for("kiko:hmr")] as

@@ -3,6 +3,7 @@ import { describe, it, expect, beforeAll } from "bun:test"
 import { jsx } from "../src/jsx-runtime"
 import { createSignal } from "../src/signal"
 import { render } from "../src/render"
+import { createReactiveAccessor } from "../src/reactive"
 import { effect, onCleanup } from "@kikojs/signal"
 
 beforeAll(async () => {
@@ -233,5 +234,117 @@ describe("render", () => {
       expect(runs).toBe(1)
       expect(container.textContent).toBe("replaced")
     })
+  })
+
+  it("renders a root thunk and disposes component effects created inside it", async () => {
+    const count = createSignal(0)
+    let runs = 0
+    let cleaned = 0
+    const App = (): Node => {
+      effect(() => {
+        count.get()
+        runs++
+      })
+      onCleanup(() => {
+        cleaned++
+      })
+      return jsx("div", { children: count })
+    }
+    const container = document.createElement("div")
+    const dispose = render(() => jsx(App, null), container)
+    expect(container.textContent).toBe("0")
+    expect(runs).toBe(1)
+    count.set(1)
+    await flush()
+    expect(container.textContent).toBe("1")
+    expect(runs).toBe(2)
+    dispose()
+    expect(cleaned).toBe(1)
+    count.set(2)
+    await flush()
+    expect(runs).toBe(2)
+  })
+
+  it("renders a JSX thunk root", () => {
+    const App = () => <span>jsx thunk</span>
+    const container = document.createElement("div")
+    const dispose = render(() => <App />, container)
+    expect(container.textContent).toBe("jsx thunk")
+    dispose()
+    expect(container.innerHTML).toBe("")
+  })
+
+  it("renders root thunks that resolve to null, text, array or signal", async () => {
+    const roots: Array<() => unknown> = [
+      () => null,
+      () => "plain",
+      () => [jsx("span", { children: "a" }), jsx("span", { children: "b" })],
+      () => createSignal(jsx("span", { children: "sig" })),
+    ]
+    const expected = ["", "plain", "ab", "sig"]
+    for (let i = 0; i < roots.length; i++) {
+      const container = document.createElement("div")
+      const dispose = render(roots[i] as () => Node, container)
+      expect(container.textContent).toBe(expected[i]!)
+      dispose()
+      expect(container.innerHTML).toBe("")
+    }
+  })
+
+  it("treats a branded reactive accessor as a value, not a thunk", async () => {
+    const state = createSignal("x")
+    const accessor = createReactiveAccessor(() => state.get(), state)
+    const container = document.createElement("div")
+    const dispose = render(accessor, container)
+    expect(container.textContent).toBe("x")
+    state.set("y")
+    await flush()
+    expect(container.textContent).toBe("y")
+    dispose()
+  })
+
+  it("runs the root thunk inside the HMR render scope", () => {
+    const key = Symbol.for("kiko:hmr")
+    const g = globalThis as Record<symbol, unknown>
+    const prev = g[key]
+    const events: string[] = []
+    g[key] = {
+      beginRenderScope: () => events.push("begin"),
+      endRenderScope: () => events.push("end"),
+    }
+    try {
+      const container = document.createElement("div")
+      const dispose = render(() => {
+        events.push("thunk")
+        return jsx("span", { children: "hmr" }) as Node
+      }, container)
+      expect(events).toEqual(["begin", "thunk", "end"])
+      expect(container.textContent).toBe("hmr")
+      dispose()
+    } finally {
+      if (prev === undefined) delete g[key]
+      else g[key] = prev
+    }
+  })
+
+  it("re-rendering with a root thunk supersedes the previous thunk tree", () => {
+    const container = document.createElement("div")
+    let runs = 0
+    const App = (): Node => {
+      effect(() => {
+        runs++
+      })
+      return jsx("span", { children: "a" })
+    }
+    const disposeA = render(() => jsx(App, null), container)
+    expect(container.textContent).toBe("a")
+    expect(runs).toBe(1)
+    const disposeB = render(() => jsx("span", { children: "b" }), container)
+    expect(container.textContent).toBe("b")
+    // A stale thunk disposer must not tear down the newer tree.
+    disposeA()
+    expect(container.textContent).toBe("b")
+    disposeB()
+    expect(container.innerHTML).toBe("")
   })
 })

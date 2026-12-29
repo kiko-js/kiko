@@ -3,7 +3,7 @@ import { describe, it, expect, beforeAll, afterAll } from "bun:test"
 import { Router, Link, Outlet, Navigate } from "../src/components"
 import { createRouter } from "../src/router"
 import { createMemoryHistory } from "../src/history"
-import { setSSRRuntime, hydrate } from "@kikojs/dom"
+import { setSSRRuntime, hydrate, type Renderable } from "@kikojs/dom"
 import { createSignal, onCleanup } from "@kikojs/signal"
 import { renderToFragment, ssrRuntime } from "../../dom/src/ssr"
 
@@ -23,8 +23,8 @@ async function drainMicrotasks(max = 20): Promise<void> {
   }
 }
 
-const Home = (): Node => <h1>Home</h1>
-const About = (): Node => <h1>About</h1>
+const Home = (): Renderable => <h1>Home</h1>
+const About = (): Renderable => <h1>About</h1>
 
 beforeAll(async () => {
   await import("./setup")
@@ -96,7 +96,7 @@ describe("router hydration", () => {
   })
 
   it("hydrates nested layouts and keeps swapping after navigation", async () => {
-    const Layout = (): Node => (
+    const Layout = (): Renderable => (
       <main>
         <Outlet />
       </main>
@@ -105,7 +105,7 @@ describe("router hydration", () => {
       {
         path: "/",
         component: Layout,
-        children: [{ path: "users", component: (): Node => <p>users list</p> }],
+        children: [{ path: "users", component: (): Renderable => <p>users list</p> }],
       },
     ]
     const serverRouter = createRouter({ history: createMemoryHistory("/users"), routes })
@@ -192,7 +192,7 @@ describe("router hydration", () => {
 
   it("disposes route component cleanups after hydration when navigating away", async () => {
     let cleaned = 0
-    const PageA = (): Node => {
+    const PageA = (): Renderable => {
       onCleanup(() => {
         cleaned++
       })
@@ -233,7 +233,7 @@ describe("router hydration", () => {
   })
 
   it("keeps the Outlet alive when the first hydrated route renders empty", async () => {
-    const Empty = (): Node => null as unknown as Node
+    const Empty = (): Renderable => null
     const routes = [
       { path: "/empty", component: Empty },
       { path: "/home", component: Home },
@@ -301,11 +301,11 @@ describe("router hydration", () => {
   it("hydrates a keepAlive route and keeps the adopted state when navigating away and back", async () => {
     const count = createSignal(1)
     let runs = 0
-    const PageA = (): Node => {
+    const PageA = (): Renderable => {
       runs++
       return <div>{["a:", count]}</div>
     }
-    const PageB = (): Node => <div>B</div>
+    const PageB = (): Renderable => <div>B</div>
     const routes = [
       { path: "/a", component: PageA, keepAlive: true },
       { path: "/b", component: PageB },

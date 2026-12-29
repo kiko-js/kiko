@@ -2,6 +2,7 @@ import { describe, it, expect } from "bun:test"
 import { Signal } from "signal-polyfill"
 import { createSignal, isSignal } from "../src/signal"
 import { createStore } from "../src/store"
+import { SIGNAL_HOOKS_KEY, type SignalHooks } from "../src/runtime-hooks"
 
 describe("createSignal", () => {
   it("creates a signal with initial value", () => {
@@ -68,9 +69,11 @@ describe("createSignal", () => {
     // as a State-like signal, get-only is rejected (not writable).
     expect(isSignal({ get: () => 1, set: () => {} })).toBe(true)
     expect(isSignal({ get: () => 1 })).toBe(false)
-    // A store proxy node (a callable proxy) must NOT be mistaken for a signal.
+    // Store proxy nodes carry the reactive-node brand, so they ARE signals now
+    // (including callable proxy nodes).
     const store = createStore({ a: 1 })
-    expect(isSignal(store.a)).toBe(false)
+    expect(isSignal(store.a)).toBe(true)
+    expect(isSignal(store)).toBe(true)
   })
 })
 
@@ -112,5 +115,185 @@ describe("isSignal edge cases", () => {
     // Store nodes and other callables must not satisfy the object guard.
     const callable = Object.assign(() => 1, { get: () => 1, set: () => {} })
     expect(isSignal(callable)).toBe(false)
+  })
+
+  it("accepts branded reactive nodes (callable and object) before any shape check", () => {
+    const brand = Symbol.for("kiko.reactive-node")
+    const callable = Object.assign(() => 1, { get: () => 1 })
+    Object.defineProperty(callable, brand, { value: true })
+    expect(isSignal(callable)).toBe(true)
+
+    const objectNode = { get: () => 2, [brand]: true }
+    expect(isSignal(objectNode)).toBe(true)
+
+    // Unbranded get+set callables stay rejected.
+    expect(isSignal(Object.assign(() => 1, { get: () => 1, set: () => {} }))).toBe(false)
+  })
+
+  it("accepts store proxy nodes whose brand is forwarded through proxy traps", () => {
+    const store = createStore({ user: { name: "Alice" } })
+    expect(isSignal(store)).toBe(true)
+    expect(isSignal(store.user)).toBe(true)
+    expect(isSignal(store.user.name)).toBe(true)
+    // The brand is probe-only: it does not shadow the store API or data keys.
+    expect(typeof store.user.get).toBe("function")
+    expect(typeof store.user.set).toBe("function")
+    expect(store.user.name.get()).toBe("Alice")
+  })
+
+  it("treats a throwing brand getter as unbranded", () => {
+    const brand = Symbol.for("kiko.reactive-node")
+    const forged = {
+      get: () => 1,
+      set: () => {},
+      get [brand](): boolean {
+        throw new Error("boom")
+      },
+    }
+    expect(isSignal(forged)).toBe(true)
+    expect(
+      isSignal({
+        get: 1,
+        get [brand](): boolean {
+          throw new Error("boom")
+        },
+      }),
+    ).toBe(false)
+  })
+})
+
+describe("createSignal — shared runtime hooks", () => {
+  const g = globalThis as Record<symbol, unknown>
+  const HMR_KEY = Symbol.for("kiko:hmr")
+
+  function withHooks(hooks: SignalHooks | undefined, run: () => void): void {
+    const prev = g[SIGNAL_HOOKS_KEY]
+    g[SIGNAL_HOOKS_KEY] = hooks
+    try {
+      run()
+    } finally {
+      g[SIGNAL_HOOKS_KEY] = prev
+    }
+  }
+
+  function withNodeEnv(value: string, run: () => void): void {
+    const prev = process.env.NODE_ENV
+    process.env.NODE_ENV = value
+    try {
+      run()
+    } finally {
+      process.env.NODE_ENV = prev
+    }
+  }
+
+  function withHmrRegistry(registry: unknown, run: () => void): void {
+    const prev = g[HMR_KEY]
+    g[HMR_KEY] = registry
+    try {
+      run()
+    } finally {
+      if (prev === undefined) delete g[HMR_KEY]
+      else g[HMR_KEY] = prev
+    }
+  }
+
+  it("uses the restore hook and tracks the created signal", () => {
+    const tracked: Signal.State<unknown>[] = []
+    withHooks(
+      {
+        restore: () => ({ value: 99, restored: true }),
+        track: sig => tracked.push(sig),
+      },
+      () => {
+        const s = createSignal(1)
+        expect(s.get()).toBe(99)
+        expect(tracked).toEqual([s])
+      },
+    )
+  })
+
+  it("falls back to the initial value when restore reports nothing and still tracks", () => {
+    const tracked: Signal.State<unknown>[] = []
+    withHooks(
+      {
+        restore: initial => ({ value: initial, restored: false }),
+        track: sig => tracked.push(sig),
+      },
+      () => {
+        const s = createSignal(7)
+        expect(s.get()).toBe(7)
+        expect(tracked).toEqual([s])
+      },
+    )
+  })
+
+  it("reuses a signal from the global HMR registry in non-production builds", () => {
+    const existing = new Signal.State("old")
+    withNodeEnv("development", () => {
+      withHmrRegistry(
+        {
+          takeSignal: (initial: unknown) => {
+            expect(initial).toBe("new")
+            return existing
+          },
+        },
+        () => {
+          withHooks({ isHydrating: () => false }, () => {
+            expect(createSignal("new")).toBe(existing)
+          })
+        },
+      )
+    })
+  })
+
+  it("skips HMR reuse while hooks report hydrating", () => {
+    const existing = new Signal.State("old")
+    let takeCalls = 0
+    withNodeEnv("development", () => {
+      withHmrRegistry(
+        {
+          takeSignal: () => {
+            takeCalls++
+            return existing
+          },
+        },
+        () => {
+          withHooks({ isHydrating: () => true }, () => {
+            const s = createSignal("fresh")
+            expect(s).not.toBe(existing)
+            expect(s.get()).toBe("fresh")
+            expect(takeCalls).toBe(0)
+          })
+        },
+      )
+    })
+  })
+
+  it("does not read the HMR registry in production builds", () => {
+    let takeCalls = 0
+    withNodeEnv("production", () => {
+      withHmrRegistry(
+        {
+          takeSignal: () => {
+            takeCalls++
+            return new Signal.State("hmr")
+          },
+        },
+        () => {
+          withHooks({ isHydrating: () => false }, () => {
+            expect(createSignal("fresh").get()).toBe("fresh")
+          })
+        },
+      )
+    })
+    expect(takeCalls).toBe(0)
+  })
+
+  it("behaves as a plain Signal.State when no hooks are installed", () => {
+    withHooks(undefined, () => {
+      const s = createSignal(5)
+      expect(s).toBeInstanceOf(Signal.State)
+      expect(s.get()).toBe(5)
+    })
   })
 })

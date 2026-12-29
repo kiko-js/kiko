@@ -1,11 +1,12 @@
 /** @jsxImportSource @kikojs/dom */
 import { describe, it, expect, beforeAll } from "bun:test"
-import { jsx, Fragment, Style, cleanupWatchers, toNodes } from "../src/jsx-runtime"
+import { jsx, Fragment, Style, cleanupWatchers, setProp, toNodes } from "../src/jsx-runtime"
 import { realizeLazy as realize } from "../src/lazy-node"
 import { render } from "../src/render"
 import { hydrate } from "../src/hydrate"
 import type { Component } from "../src/jsx-runtime"
 import { createSignal } from "../src/signal"
+import { createReactiveAccessor } from "../src/reactive"
 import { captureConsoleWarn } from "./console-capture"
 
 beforeAll(async () => {
@@ -623,5 +624,272 @@ describe("event handler clearing and non-function on* props", () => {
     handler.set("not-a-function")
     await flush()
     expect(el.getAttributeNames()).toEqual([])
+  })
+})
+
+describe("style object keys (client)", () => {
+  it("maps camelCase / vendor-prefixed keys to CSS property names, keeping --custom", () => {
+    // happy-dom drops vendor-prefixed declarations from CSSStyleDeclaration, so
+    // spy on the setProperty calls to assert the exact property names.
+    const el = document.createElement("div")
+    const calls: Array<[string, string]> = []
+    el.style.setProperty = ((prop: string, value: string) => {
+      calls.push([prop, value])
+    }) as typeof el.style.setProperty
+    setProp(el, "style", {
+      fontSize: "12px",
+      WebkitTransform: "scale(1)",
+      msTransform: "none",
+      "--accent": "red",
+    })
+    expect(calls).toEqual([
+      ["font-size", "12px"],
+      ["-webkit-transform", "scale(1)"],
+      ["-ms-transform", "none"],
+      ["--accent", "red"],
+    ])
+  })
+
+  it("converts camelCase/vendor keys on signal updates and removes stale names", async () => {
+    const el = document.createElement("div")
+    const set: Array<[string, string]> = []
+    const removed: string[] = []
+    el.style.setProperty = ((prop: string, value: string) => {
+      set.push([prop, value])
+    }) as typeof el.style.setProperty
+    el.style.removeProperty = ((prop: string) => {
+      removed.push(prop)
+      return ""
+    }) as typeof el.style.removeProperty
+    const styleSig = createSignal<Record<string, string>>({
+      fontSize: "12px",
+      WebkitTransform: "scale(1)",
+    })
+    setProp(el, "style", styleSig)
+    expect(set).toEqual([
+      ["font-size", "12px"],
+      ["-webkit-transform", "scale(1)"],
+    ])
+    styleSig.set({ msTransform: "none" })
+    await flush()
+    expect(removed).toEqual(["font-size", "-webkit-transform"])
+    expect(set).toEqual([
+      ["font-size", "12px"],
+      ["-webkit-transform", "scale(1)"],
+      ["-ms-transform", "none"],
+    ])
+  })
+
+  it("applies supported camelCase style keys through CSSStyleDeclaration", () => {
+    const el = jsx("div", {
+      style: { fontSize: "12px", "--accent": "red" },
+    }) as HTMLElement
+    expect(el.style.fontSize).toBe("12px")
+    expect(el.style.getPropertyValue("--accent")).toBe("red")
+  })
+
+  it("removes properties whose keys disappear on signal update (camelCase included)", async () => {
+    const styleSig = createSignal<Record<string, string>>({
+      fontSize: "12px",
+      backgroundColor: "red",
+    })
+    const el = jsx("div", { style: styleSig }) as HTMLElement
+    expect(el.style.fontSize).toBe("12px")
+    expect(el.style.backgroundColor).toBe("red")
+    styleSig.set({ marginTop: "4px" })
+    await flush()
+    expect(el.style.marginTop).toBe("4px")
+    expect(el.style.fontSize).toBe("")
+    expect(el.style.backgroundColor).toBe("")
+  })
+
+  it("skips nullish/false style values on static and signal paths", async () => {
+    const el = jsx("div", {
+      style: { color: "red", background: null, border: false },
+    }) as HTMLElement
+    expect(el.style.color).toBe("red")
+    expect(el.style.background).toBe("")
+    expect(el.style.border).toBe("")
+
+    const sig = createSignal<Record<string, string | null | false>>({
+      fontSize: "10px",
+      color: "red",
+    })
+    const el2 = jsx("div", { style: sig }) as HTMLElement
+    expect(el2.style.fontSize).toBe("10px")
+    expect(el2.style.color).toBe("red")
+    sig.set({ fontSize: "10px", color: null })
+    await flush()
+    expect(el2.style.fontSize).toBe("10px")
+    expect(el2.style.color).toBe("")
+  })
+})
+
+describe("dataset prop (client)", () => {
+  it("maps camelCase keys to data-* attributes", () => {
+    const el = jsx("div", {
+      dataset: { userId: 42, isActive: true, off: false, nil: null, "data-x": "y" },
+    }) as HTMLElement
+    expect(el.getAttribute("data-user-id")).toBe("42")
+    expect(el.getAttribute("data-is-active")).toBe("true")
+    expect(el.hasAttribute("data-off")).toBe(false)
+    expect(el.hasAttribute("data-nil")).toBe(false)
+    expect(el.getAttribute("data-x")).toBe("y")
+    expect(el.dataset.userId).toBe("42")
+  })
+
+  it("removes data-* attributes whose keys disappear on signal update", async () => {
+    const data = createSignal<Record<string, string> | null>({ userId: "1", role: "admin" })
+    const el = jsx("div", { dataset: data }) as HTMLElement
+    expect(el.dataset.userId).toBe("1")
+    expect(el.dataset.role).toBe("admin")
+    data.set({ userId: "2" })
+    await flush()
+    expect(el.dataset.userId).toBe("2")
+    expect(el.hasAttribute("data-role")).toBe(false)
+    data.set(null)
+    await flush()
+    expect(el.hasAttribute("data-user-id")).toBe(false)
+  })
+})
+
+describe("checked/selected boolean IDL props", () => {
+  it("assigns the IDL property and keeps the attribute in sync (static)", () => {
+    const input = jsx("input", { checked: true }) as HTMLInputElement
+    expect(input.checked).toBe(true)
+    expect(input.hasAttribute("checked")).toBe(true)
+    const off = jsx("input", { checked: false }) as HTMLInputElement
+    expect(off.checked).toBe(false)
+    expect(off.hasAttribute("checked")).toBe(false)
+    const opt = jsx("option", { selected: true }) as HTMLOptionElement
+    expect(opt.selected).toBe(true)
+    expect(opt.hasAttribute("selected")).toBe(true)
+    const optOff = jsx("option", { selected: false }) as HTMLOptionElement
+    expect(optOff.selected).toBe(false)
+    expect(optOff.hasAttribute("selected")).toBe(false)
+  })
+
+  it("updates property and attribute reactively and removes when falsy", async () => {
+    const flag = createSignal(true)
+    const input = jsx("input", { checked: flag }) as HTMLInputElement
+    expect(input.checked).toBe(true)
+    expect(input.hasAttribute("checked")).toBe(true)
+    flag.set(false)
+    await flush()
+    expect(input.checked).toBe(false)
+    expect(input.hasAttribute("checked")).toBe(false)
+    flag.set(true)
+    await flush()
+    expect(input.checked).toBe(true)
+    expect(input.hasAttribute("checked")).toBe(true)
+  })
+})
+
+describe("ref ordering and cleanup", () => {
+  it("runs an intrinsic ref after children are appended", () => {
+    const observed: { value: { childCount: number; text: string | null } | null } = {
+      value: null,
+    }
+    const el = jsx("div", {
+      ref: (node: HTMLElement) => {
+        observed.value = { childCount: node.childNodes.length, text: node.textContent }
+      },
+      children: [jsx("span", { children: "a" }), "b"],
+    }) as HTMLElement
+    expect(observed.value).toEqual({ childCount: 2, text: "ab" })
+    expect(el.childNodes.length).toBe(2)
+  })
+
+  it("clears an object ref to null on node cleanup", () => {
+    const ref: { current: HTMLElement | null } = { current: null }
+    const el = jsx("div", { ref }) as HTMLElement
+    expect(ref.current).toBe(el)
+    cleanupWatchers(el)
+    expect(ref.current).toBeNull()
+  })
+
+  it("does not clear an object ref that now points at a different element", () => {
+    const ref: { current: HTMLElement | null } = { current: null }
+    const first = jsx("div", { ref }) as HTMLElement
+    const second = jsx("span", { ref }) as HTMLElement
+    cleanupWatchers(first)
+    expect(ref.current).toBe(second)
+    cleanupWatchers(second)
+    expect(ref.current).toBeNull()
+  })
+
+  it("runs a component ref after its root element's children exist", () => {
+    const observed: { value: { childCount: number; text: string | null } | null } = {
+      value: null,
+    }
+    const Comp = () => jsx("div", { children: [jsx("span", { children: "x" }), "y"] }) as Node
+    realize(
+      jsx(Comp, {
+        ref: (node: HTMLElement) => {
+          observed.value = { childCount: node.childNodes.length, text: node.textContent }
+        },
+      }),
+    )
+    expect(observed.value).toEqual({ childCount: 2, text: "xy" })
+  })
+})
+
+describe("plain function value slots", () => {
+  it("rejects a plain function child in an intrinsic element", () => {
+    expect(() => jsx("div", { children: () => "x" })).toThrow(TypeError)
+    expect(() => jsx("div", { children: () => "x" })).toThrow(/plain function/)
+  })
+
+  it("rejects a plain function nested in an array child", () => {
+    expect(() => jsx("div", { children: [jsx("span", { children: "a" }), () => "x"] })).toThrow(
+      /plain function/,
+    )
+  })
+
+  it("rejects a plain function passed to toNodes", () => {
+    expect(() => toNodes(() => "x")).toThrow(/plain function/)
+  })
+
+  it("rejects a plain function child in Fragment", () => {
+    expect(() => Fragment({ children: () => "x" })).toThrow(/plain function/)
+  })
+
+  it("rejects a plain function in <Style> children", () => {
+    expect(() => Style({ children: () => ".x{}" })).toThrow(/plain function/)
+  })
+
+  it("still accepts reactive accessors (callable, branded) as children", () => {
+    const sig = createSignal("hi")
+    const accessor = createReactiveAccessor(() => sig.get(), sig)
+    const el = jsx("span", { children: accessor }) as HTMLElement
+    expect(el.textContent).toBe("hi")
+  })
+
+  it("reports a plain function resolved from a signal child and keeps the binding alive", async () => {
+    const errors: unknown[] = []
+    const prev = globalThis.reportError
+    globalThis.reportError = (e: unknown) => errors.push(e)
+    try {
+      const bad = createSignal<unknown>("ok")
+      const el = jsx("span", { children: bad }) as HTMLElement
+      expect(el.textContent).toBe("ok")
+      bad.set(() => "x")
+      await flush()
+      expect(errors.length).toBe(1)
+      expect(errors[0]).toBeInstanceOf(TypeError)
+      bad.set("recovered")
+      await flush()
+      expect(el.textContent).toBe("recovered")
+    } finally {
+      globalThis.reportError = prev
+    }
+  })
+})
+
+describe("key prop runtime behavior", () => {
+  it("is ignored at runtime (no key attribute emitted)", () => {
+    const el = jsx("div", { key: "k", id: "x" }) as HTMLElement
+    expect(el.hasAttribute("key")).toBe(false)
+    expect(el.id).toBe("x")
   })
 })

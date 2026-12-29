@@ -16,6 +16,7 @@ import {
 import { createScopeAttr, reserveScopeIds } from "../src/style"
 import { createSignal } from "../src/signal"
 import type { HydrateMismatch } from "../src/hydrate"
+import type { Renderable } from "../src/jsx-runtime"
 import { captureConsoleError } from "./console-capture"
 
 beforeAll(async () => {
@@ -360,7 +361,7 @@ describe("scoped CSS — 水合后 scope ID 对齐", () => {
   it("hydrate 扫描 SSR 已占用的 scope id，后续新建 <Style> 不复用", async () => {
     const container = document.createElement("div")
     const show = createSignal(false)
-    const root = (): unknown =>
+    const root = (): Renderable =>
       jsx("div", {
         children: [
           jsx("style", { children: ".old { color: red }" }),

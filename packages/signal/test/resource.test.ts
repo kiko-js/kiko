@@ -305,3 +305,65 @@ describe("createResource — manual mode", () => {
     resource.dispose()
   })
 })
+
+describe("createResource — autoDispose", () => {
+  it("manual resources dispose with their owning effect by default", async () => {
+    let calls = 0
+    let resource: Resource<number> | null = null
+    const stop = effect(() => {
+      resource = createResource(async () => ++calls, { manual: true })
+    })
+    const r = resource!
+    expect(await r.load()).toBe(1)
+    expect(calls).toBe(1)
+
+    stop()
+    // Disposed by the effect cleanup: further loads are no-ops.
+    expect(await r.load()).toBeUndefined()
+    expect(calls).toBe(1)
+    expect(r.loading.get()).toBe(false)
+  })
+
+  it("autoDispose: false keeps a manual resource alive after its owning effect is disposed", async () => {
+    let calls = 0
+    let resource: Resource<number> | null = null
+    const stop = effect(() => {
+      resource = createResource(async () => ++calls, {
+        manual: true,
+        autoDispose: false,
+      })
+    })
+    const r = resource!
+    stop()
+    expect(await r.load()).toBe(1)
+    expect(calls).toBe(1)
+    expect(r.loading.get()).toBe(false)
+    r.dispose()
+  })
+
+  it("autoDispose: false also opts an auto-mode resource out of owner cleanup", async () => {
+    let calls = 0
+    let resource: Resource<number> | null = null
+    const stop = effect(() => {
+      resource = createResource(async () => ++calls, { autoDispose: false })
+    })
+    const r = resource!
+    await tick()
+    expect(calls).toBe(1)
+    stop()
+    // Auto-fetch effect still belonged to the outer effect and stopped, but the
+    // resource itself was not disposed, so explicit loads still work.
+    expect(await r.load()).toBe(2)
+    expect(calls).toBe(2)
+    r.dispose()
+  })
+
+  it("manual resources created outside any owner are not auto-disposed (onCleanup is a no-op)", async () => {
+    let calls = 0
+    const r = createResource(async () => ++calls, { manual: true })
+    expect(await r.load()).toBe(1)
+    expect(calls).toBe(1)
+    expect(await r.load()).toBe(2)
+    r.dispose()
+  })
+})

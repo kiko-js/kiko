@@ -30,6 +30,22 @@ import { isSignal, reportError } from "./signal"
 import type { WatchableSignal } from "./signal"
 import { isPromiseLike, isTruthy, unwrap } from "./shared"
 import { isLazy, realizeLazy } from "./lazy-node"
+import {
+  assertReactiveSource,
+  assertRenderableValue,
+  assertUniqueForKeys,
+  createStaticReactiveAccessor,
+  isReactiveNode,
+} from "./reactive"
+import type { ReactiveAccessor } from "./reactive"
+
+/**
+ * 控制流 children/fallback 的渲染 thunk：只有普通函数才是 thunk；带品牌标记的
+ * 可调用 reactive accessor 仍然是值（信号绑定），不能被当作 thunk 调用。
+ */
+function isRenderThunk(value: unknown): value is (...args: unknown[]) => unknown {
+  return typeof value === "function" && !isReactiveNode(value)
+}
 
 // ---------------------------------------------------------------------------
 // 基础序列化原语（字符串模式与流式模式共用）
@@ -145,6 +161,9 @@ export function streamValue(value: unknown): StreamChunk {
       chunks: [sync(SIGNAL_MARKER_HTML), streamValue((value as WatchableSignal<unknown>).get())],
     }
   }
+  // 普通函数不是可渲染值：控制流 thunk 只存在于 Show/For/ErrorBoundary/
+  // NoSSR/Suspend 的插槽里。这里 fail-fast，避免把函数源码 String() 进 HTML。
+  assertRenderableValue(value, "SSR children")
   if (isPromiseLike(value)) {
     return { kind: "async", promise: Promise.resolve(value).then(resolved => chunkify(resolved)) }
   }
@@ -188,27 +207,37 @@ export function controlShow(props: {
   fallback?: unknown
   children: unknown | ((value: unknown) => unknown)
 }): StreamChunk {
+  assertReactiveSource(props.when, "Show", "when")
   const cond = unwrap(props.when)
   if (isTruthy(cond)) {
-    const value =
-      typeof props.children === "function"
-        ? (props.children as (value: unknown) => unknown)(cond)
-        : props.children
+    const value = isRenderThunk(props.children)
+      ? (props.children as (value: unknown) => unknown)(cond)
+      : props.children
     return { kind: "sequence", chunks: [sync(markerHtml(SHOW_MARKER)), streamValue(value)] }
   }
-  return { kind: "sequence", chunks: [sync(markerHtml(SHOW_MARKER)), streamValue(props.fallback)] }
+  // 函数 fallback 是渲染 thunk，接收当前 falsy 条件值（与客户端 Show 一致）。
+  const fallback = isRenderThunk(props.fallback)
+    ? (props.fallback as (value: unknown) => unknown)(cond)
+    : props.fallback
+  return { kind: "sequence", chunks: [sync(markerHtml(SHOW_MARKER)), streamValue(fallback)] }
 }
 
 export function controlFor(props: {
   each: unknown
   getKey?: (item: unknown, index: number) => unknown
-  children: (item: unknown, index: () => number) => unknown
+  children: (item: unknown, index: ReactiveAccessor<number>) => unknown
 }): StreamChunk {
+  assertReactiveSource(props.each, "For", "each")
   const list = unwrap(props.each) as readonly unknown[]
   const chunks: StreamChunk[] = [sync(markerHtml(FOR_MARKER))]
+  if (props.getKey) assertUniqueForKeys(list, props.getKey)
   for (let i = 0; i < list.length; i++) {
-    const index = (): number => i
-    const arg = props.getKey ? () => list[i] : list[i]
+    // 与客户端 For 同形：keyed item 与两种模式的 index 都是可调用 reactive
+    // accessor（直接绑定 {item}/{index} 时输出信号标记，水合端才能对齐）。
+    // 用 createStaticReactiveAccessor（私有 Signal.State）而不是 createSignal，
+    // 避免污染 SSR 信号捕获顺序。非 keyed item 保持原始值。
+    const index = createStaticReactiveAccessor(i)
+    const arg = props.getKey ? createStaticReactiveAccessor(list[i]) : list[i]
     chunks.push(streamValue(props.children(arg, index)))
   }
   return { kind: "sequence", chunks }
@@ -230,10 +259,9 @@ export function controlErrorBoundary(props: {
     } catch {
       // onError 是用户代码，不能破坏错误边界
     }
-    const fb =
-      typeof props.fallback === "function"
-        ? (props.fallback as (error: unknown) => unknown)(e)
-        : props.fallback
+    const fb = isRenderThunk(props.fallback)
+      ? (props.fallback as (error: unknown) => unknown)(e)
+      : props.fallback
     return {
       kind: "sequence",
       chunks: [sync(markerHtml(ERROR_BOUNDARY_MARKER)), streamValue(fb)],
@@ -250,13 +278,40 @@ export function controlSuspend(
   props: { fallback?: unknown; children: unknown },
   hooks?: ControlFlowHooks,
 ): StreamChunk {
+  // children 渲染 thunk：每次渲染调用一次（普通函数；品牌 accessor 仍是信号
+  // 值）。与客户端 Suspend 一致：thunk 只在渲染路径求值一次。
+  let childrenIsThunk = false
+  let rawChildren: unknown
+  if (isRenderThunk(props.children)) {
+    childrenIsThunk = true
+    rawChildren = props.children()
+  } else {
+    rawChildren = props.children
+  }
   // 组件 JSX 现在是惰性占位：先物化当前层（以及数组子项）才能看到真实的
   // async 组件 promise；否则 pending/reject 检测会漏掉，reject 变成未处理
   // 的异步块错误而不是渲染 fallback。与客户端 settleChildren 的解包位置一致。
-  let children = unwrap(props.children)
+  // A thunk's result is materialized as a child value by the client too: a
+  // signal returned from the thunk stays a signal binding (its marker is part
+  // of the SSR output). Direct signal children keep the existing unwrap
+  // behaviour, where the Suspend watcher drives re-renders.
+  let children = childrenIsThunk ? rawChildren : unwrap(rawChildren)
   if (isLazy(children)) children = realizeLazy(children)
   if (Array.isArray(children)) {
     children = children.map(item => (isLazy(item) ? realizeLazy(item) : item))
+  }
+
+  // fallback 渲染 thunk（无参数）：同一次挂起内只求值一次——流式模式 pending
+  // 时先渲染 fallback，reject 时复用同一份值，避免 thunk 里的组件/信号被重复
+  // 创建导致 SSR 捕获顺序错位；字符串模式仅在 reject 时求值一次。
+  let fallbackValue: unknown
+  let fallbackEvaluated = false
+  const getFallback = (): unknown => {
+    if (!fallbackEvaluated) {
+      fallbackEvaluated = true
+      fallbackValue = isRenderThunk(props.fallback) ? props.fallback() : props.fallback
+    }
+    return fallbackValue
   }
 
   // 异步内容 resolve 时按需重新换入模式运行时（见 ControlFlowHooks）
@@ -272,7 +327,7 @@ export function controlSuspend(
   const resolveWithFallback = (value: unknown): Promise<StreamChunk[]> =>
     resolveAsync(value).catch(rejected => {
       reportError(rejected)
-      return resolveAsync(props.fallback)
+      return resolveAsync(getFallback())
     })
   const pending = isPromiseLike(children)
     ? { promise: resolveWithFallback(children) }
@@ -287,7 +342,7 @@ export function controlSuspend(
       // 错误并给出 fallback 块，作为迟到内容原位换入。
       return {
         kind: "suspense",
-        fallback: streamValue(props.fallback),
+        fallback: streamValue(getFallback()),
         content: pending.promise,
       }
     }

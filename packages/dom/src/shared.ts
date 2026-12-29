@@ -1,4 +1,6 @@
 import { isLazy, realizeLazy } from "./lazy-node"
+import { assertRenderableValue } from "./reactive"
+import type { MaybeSignal } from "./reactive"
 import { isSignal } from "./signal"
 import type { WatchableSignal } from "./signal"
 
@@ -12,13 +14,13 @@ export function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
   return typeof (value as { then?: unknown } | null)?.then === "function"
 }
 
-/** SolidJS-style truthiness: `false`, nullish, `""` and `0` are falsy. */
+/** JS truthiness (`Boolean(cond)`): `false`, nullish, `""`, `0`, `-0`, `0n` and `NaN` are falsy. */
 export function isTruthy(cond: unknown): boolean {
-  return cond !== false && cond != null && cond !== "" && cond !== 0
+  return Boolean(cond)
 }
 
-/** Read a value that may be a signal; plain values pass through. */
-export function unwrap<T>(value: T | WatchableSignal<T>): T {
+/** Read a value that may be a signal / reactive source; plain values pass through. */
+export function unwrap<T>(value: MaybeSignal<T>): T {
   return isSignal(value) ? (value as WatchableSignal<T>).get() : (value as T)
 }
 /**
@@ -181,6 +183,61 @@ function kebabCase(key: string): string {
   return /[A-Z]/.test(key) ? key.replace(/[A-Z]/g, m => "-" + m.toLowerCase()) : key
 }
 
+/**
+ * CSS property name for a style-object key: camelCase → kebab-case with
+ * vendor prefixes preserved (`fontSize` → `font-size`, `WebkitTransform` →
+ * `-webkit-transform`, `msTransform` → `-ms-transform`); custom properties
+ * (`--x`) pass through unchanged. Shared by the client `applyProp`/`setProp`
+ * style paths and SSR `serializeAttr` so both emit the same property names.
+ */
+export function cssPropertyName(prop: string): string {
+  if (prop.startsWith("--")) return prop
+  return kebabCase(prop).replace(/^ms-/, "-ms-")
+}
+
+/**
+ * `dataset` object key → `data-*` attribute name (camelCase → kebab-case).
+ * Keys already written as `data-*` are accepted without doubling the prefix.
+ * Shared by the client dataset path and SSR serialization.
+ */
+export function datasetAttrName(key: string): string {
+  const bare = key.startsWith("data-") ? key.slice(5) : key
+  // Lowercase a leading capital so `dataset={{ UserId: 1 }}` maps to
+  // `data-user-id` instead of the double-dash `data--user-id`.
+  const normalized = bare.charAt(0).toLowerCase() + bare.slice(1)
+  return "data-" + kebabCase(normalized)
+}
+
+/**
+ * Normalize a style object into `[cssPropertyName, value]` pairs. Nullish and
+ * `false` values are skipped: on the client they remove the property, and SSR
+ * omits the declaration — so both sides agree on the rendered style.
+ */
+export function styleObjectEntries(style: Record<string, unknown>): Array<[string, string]> {
+  const out: Array<[string, string]> = []
+  for (const key of Object.keys(style)) {
+    const value = style[key]
+    if (value == null || value === false) continue
+    out.push([cssPropertyName(key), String(value)])
+  }
+  return out
+}
+
+/**
+ * Normalize a `dataset` object into `[data-* name, value]` pairs. Nullish and
+ * `false` values are skipped on both client and SSR (the attribute is
+ * removed/omitted); `true` and numbers stringify like any other attribute.
+ */
+export function datasetObjectEntries(dataset: Record<string, unknown>): Array<[string, string]> {
+  const out: Array<[string, string]> = []
+  for (const key of Object.keys(dataset)) {
+    const value = dataset[key]
+    if (value == null || value === false) continue
+    out.push([datasetAttrName(key), String(value)])
+  }
+  return out
+}
+
 function namespacedAttrName(key: string): string | null {
   if (key === "xmlnsXlink") return "xmlns:xlink"
   if (XLINK_ATTRS.has(key)) return "xlink:" + key.slice(5).toLowerCase()
@@ -297,6 +354,9 @@ export function extractCssText(children: unknown): string {
       for (const c of value) visit(c)
       return
     }
+    // `<Style>` children are a value slot: a bare function is not css text
+    // (control-flow thunks only exist in Show/For/ErrorBoundary/NoSSR/Suspend).
+    assertRenderableValue(value, "<Style> children")
     parts.push(String(value))
   }
   visit(children)

@@ -65,12 +65,12 @@ describe("store + dom integration", () => {
     expect(text(el)).toBe("42")
   })
 
-  it("store nodes expose .signal at every level", () => {
+  it("store nodes are reactive sources (isSignal true) and expose .signal at every level", () => {
     const store = createStore({ user: { name: "Alice" } })
 
-    // store nodes are proxies, not raw signals — the underlying
-    // Signal.State is exposed via the node's `.signal` property
-    expect(isSignal(store.user)).toBe(false)
+    // D1: store nodes are branded reactive sources — `isSignal()` is true for
+    // the proxy node itself as well as for the underlying `.signal` State.
+    expect(isSignal(store.user)).toBe(true)
     expect(store.user instanceof Signal.State).toBe(false)
 
     expect(store.signal instanceof Signal.State).toBe(true)
@@ -79,6 +79,29 @@ describe("store + dom integration", () => {
     expect(isSignal(store.signal)).toBe(true)
     expect(isSignal(store.user.signal)).toBe(true)
     expect(isSignal(store.user.name.signal)).toBe(true)
+  })
+
+  it("binds a store node directly as a child (no .signal) and updates", async () => {
+    const store = createStore({ name: "Alice" })
+    const el = jsx("span", { children: store.name }) as HTMLElement
+    expect(text(el)).toBe("Alice")
+
+    store.name.set("Bob")
+    await Promise.resolve()
+    expect(text(el)).toBe("Bob")
+  })
+
+  it("binds a store node directly as a prop (no .signal)", async () => {
+    const store = createStore({ label: "initial", cls: "a" })
+    const el = jsx("input", { value: store.label, className: store.cls }) as HTMLInputElement
+    expect(el.value).toBe("initial")
+    expect(el.className).toBe("a")
+
+    store.label.set("updated")
+    store.cls.set("b")
+    await Promise.resolve()
+    expect(el.value).toBe("updated")
+    expect(el.className).toBe("b")
   })
 
   it("nested store renders reactively when leaf changes", async () => {

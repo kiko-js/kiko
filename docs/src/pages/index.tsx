@@ -123,7 +123,8 @@ render(
           <h3>分支直接写组件</h3>
           <p>
             没显示的分支不会执行。{"<Show when={c}><A /></Show>"}
-            即可；需要条件的值时再把 children 写成函数（详见
+            即可；需要条件的值时再把 children 写成函数。注意 JSX 里的表达式仍在父组件体求值，只有
+            函数 thunk 会延迟（详见
             <a href="./guide.html#control">指南·控制流</a>）。
           </p>
         </div>

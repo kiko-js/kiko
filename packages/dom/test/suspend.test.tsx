@@ -436,3 +436,164 @@ describe("Suspend — stale results and ownership", () => {
     expect(el.textContent).toBe("second")
   })
 })
+
+describe("Suspend — D3 render thunks", () => {
+  it("accepts a render thunk as children (called once per render)", async () => {
+    const { promise, resolve } = Promise.withResolvers<Node>()
+    let calls = 0
+    const el = jsx("div", {
+      children: Suspend({
+        fallback: jsx("span", { children: "loading" }),
+        children: () => {
+          calls++
+          return promise
+        },
+      }),
+    }) as HTMLElement
+    expect(el.textContent).toBe("loading")
+    expect(calls).toBe(1)
+    resolve(jsx("span", { children: "loaded" }))
+    await promise
+    await flush()
+    expect(el.textContent).toBe("loaded")
+    expect(calls).toBe(1)
+  })
+
+  it("thunk children returning a plain node render immediately", () => {
+    let calls = 0
+    const el = jsx("div", {
+      children: Suspend({
+        fallback: "loading",
+        children: () => {
+          calls++
+          return jsx("span", { children: "ok" })
+        },
+      }),
+    }) as HTMLElement
+    expect(el.textContent).toBe("ok")
+    expect(calls).toBe(1)
+  })
+
+  it("evaluates a children thunk inside the generation owner and disposes its effects", async () => {
+    const count = createSignal(0)
+    let runs = 0
+    const { promise, resolve } = Promise.withResolvers<Node>()
+    const container = document.createElement("div")
+    const dispose = render(
+      jsx("div", {
+        children: Suspend({
+          fallback: "loading",
+          children: () => {
+            effect(() => {
+              count.get()
+              runs++
+            })
+            return promise
+          },
+        }),
+      }) as Node,
+      container,
+    )
+    expect(container.textContent).toBe("loading")
+    expect(runs).toBe(1)
+    resolve(jsx("span", { children: "done" }))
+    await promise
+    await flush()
+    expect(container.textContent).toBe("done")
+    dispose()
+    count.set(1)
+    await flush()
+    expect(runs).toBe(1)
+  })
+
+  it("accepts a render thunk as fallback and re-creates it on each pending", async () => {
+    const { promise: first, resolve: resolveFirst } = Promise.withResolvers<Node>()
+    const { promise: second, resolve: resolveSecond } = Promise.withResolvers<Node>()
+    const state = createSignal<unknown>(first)
+    let fallbackRuns = 0
+    const el = jsx("div", {
+      children: Suspend({
+        fallback: () => {
+          fallbackRuns++
+          return jsx("span", { children: `loading-${fallbackRuns}` })
+        },
+        children: state,
+      }),
+    }) as HTMLElement
+    const sync = async (): Promise<void> => {
+      await flush()
+      await flush()
+    }
+    expect(el.textContent).toBe("loading-1")
+    expect(fallbackRuns).toBe(1)
+    resolveFirst(jsx("b", { children: "one" }))
+    await first
+    await sync()
+    expect(el.textContent).toBe("one")
+
+    // Signal-driven re-suspend still shows a freshly built fallback.
+    state.set(second)
+    await sync()
+    expect(el.textContent).toBe("loading-2")
+    expect(fallbackRuns).toBe(2)
+    resolveSecond(jsx("i", { children: "two" }))
+    await second
+    await sync()
+    expect(el.textContent).toBe("two")
+  })
+
+  it("releases a fallback thunk's effects when the content resolves", async () => {
+    const { promise, resolve } = Promise.withResolvers<Node>()
+    const count = createSignal(0)
+    let runs = 0
+    const el = jsx("div", {
+      children: Suspend({
+        fallback: () => {
+          effect(() => {
+            count.get()
+            runs++
+          })
+          return jsx("span", { children: "loading" })
+        },
+        children: promise,
+      }),
+    }) as HTMLElement
+    expect(el.textContent).toBe("loading")
+    expect(runs).toBe(1)
+    resolve(jsx("b", { children: "done" }))
+    await promise
+    await flush()
+    await flush()
+    expect(el.textContent).toBe("done")
+    count.set(1)
+    await flush()
+    expect(runs).toBe(1)
+  })
+
+  it("treats a branded function as a reactive source, not a render thunk", async () => {
+    const source = createSignal<unknown>(jsx("span", { children: "first" }))
+    let calls = 0
+    const branded = (() => {
+      calls++
+      return source.get()
+    }) as (() => unknown) & {
+      get: () => unknown
+      signal: typeof source
+    }
+    branded.get = () => source.get()
+    branded.signal = source
+    Object.defineProperty(branded, Symbol.for("kiko.reactive-node"), { value: true })
+
+    const el = jsx("div", {
+      children: Suspend({ fallback: "loading", children: branded }),
+    }) as HTMLElement
+    expect(el.textContent).toBe("first")
+    // Read via .get()/normalised signal, never invoked as a thunk.
+    expect(calls).toBe(0)
+    source.set(jsx("span", { children: "second" }))
+    await flush()
+    await flush()
+    expect(el.textContent).toBe("second")
+    expect(calls).toBe(0)
+  })
+})

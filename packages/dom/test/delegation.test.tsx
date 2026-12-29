@@ -416,7 +416,7 @@ describe("event delegation — target contract", () => {
     const container = document.createElement("div")
     document.body.appendChild(container)
     const dispose = render(
-      jsx("div", {
+      jsx("section", {
         onClick: (e: Event) => {
           seen.push({
             target: (e.target as Element).tagName,
@@ -428,7 +428,89 @@ describe("event delegation — target contract", () => {
       container,
     )
     fireClick(container.querySelector("button")!)
-    expect(seen).toEqual([{ target: "BUTTON", currentTarget: "DIV" }])
+    // Root container is a DIV; the handler-owning element is the SECTION.
+    expect(seen).toEqual([{ target: "BUTTON", currentTarget: "SECTION" }])
+    dispose()
+    container.remove()
+  })
+
+  it("nested delegated handlers each see their own element as currentTarget during the bubble walk", () => {
+    const seen: string[] = []
+    const container = document.createElement("div")
+    document.body.appendChild(container)
+    const dispose = render(
+      jsx("section", {
+        onClick: (e: Event) =>
+          seen.push(
+            `section:${(e.currentTarget as Element).tagName}:${(e.target as Element).tagName}`,
+          ),
+        children: jsx("div", {
+          onClick: (e: Event) =>
+            seen.push(
+              `div:${(e.currentTarget as Element).tagName}:${(e.target as Element).tagName}`,
+            ),
+          children: button((e: Event) =>
+            seen.push(
+              `button:${(e.currentTarget as Element).tagName}:${(e.target as Element).tagName}`,
+            ),
+          ),
+        }),
+      }) as Node,
+      container,
+    )
+    fireClick(container.querySelector("button")!)
+    expect(seen).toEqual(["button:BUTTON:BUTTON", "div:DIV:BUTTON", "section:SECTION:BUTTON"])
+    dispose()
+    container.remove()
+  })
+
+  it("restores event.currentTarget after the delegated handler returns", () => {
+    const during: { value: EventTarget | null } = { value: null }
+    const container = document.createElement("div")
+    document.body.appendChild(container)
+    const dispose = render(
+      jsx("section", {
+        onClick: (e: Event) => {
+          during.value = e.currentTarget
+        },
+        children: button(() => {}),
+      }) as Node,
+      container,
+    )
+    const event = new window.MouseEvent("click", { bubbles: true })
+    container.querySelector("button")!.dispatchEvent(event)
+    expect(during.value).toBe(container.querySelector("section"))
+    expect(Object.getOwnPropertyDescriptor(event, "currentTarget")).toBeUndefined()
+    expect(event.currentTarget).toBeNull()
+    dispose()
+    container.remove()
+  })
+
+  it("restores event.currentTarget when a delegated handler throws", () => {
+    const container = document.createElement("div")
+    document.body.appendChild(container)
+    const dispose = render(
+      jsx("div", {
+        onClick: () => {},
+        children: jsx("button", {
+          onClick: () => {
+            throw new Error("handler boom")
+          },
+          children: "b",
+        }),
+      }) as Node,
+      container,
+    )
+    const event = new window.MouseEvent("click", { bubbles: true })
+    try {
+      container.querySelector("button")!.dispatchEvent(event)
+    } catch {
+      // Some DOM implementations propagate listener exceptions; either way the
+      // dispatcher's finally block must have restored the event.
+    }
+    expect(Object.getOwnPropertyDescriptor(event, "currentTarget")).toBeUndefined()
+    expect(Object.getOwnPropertyDescriptor(event, "stopImmediatePropagation")).toBeUndefined()
+    expect(event.currentTarget).toBeNull()
     dispose()
     container.remove()
   })
@@ -526,5 +608,54 @@ describe("event delegation — target contract", () => {
     expect(order).toEqual(["child"])
     dispose()
     container.remove()
+  })
+})
+
+describe("direct listener cleanup", () => {
+  it("removes a static capture listener on dispose", () => {
+    let hits = 0
+    const container = document.createElement("div")
+    const dispose = render(
+      jsx("div", { onClickCapture: () => hits++, children: "x" }) as Node,
+      container,
+    )
+    const el = container.querySelector("div")!
+    el.dispatchEvent(new window.MouseEvent("click", { bubbles: true }))
+    expect(hits).toBe(1)
+    dispose()
+    el.dispatchEvent(new window.MouseEvent("click", { bubbles: true }))
+    expect(hits).toBe(1)
+  })
+
+  it("removes a static non-bubbling direct listener (onFocus) on dispose", () => {
+    let hits = 0
+    const container = document.createElement("div")
+    const dispose = render(jsx("input", { onFocus: () => hits++ }) as Node, container)
+    const input = container.querySelector("input")!
+    input.dispatchEvent(new window.FocusEvent("focus"))
+    expect(hits).toBe(1)
+    dispose()
+    input.dispatchEvent(new window.FocusEvent("focus"))
+    expect(hits).toBe(1)
+  })
+
+  it("removes a signal-bound capture listener on dispose", async () => {
+    const handler = createSignal<unknown>(() => {})
+    let hits = 0
+    const container = document.createElement("div")
+    const dispose = render(
+      jsx("div", { onClickCapture: handler, children: "x" }) as Node,
+      container,
+    )
+    const el = container.querySelector("div")!
+    handler.set(() => {
+      hits++
+    })
+    await new Promise<void>(r => queueMicrotask(r))
+    el.dispatchEvent(new window.MouseEvent("click", { bubbles: true }))
+    expect(hits).toBe(1)
+    dispose()
+    el.dispatchEvent(new window.MouseEvent("click", { bubbles: true }))
+    expect(hits).toBe(1)
   })
 })

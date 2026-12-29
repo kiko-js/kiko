@@ -12,14 +12,33 @@
  */
 
 import type { Props } from "./jsx-runtime"
+import type { KikoLazy } from "./lazy-node"
+import type { MaybeSignal, ReactiveNode } from "./reactive"
 import type { WatchableSignal } from "./signal"
 
-/** A plain value or a signal of that value, as accepted by the runtime. */
-type MaybeSignal<T> = T | WatchableSignal<T>
+export type { MaybeSignal }
 
-/** A function component: receives `props`, returns a DOM node. Generic over the
- *  concrete props shape so callers get type-checking at the call site. */
-export type Component<P extends Props = Props> = (props: P) => Node
+/**
+ * Any value the runtime can render: a DOM node, text/number/boolean/nullish
+ * (nullish/booleans are skipped), a signal or branded reactive source, a lazy
+ * component placeholder, or (nested) arrays of those.
+ */
+export type Renderable =
+  | Node
+  | string
+  | number
+  | boolean
+  | null
+  | undefined
+  | WatchableSignal<unknown>
+  | ReactiveNode<unknown>
+  | KikoLazy
+  | readonly Renderable[]
+
+/** A function component: receives `props`, returns anything renderable.
+ *  Generic over the concrete props shape so callers get type-checking at the
+ *  call site. */
+export type Component<P extends Props = Props> = (props: P) => Renderable
 
 /** Event handler maps — the DOM prop name (`onClick`) → handler signature. */
 export interface DOMEventHandlers {
@@ -82,13 +101,12 @@ export type DOMCaptureHandlers = {
 export interface HTMLAttributes<T extends HTMLElement> {
   children?: unknown
   ref?: ((el: T) => void | (() => void)) | { current: T | null }
-  key?: string | number
   id?: MaybeSignal<string>
   class?: MaybeSignal<string>
   className?: MaybeSignal<string>
   /** SVG 字符串注入（iconify / lucide-static）：运行时走 `innerHTML` IDL 赋值，支持 signal 响应式更新。 */
   innerHTML?: MaybeSignal<string>
-  style?: MaybeSignal<string | Record<string, string>>
+  style?: MaybeSignal<string | Record<string, string | number | null | undefined | false>>
   title?: MaybeSignal<string>
   lang?: MaybeSignal<string>
   dir?: MaybeSignal<string>
@@ -98,7 +116,9 @@ export interface HTMLAttributes<T extends HTMLElement> {
   draggable?: MaybeSignal<boolean>
   spellcheck?: MaybeSignal<boolean>
   contentEditable?: MaybeSignal<boolean | "true" | "false">
-  dataset?: MaybeSignal<Record<string, string>>
+  dataset?: MaybeSignal<Record<string, string | number | boolean | null | undefined>>
+  /** `<option>` selectedness; assigns the IDL property and syncs the attribute. */
+  selected?: MaybeSignal<boolean>
   /** `<label for>` 的 JSX 写法（`for` 是保留字）；运行时归一化为 `for` 属性。 */
   htmlFor?: MaybeSignal<string>
   [data: `data-${string}`]: unknown
@@ -160,10 +180,9 @@ export interface ButtonProps extends HTMLProps<HTMLButtonElement> {
 export interface SVGProps<T extends SVGElement> {
   children?: unknown
   ref?: ((el: T) => void | (() => void)) | { current: T | null }
-  key?: string | number
   class?: MaybeSignal<string>
   className?: MaybeSignal<string>
-  style?: MaybeSignal<string | Record<string, string>>
+  style?: MaybeSignal<string | Record<string, string | number | null | undefined | false>>
   id?: MaybeSignal<string>
   width?: MaybeSignal<number | string>
   height?: MaybeSignal<number | string>
@@ -344,11 +363,14 @@ export interface SVGIntrinsicElements {
  * falls back to permissive props so custom/web-component tags still compile.
  */
 export namespace JSX {
-  export type Element = Node
+  export type Element = Renderable
   // 异步组件（返回 Promise<Node>，需配合 <Suspend> 使用）也允许作为 JSX 元素；
   // 显式声明 ElementType 使 TS 走该联合而非默认的"构造函数返回 Element"。
   // `never` 参数经逆变接受任意 props 形状的组件（含无 props 组件）。
-  export type ElementType = string | ((props: never) => Node) | ((props?: never) => Promise<Node>)
+  export type ElementType =
+    | string
+    | ((props: never) => Renderable)
+    | ((props?: never) => Promise<Renderable>)
   // kiko has no class components — only function `Component<P>`. `void`
   // makes any class-component usage a type error rather than silently
   // treating a class instance as a `Node`.

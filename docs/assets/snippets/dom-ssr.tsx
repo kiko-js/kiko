@@ -1,8 +1,10 @@
 /** @jsxImportSource @kikojs/dom */
-import { createSignal, For, Show, Suspend, lazy } from "@kikojs/dom"
-import { computed } from "@kikojs/signal"
+import { For, Show, Suspend, lazy } from "@kikojs/dom"
+import { computed, createSignal } from "@kikojs/signal"
 import { renderToPage } from "@kikojs/dom/server"
 
+// @kikojs/signal 与 @kikojs/dom 的 createSignal 都参与 SSR 信号捕获/恢复。
+// SSR 渲染窗口内 effect / createResource 自动拉取 / onMount 不会执行。
 const count = createSignal(3)
 // Show 的 when 为信号时订阅更新；SSR 取快照，hydrate 后按同一信号响应
 const visible = computed(() => count.get() > 0)

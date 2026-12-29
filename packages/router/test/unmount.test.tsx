@@ -3,9 +3,9 @@ import { describe, it, expect, beforeAll } from "bun:test"
 import { Router, Outlet } from "../src/components"
 import { createRouter } from "../src/router"
 import { createMemoryHistory } from "../src/history"
-import { render } from "@kikojs/dom"
+import { render, type Renderable } from "@kikojs/dom"
 
-const Home = (): Node => <h1>Home</h1>
+const Home = (): Renderable => <h1>Home</h1>
 
 beforeAll(async () => {
   await import("./setup")
@@ -41,7 +41,7 @@ describe("Router unmount cleanup probe", () => {
       history: createMemoryHistory("/"),
       routes: [
         { path: "/", component: Home },
-        { path: "/about", component: (): Node => <h1>About</h1> },
+        { path: "/about", component: (): Renderable => <h1>About</h1> },
       ],
     })
     let disposed = 0

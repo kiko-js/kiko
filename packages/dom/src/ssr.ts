@@ -1,11 +1,18 @@
 import { KikoLazy, isLazy, realizeLazy } from "./lazy-node"
+import { assertRenderableValue } from "./reactive"
 import { isSignal } from "./signal"
 import type { WatchableSignal } from "./signal"
 import { createScopeAttr, rewriteScopedCss } from "./style"
-import { attrNameFor, extractCssText, isPromiseLike, SVG_TAGS } from "./shared"
+import {
+  attrNameFor,
+  datasetObjectEntries,
+  extractCssText,
+  isPromiseLike,
+  styleObjectEntries,
+  SVG_TAGS,
+} from "./shared"
 import {
   SSRElement,
-  camelToKebab,
   chunksToSSRValue,
   controlErrorBoundary,
   controlFor,
@@ -137,6 +144,9 @@ export function toRawText(value: unknown): unknown {
     }
     return (parts as string[]).join("")
   }
+  // Raw-text children are a value slot: a bare function is not text. Reject it
+  // rather than stringifying the function source into the document.
+  assertRenderableValue(value, "<raw-text> children")
   return String(value)
 }
 
@@ -158,12 +168,35 @@ function serializeAttr(key: string, value: unknown, namespace: "html" | "svg"): 
     console.warn(`[kiko ssr] dropped invalid attribute name ${JSON.stringify(key)}`)
     return ""
   }
-  if (key === "style" && value && typeof value === "object" && !Array.isArray(value)) {
-    const src = value as Record<string, string>
-    const css = Object.entries(src)
-      .map(([prop, v]) => `${camelToKebab(prop)}: ${v}`)
-      .join("; ")
-    return ` style="${escapeAttr(css)}"`
+  // `style` accepts a css string or a style object (camelCase / --custom keys
+  // normalized like the client); other shapes are ignored, matching applyStyle.
+  if (key === "style") {
+    if (typeof value === "string") return ` style="${escapeAttr(value)}"`
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      const css = styleObjectEntries(value as Record<string, unknown>)
+        .map(([prop, v]) => `${prop}: ${v}`)
+        .join("; ")
+      return ` style="${escapeAttr(css)}"`
+    }
+    return ""
+  }
+  // `dataset` maps camelCase keys to data-* attributes on both client and SSR.
+  if (key === "dataset") {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return ""
+    let out = ""
+    for (const [name, v] of datasetObjectEntries(value as Record<string, unknown>)) {
+      if (!ATTR_NAME_PATTERN.test(name)) {
+        console.warn(`[kiko ssr] dropped invalid attribute name ${JSON.stringify(name)}`)
+        continue
+      }
+      out += ` ${name}="${escapeAttr(v)}"`
+    }
+    return out
+  }
+  // Boolean IDL props: the client assigns the property (truthiness) and syncs
+  // the attribute, so SSR uses the same truthiness rule.
+  if (key === "checked" || key === "selected") {
+    return value ? ` ${key}` : ""
   }
   if (value === true) return ` ${key}`
   return ` ${key}="${escapeAttr(String(value))}"`

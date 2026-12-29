@@ -1,9 +1,12 @@
 /** @jsxImportSource @kikojs/dom */
 import { describe, it, expect, beforeAll } from "bun:test"
-import { jsx, Fragment, type Component, type JSX } from "../src/jsx-runtime"
+import { jsx, Fragment, type AsyncComponent, type Component, type JSX } from "../src/jsx-runtime"
 import { realizeLazy as realize } from "../src/lazy-node"
 import { createSignal } from "../src/signal"
 import { Show, For } from "../src/flow"
+import { render } from "../src/render"
+import type { MaybeSignal } from "../src/jsx-types"
+import type { MaybeSignal as MaybeSignalFromIndex, Renderable, ReactiveAccessor } from "../src"
 
 beforeAll(async () => {
   await import("./setup")
@@ -110,5 +113,54 @@ describe("JSX types", () => {
       children: row => jsx("span", { children: row().label }),
     })
     expect(frag.childNodes.length).toBe(1)
+  })
+
+  it("rejects `key` on intrinsic elements (no reconciliation)", () => {
+    // @ts-expect-error key is not a kiko prop
+    const bad = <div key="k" />
+    void bad
+  })
+
+  it("types JSX.Element as Renderable and allows components to return any renderable", () => {
+    const Text: Component = () => "text"
+    const Num: Component = () => 42
+    const Nothing: Component = () => null
+    const Sig: Component = () => createSignal(0)
+    const Arr: Component = () => [jsx("span", { children: "a" }), "b"]
+    const LazyChild: Component = () => jsx(Text, null)
+
+    const el: JSX.Element = <Text />
+    const shapes: JSX.Element[] = ["text", 42, null, createSignal(0), [el], <div />]
+    expect(shapes.length).toBe(6)
+
+    const container = document.createElement("div")
+    render(
+      jsx("div", {
+        children: [
+          jsx(Text, null),
+          jsx(Num, null),
+          jsx(Nothing, null),
+          jsx(Sig, null),
+          jsx(Arr, null),
+          jsx(LazyChild, null),
+        ],
+      }),
+      container,
+    )
+    expect(container.textContent).toBe("text420abtext")
+  })
+
+  it("exports Renderable / MaybeSignal / ReactiveAccessor types from the package index", () => {
+    const sig: MaybeSignal<string> = createSignal("x")
+    const fromIndex: MaybeSignalFromIndex<number> = createSignal(1)
+    const renderable: Renderable = "text"
+    const accessor: ReactiveAccessor<number> | null = null
+    void [sig, fromIndex, renderable, accessor]
+  })
+
+  it("allows async components to resolve to any renderable", () => {
+    const Loaded: AsyncComponent = async () => "loaded"
+    const el: JSX.Element = <Loaded />
+    expect(el).toBeDefined()
   })
 })

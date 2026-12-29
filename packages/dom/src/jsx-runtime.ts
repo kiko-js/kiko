@@ -1,4 +1,6 @@
 import { KikoLazy, isLazy, realizeLazy } from "./lazy-node"
+import type { Renderable } from "./jsx-types"
+import { assertRenderableValue } from "./reactive"
 import { isSignal, watchSignal, watchSignals } from "./signal"
 import type { WatchableSignal } from "./signal"
 import { cleanupWatchers, trackCleanup, trackWatcher } from "./cleanup-registry"
@@ -11,7 +13,15 @@ import {
   adoptSheet,
   unadoptSheet,
 } from "./style"
-import { attrNameFor, extractCssText, isPromiseLike, normalizeAttrKey, SVG_TAGS } from "./shared"
+import {
+  attrNameFor,
+  datasetObjectEntries,
+  extractCssText,
+  isPromiseLike,
+  normalizeAttrKey,
+  styleObjectEntries,
+  SVG_TAGS,
+} from "./shared"
 import { SCOPE_ANCHOR_PREFIX, STYLE_ANCHOR_TEXT } from "./markers"
 import { getSSRRuntime } from "./ssr-mode"
 import {
@@ -23,10 +33,10 @@ import {
 } from "./hydrate"
 
 export type Props = Record<string, unknown> & { children?: unknown }
-export type Component<P = Props> = (props: P) => Node
-export type AsyncComponent<P = Props> = (props?: P) => Promise<Node>
+export type Component<P = Props> = (props: P) => Renderable
+export type AsyncComponent<P = Props> = (props?: P) => Promise<Renderable>
 
-export type { JSX } from "./jsx-types"
+export type { JSX, Renderable } from "./jsx-types"
 
 // Sheets owned by scoped-style anchors, so a re-inserted anchor (Show/For
 // remount after cleanup) re-adopts its sheet instead of silently losing css.
@@ -111,9 +121,15 @@ function dispatchDelegated(event: Event): void {
         immediateStopped = true
         originalStopImmediate.call(event)
       })
+      // Delegated handlers run after the event reached the mount root, so
+      // `event.currentTarget` would otherwise be the root (or null) instead of
+      // the element that owns this handler. Shadow it for the handler call and
+      // restore afterwards (also when the handler throws).
+      const restoreCurrentTarget = patchCurrentTarget(event, node as Element)
       try {
         fn.call(node, event)
       } finally {
+        restoreCurrentTarget()
         if (patched) restoreStopImmediatePropagation(event)
       }
       // stopPropagation / stopImmediatePropagation end the walk, matching
@@ -144,6 +160,33 @@ function restoreStopImmediatePropagation(event: Event): void {
     delete (event as unknown as { stopImmediatePropagation?: () => void }).stopImmediatePropagation
   } catch {
     // Non-configurable event: leave it as-is.
+  }
+}
+
+/**
+ * Temporarily shadow `event.currentTarget` with the element that owns the
+ * delegated handler. Returns a restore callback; a non-configurable event (or
+ * one with an own `currentTarget` we cannot replace) leaves the original in
+ * place instead of throwing.
+ */
+function patchCurrentTarget(event: Event, currentTarget: Element): () => void {
+  const own = Object.getOwnPropertyDescriptor(event, "currentTarget")
+  try {
+    Object.defineProperty(event, "currentTarget", {
+      configurable: true,
+      enumerable: own?.enumerable ?? false,
+      get: () => currentTarget,
+    })
+  } catch {
+    return () => {}
+  }
+  return () => {
+    try {
+      if (own) Object.defineProperty(event, "currentTarget", own)
+      else delete (event as unknown as { currentTarget?: unknown }).currentTarget
+    } catch {
+      // Non-configurable event: leave it shadowed (best effort).
+    }
   }
 }
 
@@ -292,6 +335,7 @@ export function toNodes(value: unknown): Node[] {
   }
   const rebuildValue = takeRebuild(value)
   if (rebuildValue) return toNodes(rebuildValue())
+  assertRenderableValue(value)
   return [document.createTextNode(String(value))]
 }
 
@@ -622,6 +666,7 @@ function appendChild(parent: Node, child: unknown): void {
     appendChild(parent, rebuildChild())
     return
   }
+  assertRenderableValue(child)
   parent.appendChild(document.createTextNode(String(child)))
 }
 
@@ -635,7 +680,6 @@ const BOOLEAN_ATTRS = new Set([
   "async",
   "autofocus",
   "autoplay",
-  "checked",
   "controls",
   "default",
   "defer",
@@ -654,7 +698,6 @@ const BOOLEAN_ATTRS = new Set([
   "readonly",
   "required",
   "reversed",
-  "selected",
   "truespeed",
 ])
 
@@ -665,10 +708,34 @@ function applyStyle(el: StyledElement, value: unknown): void {
     el.setAttribute("style", value)
     return
   }
-  if (value && typeof value === "object") {
-    const src = value as Record<string, string>
-    const style = el.style
-    for (const prop of Object.keys(src)) style.setProperty(prop, src[prop] ?? "")
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    for (const [prop, cssValue] of styleObjectEntries(value as Record<string, unknown>)) {
+      el.style.setProperty(prop, cssValue)
+    }
+  }
+}
+
+function applyDataset(el: StyledElement, value: unknown): void {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    for (const [name, attrValue] of datasetObjectEntries(value as Record<string, unknown>)) {
+      el.setAttribute(name, attrValue)
+    }
+  }
+}
+
+/**
+ * `checked` / `selected` are IDL boolean properties. Assign the property (so
+ * form state / option selection actually changes) and keep the attribute in
+ * sync so `outerHTML` and SSR-equivalent markup agree with the live state.
+ */
+function applyBooleanIDL(el: StyledElement, key: "checked" | "selected", value: unknown): void {
+  const on = Boolean(value)
+  if (on) el.setAttribute(key, "")
+  else el.removeAttribute(key)
+  try {
+    if (key in el) (el as unknown as Record<string, unknown>)[key] = on
+  } catch {
+    // Readonly IDL on an unusual element: the attribute is already synced.
   }
 }
 
@@ -677,6 +744,14 @@ function applyProp(el: StyledElement, key: string, value: unknown): void {
   key = normalizeAttrKey(key)
   if (key === "style") {
     applyStyle(el, value)
+    return
+  }
+  if (key === "dataset") {
+    applyDataset(el, value)
+    return
+  }
+  if (key === "checked" || key === "selected") {
+    applyBooleanIDL(el, key, value)
     return
   }
 
@@ -697,8 +772,15 @@ function applyProp(el: StyledElement, key: string, value: unknown): void {
     // walk before target) without a second listener set per root.
     const capture = key.endsWith("Capture")
     const type = key.slice(2, capture ? -7 : undefined).toLowerCase()
-    if (!capture && DELEGATED_EVENTS[type]) setDelegatedHandler(el, type, value as EventListener)
-    else el.addEventListener(type, value as EventListener, capture)
+    if (!capture && DELEGATED_EVENTS[type]) {
+      setDelegatedHandler(el, type, value as EventListener)
+    } else {
+      const fn = value as EventListener
+      el.addEventListener(type, fn, capture)
+      // Direct (capture / non-bubbling) listeners are not tracked in the
+      // delegation WeakMap, so node cleanup must remove them explicitly.
+      trackCleanup(el, () => el.removeEventListener(type, fn, capture))
+    }
     return
   }
 
@@ -744,6 +826,11 @@ export function setRef(el: StyledElement, value: unknown): void {
   if (value && typeof value === "object" && "current" in value) {
     const refObj = value as { current: StyledElement | null }
     refObj.current = el
+    // Clear on node cleanup only if the ref still points at this element (a
+    // later ref assignment must not be wiped by an older node's cleanup).
+    trackCleanup(el, () => {
+      if (refObj.current === el) refObj.current = null
+    })
   }
 }
 
@@ -764,12 +851,29 @@ export function setProp(el: StyledElement, key: string, value: unknown): void {
   if (isSignal(value)) {
     const signal = value as WatchableSignal<unknown>
 
-    // State carried across updates so event listeners and style-object
+    // State carried across updates so event listeners and style/dataset
     // properties replace rather than accumulate. Without this, each signal
-    // change would addEventListener again (leak + double-fire) and leave
-    // stale CSS properties on the element.
+    // change would addEventListener again (leak + double-fire), leave stale CSS
+    // properties on the element, or keep removed data-* attributes around.
     let prevHandler: { type: string; fn: EventListener; capture: boolean } | null = null
+    let handlerCleanupTracked = false
     let prevStyleKeys: string[] | null = null
+    let prevDatasetKeys: string[] | null = null
+
+    const removeCurrentHandler = (): void => {
+      if (!prevHandler) return
+      el.removeEventListener(prevHandler.type, prevHandler.fn, prevHandler.capture)
+      prevHandler = null
+    }
+
+    // One cleanup per signal-bound handler prop: direct listeners are not in
+    // the delegation WeakMap, so node cleanup must remove whichever listener is
+    // installed at that time (replacements reuse the same cleanup).
+    const ensureHandlerCleanup = (): void => {
+      if (handlerCleanupTracked) return
+      handlerCleanupTracked = true
+      trackCleanup(el, removeCurrentHandler)
+    }
 
     const apply = (): void => {
       const v = signal.get()
@@ -777,13 +881,14 @@ export function setProp(el: StyledElement, key: string, value: unknown): void {
         if (typeof v === "string") {
           el.setAttribute("style", v)
           prevStyleKeys = null
-        } else if (v && typeof v === "object") {
-          const src = v as Record<string, string>
-          const newKeys = Object.keys(src)
+        } else if (v && typeof v === "object" && !Array.isArray(v)) {
+          const entries = styleObjectEntries(v as Record<string, unknown>)
+          const newKeys = entries.map(([name]) => name)
           if (prevStyleKeys) {
-            for (const k of prevStyleKeys) if (!(k in src)) el.style.removeProperty(k)
+            const newSet = new Set(newKeys)
+            for (const k of prevStyleKeys) if (!newSet.has(k)) el.style.removeProperty(k)
           }
-          for (const k of newKeys) el.style.setProperty(k, src[k] ?? "")
+          for (const [name, cssValue] of entries) el.style.setProperty(name, cssValue)
           prevStyleKeys = newKeys
         } else {
           el.removeAttribute("style")
@@ -791,35 +896,43 @@ export function setProp(el: StyledElement, key: string, value: unknown): void {
         }
         return
       }
+      if (key === "dataset") {
+        if (v && typeof v === "object" && !Array.isArray(v)) {
+          const entries = datasetObjectEntries(v as Record<string, unknown>)
+          const newKeys = entries.map(([name]) => name)
+          if (prevDatasetKeys) {
+            const newSet = new Set(newKeys)
+            for (const k of prevDatasetKeys) if (!newSet.has(k)) el.removeAttribute(k)
+          }
+          for (const [name, attrValue] of entries) el.setAttribute(name, attrValue)
+          prevDatasetKeys = newKeys
+        } else {
+          if (prevDatasetKeys) for (const k of prevDatasetKeys) el.removeAttribute(k)
+          prevDatasetKeys = null
+        }
+        return
+      }
       if (key.startsWith("on")) {
+        const capture = key.endsWith("Capture")
+        const type = key.slice(2, capture ? -7 : undefined).toLowerCase()
         if (typeof v !== "function") {
           // Clearing a handler: remove both delegated and direct registrations
           // so the old listener does not stay active after `set(null)`.
-          const capture = key.endsWith("Capture")
-          const type = key.slice(2, capture ? -7 : undefined).toLowerCase()
           if (!capture && DELEGATED_EVENTS[type]) deleteDelegatedHandler(el, type)
-          if (prevHandler) {
-            el.removeEventListener(prevHandler.type, prevHandler.fn, prevHandler.capture)
-            prevHandler = null
-          }
+          removeCurrentHandler()
           return
         }
-        const capture = key.endsWith("Capture")
-        const type = key.slice(2, capture ? -7 : undefined).toLowerCase()
         if (!capture && DELEGATED_EVENTS[type]) {
-          if (prevHandler) {
-            el.removeEventListener(prevHandler.type, prevHandler.fn, prevHandler.capture)
-            prevHandler = null
-          }
+          removeCurrentHandler()
           // Delegated handlers replace by WeakMap entry — no listener churn.
           setDelegatedHandler(el, type, v as EventListener)
           return
         }
-        if (prevHandler)
-          el.removeEventListener(prevHandler.type, prevHandler.fn, prevHandler.capture)
+        removeCurrentHandler()
         const fn = v as EventListener
         prevHandler = { type, fn, capture }
         el.addEventListener(type, fn, capture)
+        ensureHandlerCleanup()
         return
       }
       applyProp(el, key, v)
@@ -874,9 +987,14 @@ export function jsx(
 
   const el = SVG_TAGS.has(tag) ? document.createElementNS(SVG_NS, tag) : document.createElement(tag)
   for (const key of Object.keys(p)) {
+    // `ref` runs after the children are appended (below) so it observes the
+    // completed subtree; still synchronous during construction, before the
+    // element is connected. Post-connect work belongs in `onMount`.
+    if (key === "ref") continue
     setProp(el, key, p[key])
   }
   appendChild(el, p.children)
+  if ("ref" in p) setRef(el, p.ref)
   return el
 }
 

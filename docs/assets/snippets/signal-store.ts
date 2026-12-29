@@ -33,4 +33,9 @@ class Clock {
 const store2 = createStore({ clock: ref(new Clock()) })
 console.log(store2.clock.get() instanceof Clock) // true —— 原引用
 
-// 在 JSX 中通过 .signal 桥接：<div>{store.name.signal}</div> 自动订阅
+// store 节点本身是响应式节点，可直接放进 JSX / Show / For / props：
+// <div>{store.name}</div> 自动订阅，无需 .signal；.signal 与 .get() 仍然可用
+// （<div>{store.name.signal}</div> 同样有效）。
+//
+// 注意：createStore 会对初始输入做深克隆（普通容器），不会冻结调用方传入的对象；
+// ref() 包裹的节点是终结点，不参与信号追踪，内部字段变化不会触发更新。

@@ -103,6 +103,12 @@ render(
           </tbody>
         </table>
         <CodeBlock src="./assets/snippets/signal-basic.ts" lang="ts" />
+        <p class="note">
+          <code>@kikojs/signal</code> 与 <code>@kikojs/dom</code> 的 <code>createSignal</code>{" "}
+          行为一致：都返回标准 <code>Signal.State</code>，同时参与 SSR 信号捕获/恢复与 HMR
+          状态复用。在 <code>@kikojs/signal</code> 里创建的状态同样会被 SSR 序列化、水合恢复； 没有
+          SSR/HMR 运行时钩子时就是普通 <code>State</code>。
+        </p>
 
         <h3 id="issignal">isSignal</h3>
         <table>
@@ -115,12 +121,20 @@ render(
           <tbody>
             <tr>
               <td>
-                <code>isSignal(value): value is Signal.State | Signal.Computed</code>
+                <code>isSignal(value): value is Signal.State | Signal.Computed | 响应式节点</code>
               </td>
-              <td>类型守卫，判断值是否为 signal（State 或 Computed）。</td>
+              <td>
+                类型守卫，判断值是否为 signal（State 或 Computed），也识别 kiko 的响应式节点。
+              </td>
             </tr>
           </tbody>
         </table>
+        <p class="note">
+          除标准信号外，store 节点、<code>For</code> 的 <code>item</code> / <code>index</code>{" "}
+          访问器与路由快照都带 kiko 响应式节点标记，<code>isSignal</code> 对它们返回{" "}
+          <code>true</code>；集合类对象（<code>Map</code> / <code>Set</code> / <code>Headers</code>{" "}
+          / <code>URLSearchParams</code> 等）不会被误判为信号。
+        </p>
       </section>
 
       <section id="derive" class="api-section">
@@ -176,14 +190,16 @@ render(
                 <code>watchValue(value | signal, cb): Watcher | null</code>
               </td>
               <td>
-                监听变化并自动追踪；对普通值立即回调一次并返回 <code>null</code>。
+                监听变化并自动追踪；对普通值立即回调一次并返回 <code>null</code>。响应式节点会
+                被归一化为可监听信号。
               </td>
             </tr>
           </tbody>
         </table>
         <p class="note">
           <code>watchValue</code> 对 signal 只在<strong>变化后</strong>回调（不立即执行）；返回值
-          是标准 <code>Signal.subtle.Watcher</code>，由调用方负责 <code>unwatch</code> 管理。
+          是标准 <code>Signal.subtle.Watcher</code>，由调用方负责 <code>unwatch</code> 管理。 store
+          节点、<code>For</code> 访问器与路由快照同样可以作为监听源。
         </p>
         <CodeBlock src="./assets/snippets/signal-watch.ts" lang="ts" />
       </section>
@@ -215,6 +231,11 @@ render(
         <ul style={ulStyle}>
           <li>
             <strong>批处理：</strong>多次 signal 写入合并为一次微任务刷新。
+          </li>
+          <li>
+            <strong>SSR 跳过：</strong>SSR 渲染窗口内 <code>effect</code> 不执行（返回 no-op
+            disposer）；需要服务端数据时请在渲染前显式 <code>load()</code> 并等待结果，或使用路由
+            loader。
           </li>
           <li>
             <strong>错误隔离：</strong>单个 effect 抛出异常不影响其他 effect 或后续重跑。
@@ -250,7 +271,9 @@ render(
           <code>onCleanup</code> 的归属顺序：effect 内 → 当前 effect 作用域；否则若处在渲染层建立的
           组件 owner 内（组件体）→ 随组件卸载 / 节点回收（For 条目移除、Show 函数 children 换出、
           路由切换）释放；两者都不在则 no-op。Show 静态 children 在换出期间保留绑定、换回复用。
-          <code>computed</code> 求值期间会抑制 owner 登记，避免清理泄漏到外层。
+          <code>computed</code> 求值期间会抑制 owner 登记，避免清理泄漏到外层。在异步回调（
+          <code>await</code> 之后、事件处理器）里创建的 <code>effect</code> /{" "}
+          <code>createResource</code> 不在组件 owner 内，需要自行调用返回的 <code>dispose()</code>。
         </p>
         <CodeBlock src="./assets/snippets/signal-cleanup.ts" lang="ts" />
 
@@ -267,7 +290,10 @@ render(
               <td>
                 <code>batch&lt;T&gt;(fn: () =&gt; T): T</code>
               </td>
-              <td>合并 fn 内所有 signal 写入，统一在结束时刷新一次。</td>
+              <td>
+                合并 fn 内所有 signal 写入，统一刷新一次。刷新仍在微任务中： <code>batch()</code>{" "}
+                返回时 effect 尚未同步执行。
+              </td>
             </tr>
           </tbody>
         </table>
@@ -324,9 +350,11 @@ render(
       <section id="state" class="api-section">
         <h2>状态管理 — createStore</h2>
         <p>
-          创建细粒度响应式对象存储。基于浅克隆（shallow-copy-on-read），每层都是代理节点 （proxy
-          node），通过 <code>a.b.c.get()</code> 链式访问深层属性；底层信号经
-          <code>node.signal</code> 暴露。
+          创建细粒度响应式对象存储。基于浅克隆（shallow-copy-on-read），每层都是代理节点（proxy
+          node），通过 <code>a.b.c.get()</code> 链式访问深层属性。store 节点本身是响应式节点 （
+          <code>isSignal</code> 识别），可直接用于 JSX / <code>Show</code> / <code>For</code> /
+          props，例如 <code>{"<div>{store.name}</div>"}</code>；底层信号仍经{" "}
+          <code>node.signal</code> 暴露，<code>.get()</code> 也保留。
         </p>
         <table>
           <thead>
@@ -342,7 +370,8 @@ render(
               </td>
               <td>
                 返回嵌套响应式代理，每个节点暴露底层
-                <code>Signal.State</code>（<code>node.signal</code>）。
+                <code>Signal.State</code>（<code>node.signal</code>），节点本身也可直接作为
+                响应式源。
               </td>
             </tr>
             <tr>
@@ -351,8 +380,9 @@ render(
               </td>
               <td>
                 <code>ref()</code>
-                包裹的值是<strong>终结点</strong>：不会被代理（保持原引用恒等），
-                适合类实例、自引用结构等；写入时用 <code>.set(ref(next))</code>。
+                包裹的值是<strong>终结点</strong>：不会被代理（保持原引用恒等），也不参与信号
+                追踪（内部字段变化不会触发更新），适合类实例、自引用结构等；写入时用{" "}
+                <code>.set(ref(next))</code>。
               </td>
             </tr>
           </tbody>
@@ -361,12 +391,14 @@ render(
         <ul style={ulStyle}>
           <li>
             <strong>链式访问：</strong>
-            <code>store.a.b.c.get()</code> 直接访问深层属性，无需中间 <code>.get()</code>。
+            <code>store.a.b.c.get()</code> 直接访问深层属性，无需中间 <code>.get()</code>；
+            <code>{"{store.a.b.c}"}</code> 也可直接绑定。
           </li>
           <li>
-            <strong>底层信号：</strong>每个节点暴露
-            <code>node.signal</code>（<code>Signal.State</code>），可直接交给 JSX 或
-            <code>computed</code>。
+            <strong>直接绑定：</strong>store 节点可直接交给 JSX / <code>Show</code> /{" "}
+            <code>For</code> / props，也可放进 <code>computed</code>；<code>node.signal</code>{" "}
+            仍暴露底层 <code>Signal.State</code>，<code>.get()</code> / <code>.set()</code>{" "}
+            照常可用。
           </li>
           <li>
             <strong>细粒度订阅：</strong>只订阅被访问的属性，修改 <code>store.age</code> 不触发
@@ -384,13 +416,19 @@ render(
           <li>
             <strong>旧引用保持有效：</strong>读取始终经过实时根节点，父级替换后旧引用读到新值。
           </li>
+          <li>
+            <strong>初始输入克隆：</strong>
+            <code>createStore()</code> 会对普通容器做深克隆，快照冻结不会冻结调用方传入的对象；
+            <code>ref()</code> 包裹的值保持原引用。
+          </li>
         </ul>
         <p class="note">
-          store 的快照是深冻结的（缓存复用，重复读取同一版本直接命中）。数组按索引或{" "}
-          <code>store.items.length.set(n)</code> 写入会联动 <code>length</code>{" "}
-          与受影响的索引信号；非索引 key 与 <code>push()</code> 等原生 mutator 会明确抛错。在{" "}
-          <code>computed</code> 内写 store 会被拒绝（冷热路径一致），
-          不会留下半提交状态。旧代理在其路径被裁剪失效后会拒绝读写。
+          快照本身仍是深冻结的（缓存复用，重复读取同一版本直接命中），但初始输入已克隆，因此
+          不会冻结调用方对象。数组按索引或 <code>store.items.length.set(n)</code> 写入会联动{" "}
+          <code>length</code> 与受影响的索引信号；非索引 key 与 <code>push()</code> 等原生 mutator
+          会明确抛错。在 <code>computed</code> 内写 store 会被拒绝（冷热路径一致），
+          不会留下半提交状态。旧代理在其路径被裁剪失效后会拒绝读写。<code>ref()</code>{" "}
+          节点是终结点，不参与信号追踪。
         </p>
         <CodeBlock src="./assets/snippets/signal-store.ts" lang="ts" />
       </section>
@@ -441,6 +479,25 @@ render(
               </td>
               <td>手动重拉；停止监听与在途请求（effect 或组件内创建时自动清理）。</td>
             </tr>
+            <tr>
+              <td>
+                <code>options.manual</code>
+              </td>
+              <td>
+                手动模式：只关闭自动监听/自动拉取，改由 <code>load()</code> / <code>refetch()</code>{" "}
+                显式驱动。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>options.autoDispose</code>
+              </td>
+              <td>
+                默认 <code>true</code>：在 effect 或组件内创建时随 owner 自动释放（包括{" "}
+                <code>manual</code> 模式）。设为 <code>false</code> 时需自行 <code>dispose()</code>
+                。
+              </td>
+            </tr>
           </tbody>
         </table>
         <p class="note">
@@ -451,6 +508,12 @@ render(
           </code>{" "}
           即可取消网络请求。<code>source</code> getter 里读取的信号会被追踪，fetcher
           内部的信号读取不会成为重新拉取的依赖。
+        </p>
+        <p class="note">
+          <code>manual</code> 只关闭自动拉取，不改变 owner
+          归属；需要完全手动管理生命周期时请显式传入 <code>autoDispose: false</code>。SSR
+          渲染窗口内自动拉取同样被跳过（effect 不执行）， 需要服务端数据时请在渲染前显式{" "}
+          <code>load()</code> 并等待结果，或使用路由 loader。
         </p>
         <CodeBlock src="./assets/snippets/signal-resource.ts" lang="ts" />
       </section>

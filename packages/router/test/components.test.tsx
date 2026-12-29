@@ -330,26 +330,36 @@ describe("Router components", () => {
 
   it("Link does not intercept modified clicks", async () => {
     const router = createRouter({ mode: "path", routes: createRoutes() })
-    const link = withFrame({ router, depth: 0 }, () =>
-      Link({ to: "/about", children: "go" }),
-    ) as HTMLAnchorElement
-    const before = router.location.get().path
-    link.dispatchEvent(new MouseEvent("click", { ctrlKey: true, bubbles: true, cancelable: true }))
-    await flushMicrotasks()
-    expect(router.location.get().path).toBe(before)
-    link.dispatchEvent(new MouseEvent("click", { metaKey: true, bubbles: true, cancelable: true }))
-    await flushMicrotasks()
-    expect(router.location.get().path).toBe(before)
-    link.dispatchEvent(new MouseEvent("click", { shiftKey: true, bubbles: true, cancelable: true }))
-    await flushMicrotasks()
-    expect(router.location.get().path).toBe(before)
-    // Middle/right button clicks belong to the browser (open in new tab/menu).
-    const right = new MouseEvent("click", { button: 2, bubbles: true, cancelable: true })
-    link.dispatchEvent(right)
-    await flushMicrotasks()
-    expect(right.defaultPrevented).toBe(false)
-    expect(router.location.get().path).toBe(before)
+    const container = document.createElement("div")
+    document.body.appendChild(container)
+    let userCalls = 0
+    const dispose = render(
+      <Router router={router}>
+        <Link
+          to="/about"
+          onClick={() => {
+            userCalls++
+          }}
+        >
+          go
+        </Link>
+      </Router>,
+      container,
+    )
+    const link = container.querySelector("a")!
+    for (const init of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { button: 2 }]) {
+      const event = new window.MouseEvent("click", { ...init, bubbles: true, cancelable: true })
+      link.dispatchEvent(event)
+      await flushMicrotasks()
+      expect(event.defaultPrevented).toBe(false)
+      expect(router.location.get().path).toBe("/")
+    }
+    // The Link handler (and user onClick first) ran for every dispatch; the
+    // modifier/button guard — not a missing handler — is what skipped navigation.
+    expect(userCalls).toBe(4)
+    dispose()
     router.dispose()
+    container.remove()
   })
 
   it("Link respects a user onClick that prevents default (no router navigation)", async () => {
@@ -506,72 +516,213 @@ describe("Router components", () => {
     container.remove()
   })
 
+  // The click handler is delegated to the mount root, so these must be mounted
+  // under a real render root: a detached anchor never reaches the handler (the
+  // old detached-anchor tests passed vacuously). They also cover the
+  // `currentTarget` contract: the dispatcher shadows it to the handler-owning
+  // anchor, and Link additionally resolves the anchor from the event target.
   it("Link target=_blank click is not intercepted", async () => {
     const router = createRouter({ mode: "path", routes: createRoutes() })
-    const link = withFrame({ router, depth: 0 }, () =>
-      Link({ to: "/about", target: "_blank", children: "go" }),
-    ) as HTMLAnchorElement
-    const before = router.location.get().path
-    link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
+    const container = document.createElement("div")
+    document.body.appendChild(container)
+    let userCalls = 0
+    const dispose = render(
+      <Router router={router}>
+        <Link
+          to="/about"
+          target="_blank"
+          onClick={() => {
+            userCalls++
+          }}
+        >
+          go
+        </Link>
+      </Router>,
+      container,
+    )
+    const event = new window.MouseEvent("click", { bubbles: true, cancelable: true })
+    container.querySelector("a")!.dispatchEvent(event)
     await flushMicrotasks()
-    expect(router.location.get().path).toBe(before)
+    expect(event.defaultPrevented).toBe(false)
+    expect(userCalls).toBe(1)
+    expect(router.location.get().path).toBe("/")
+    dispose()
     router.dispose()
+    container.remove()
   })
 
   it("Link to an absolute URL is not intercepted", async () => {
     const router = createRouter({ mode: "path", routes: createRoutes() })
-    const link = withFrame({ router, depth: 0 }, () =>
-      Link({ to: "https://example.com/x", children: "ext" }),
-    ) as HTMLAnchorElement
+    const container = document.createElement("div")
+    document.body.appendChild(container)
+    let userCalls = 0
+    const dispose = render(
+      <Router router={router}>
+        <Link
+          to="https://example.com/x"
+          onClick={() => {
+            userCalls++
+          }}
+        >
+          ext
+        </Link>
+      </Router>,
+      container,
+    )
+    const link = container.querySelector("a")!
     expect(link.getAttribute("href")).toBe("https://example.com/x")
-    const before = router.location.get().path
-    const event = new MouseEvent("click", { bubbles: true, cancelable: true })
+    const event = new window.MouseEvent("click", { bubbles: true, cancelable: true })
     link.dispatchEvent(event)
     await flushMicrotasks()
     expect(event.defaultPrevented).toBe(false)
-    expect(router.location.get().path).toBe(before)
+    expect(userCalls).toBe(1)
+    expect(router.location.get().path).toBe("/")
+    dispose()
     router.dispose()
+    container.remove()
   })
 
   it("Link to a protocol-relative URL is not intercepted", async () => {
     const router = createRouter({ mode: "path", routes: createRoutes() })
-    const link = withFrame({ router, depth: 0 }, () =>
-      Link({ to: "//cdn.example.com/x", children: "cdn" }),
-    ) as HTMLAnchorElement
+    const container = document.createElement("div")
+    document.body.appendChild(container)
+    let userCalls = 0
+    const dispose = render(
+      <Router router={router}>
+        <Link
+          to="//cdn.example.com/x"
+          onClick={() => {
+            userCalls++
+          }}
+        >
+          cdn
+        </Link>
+      </Router>,
+      container,
+    )
+    const link = container.querySelector("a")!
     expect(link.getAttribute("href")).toBe("//cdn.example.com/x")
-    const event = new MouseEvent("click", { bubbles: true, cancelable: true })
+    const event = new window.MouseEvent("click", { bubbles: true, cancelable: true })
     link.dispatchEvent(event)
     await flushMicrotasks()
     expect(event.defaultPrevented).toBe(false)
+    expect(userCalls).toBe(1)
+    expect(router.location.get().path).toBe("/")
+    dispose()
     router.dispose()
+    container.remove()
   })
 
   it("Link with download is not intercepted", async () => {
     const router = createRouter({ mode: "path", routes: createRoutes() })
-    const link = withFrame({ router, depth: 0 }, () =>
-      Link({ to: "/about", download: "report.html", children: "dl" }),
-    ) as HTMLAnchorElement
-    const before = router.location.get().path
-    const event = new MouseEvent("click", { bubbles: true, cancelable: true })
-    link.dispatchEvent(event)
+    const container = document.createElement("div")
+    document.body.appendChild(container)
+    let userCalls = 0
+    const dispose = render(
+      <Router router={router}>
+        <Link
+          to="/about"
+          download="report.html"
+          onClick={() => {
+            userCalls++
+          }}
+        >
+          dl
+        </Link>
+      </Router>,
+      container,
+    )
+    const event = new window.MouseEvent("click", { bubbles: true, cancelable: true })
+    container.querySelector("a")!.dispatchEvent(event)
     await flushMicrotasks()
     expect(event.defaultPrevented).toBe(false)
-    expect(router.location.get().path).toBe(before)
+    expect(userCalls).toBe(1)
+    expect(router.location.get().path).toBe("/")
+    dispose()
     router.dispose()
+    container.remove()
   })
 
   it("Link with rel=external is not intercepted", async () => {
     const router = createRouter({ mode: "path", routes: createRoutes() })
-    const link = withFrame({ router, depth: 0 }, () =>
-      Link({ to: "/about", rel: "external", children: "ext" }),
-    ) as HTMLAnchorElement
-    const before = router.location.get().path
-    const event = new MouseEvent("click", { bubbles: true, cancelable: true })
-    link.dispatchEvent(event)
+    const container = document.createElement("div")
+    document.body.appendChild(container)
+    let userCalls = 0
+    const dispose = render(
+      <Router router={router}>
+        <Link
+          to="/about"
+          rel="external noopener"
+          onClick={() => {
+            userCalls++
+          }}
+        >
+          ext
+        </Link>
+      </Router>,
+      container,
+    )
+    const event = new window.MouseEvent("click", { bubbles: true, cancelable: true })
+    container.querySelector("a")!.dispatchEvent(event)
     await flushMicrotasks()
     expect(event.defaultPrevented).toBe(false)
-    expect(router.location.get().path).toBe(before)
+    expect(userCalls).toBe(1)
+    expect(router.location.get().path).toBe("/")
+    dispose()
     router.dispose()
+    container.remove()
+  })
+
+  it("Link target=_blank passes through when clicking nested markup", async () => {
+    const router = createRouter({ mode: "path", routes: createRoutes() })
+    const container = document.createElement("div")
+    document.body.appendChild(container)
+    let userCalls = 0
+    const dispose = render(
+      <Router router={router}>
+        <Link
+          to="/about"
+          target="_blank"
+          onClick={() => {
+            userCalls++
+          }}
+        >
+          <span>go</span>
+        </Link>
+      </Router>,
+      container,
+    )
+    const event = new window.MouseEvent("click", { bubbles: true, cancelable: true })
+    container.querySelector("span")!.dispatchEvent(event)
+    await flushMicrotasks()
+    expect(event.defaultPrevented).toBe(false)
+    expect(userCalls).toBe(1)
+    expect(router.location.get().path).toBe("/")
+    dispose()
+    router.dispose()
+    container.remove()
+  })
+
+  it("Link navigates when clicking nested markup", async () => {
+    const router = createRouter({ mode: "path", routes: createRoutes() })
+    const container = document.createElement("div")
+    document.body.appendChild(container)
+    const dispose = render(
+      <Router router={router}>
+        <Link to="/about">
+          <span>go</span>
+        </Link>
+      </Router>,
+      container,
+    )
+    const event = new window.MouseEvent("click", { bubbles: true, cancelable: true })
+    container.querySelector("span")!.dispatchEvent(event)
+    await flushMicrotasks()
+    expect(event.defaultPrevented).toBe(true)
+    expect(router.location.get().path).toBe("/about")
+    dispose()
+    router.dispose()
+    container.remove()
   })
 
   it("Link with target=_self still intercepts the click", async () => {

@@ -1,8 +1,10 @@
 /** @jsxImportSource @kikojs/dom */
 import "./setup"
 import { describe, it, expect } from "bun:test"
-import { jsx, render, Show, For, ErrorBoundary } from "../src"
+import { jsx, render, Show, For, ErrorBoundary, onMount } from "../src"
 import { createSignal, createResource, effect, onCleanup } from "@kikojs/signal"
+import { setSSRRuntime } from "../src/ssr-mode"
+import { renderToFragment, ssrRuntime } from "../src/ssr"
 import { captureConsoleError } from "./console-capture"
 
 function flush(): Promise<void> {
@@ -366,6 +368,178 @@ describe("component lifecycle — ownership edge cases", () => {
       count.set(2)
       await flush()
       expect(runs).toBe(3)
+      dispose()
+    } finally {
+      globalThis.reportError = prev
+    }
+  })
+})
+
+describe("onMount", () => {
+  it("runs after render insertion with the subtree connected and children present", async () => {
+    const container = document.createElement("div")
+    document.body.appendChild(container)
+    const observed: {
+      value: { connected: boolean; childCount: number; text: string | null } | null
+    } = { value: null }
+    const App = (): Node => {
+      onMount(() => {
+        const el = container.querySelector("div")!
+        observed.value = {
+          connected: el.isConnected,
+          childCount: el.querySelectorAll("span").length,
+          text: el.textContent,
+        }
+      })
+      return jsx("div", {
+        children: [jsx("span", { children: "a" }), jsx("span", { children: "b" })],
+      }) as Node
+    }
+    const dispose = render(jsx(App, null), container)
+    // Deferred to a microtask: not run synchronously during render.
+    expect(observed.value).toBeNull()
+    await Promise.resolve()
+    expect(observed.value).toEqual({ connected: true, childCount: 2, text: "ab" })
+    dispose()
+    container.remove()
+  })
+
+  it("runs the returned cleanup when the owner is disposed", async () => {
+    let mounted = 0
+    let cleaned = 0
+    const App = (): Node => {
+      onMount(() => {
+        mounted++
+        return () => {
+          cleaned++
+        }
+      })
+      return jsx("div", { children: "x" }) as Node
+    }
+    const container = document.createElement("div")
+    const dispose = render(jsx(App, null), container)
+    await Promise.resolve()
+    expect(mounted).toBe(1)
+    expect(cleaned).toBe(0)
+    dispose()
+    expect(cleaned).toBe(1)
+  })
+
+  it("re-enters the owner so effects created inside onMount are disposed with it", async () => {
+    const count = createSignal(0)
+    let runs = 0
+    const App = (): Node => {
+      onMount(() => {
+        effect(() => {
+          count.get()
+          runs++
+        })
+      })
+      return jsx("div", { children: "x" }) as Node
+    }
+    const container = document.createElement("div")
+    const dispose = render(jsx(App, null), container)
+    await flush()
+    expect(runs).toBe(1)
+    dispose()
+    count.set(1)
+    await flush()
+    expect(runs).toBe(1)
+    container.remove()
+  })
+
+  it("skips the callback when the owner is disposed before the microtask", async () => {
+    let ran = 0
+    const App = (): Node => {
+      onMount(() => {
+        ran++
+      })
+      return jsx("div", { children: "x" }) as Node
+    }
+    const container = document.createElement("div")
+    const dispose = render(jsx(App, null), container)
+    dispose()
+    await flush()
+    expect(ran).toBe(0)
+  })
+
+  it("runs the returned cleanup when a Show branch is swapped out", async () => {
+    let mounted = 0
+    let cleaned = 0
+    const on = createSignal(true)
+    const Branch = (): Node => {
+      onMount(() => {
+        mounted++
+        return () => {
+          cleaned++
+        }
+      })
+      return jsx("span", { children: "on" }) as Node
+    }
+    const container = document.createElement("div")
+    const dispose = render(
+      Show({ when: on, fallback: "off", children: () => jsx(Branch, null) }),
+      container,
+    )
+    await flush()
+    expect(mounted).toBe(1)
+    on.set(false)
+    await flush()
+    expect(container.textContent).toBe("off")
+    expect(cleaned).toBe(1)
+    dispose()
+  })
+
+  it("is a no-op under SSR", async () => {
+    let ran = 0
+    const App = (): Node => {
+      onMount(() => {
+        ran++
+      })
+      return jsx("div", { children: "ssr" }) as Node
+    }
+    setSSRRuntime(ssrRuntime)
+    try {
+      const html = await renderToFragment(() => jsx(App, null))
+      expect(html).toBe("<div>ssr</div>")
+      await flush()
+      expect(ran).toBe(0)
+    } finally {
+      setSSRRuntime(null)
+    }
+  })
+
+  it("still runs without an owner context, but the returned cleanup cannot be registered", async () => {
+    let ran = 0
+    let cleaned = 0
+    onMount(() => {
+      ran++
+      return () => {
+        cleaned++
+      }
+    })
+    await flush()
+    expect(ran).toBe(1)
+    expect(cleaned).toBe(0)
+  })
+
+  it("reports errors thrown by the callback and keeps the app usable", async () => {
+    const errors: unknown[] = []
+    const prev = globalThis.reportError
+    globalThis.reportError = (e: unknown) => errors.push(e)
+    try {
+      const App = (): Node => {
+        onMount(() => {
+          throw new Error("mount boom")
+        })
+        return jsx("div", { children: "app" }) as Node
+      }
+      const container = document.createElement("div")
+      const dispose = render(jsx(App, null), container)
+      await flush()
+      expect(errors.length).toBe(1)
+      expect((errors[0] as Error).message).toBe("mount boom")
+      expect(container.textContent).toBe("app")
       dispose()
     } finally {
       globalThis.reportError = prev

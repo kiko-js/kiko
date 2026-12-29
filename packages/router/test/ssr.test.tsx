@@ -5,7 +5,7 @@ import { createRouter } from "../src/router"
 import { createMemoryHistory } from "../src/history"
 import { useLoaderData, useRouter } from "../src/hooks"
 import { withSSRRouter } from "../src/server"
-import { setSSRRuntime } from "@kikojs/dom"
+import { setSSRRuntime, type Renderable } from "@kikojs/dom"
 import { renderToFragment, ssrRuntime } from "../../dom/src/ssr"
 
 // 服务端渲染分支：router 组件通过 @kikojs/dom 的 getSSRRuntime 判断 SSR 模式，
@@ -20,7 +20,7 @@ afterAll(() => {
   setSSRRuntime(null)
 })
 
-const Home = (): Node => <h1>Home</h1>
+const Home = (): Renderable => <h1>Home</h1>
 
 describe("router SSR", () => {
   it("Router renders its children without touching the DOM", async () => {
@@ -56,7 +56,7 @@ describe("router SSR", () => {
   })
 
   it("nested layouts resolve depth via the SSR frame stack", async () => {
-    const Layout = (): Node => (
+    const Layout = (): Renderable => (
       <main>
         <Outlet />
       </main>
@@ -101,7 +101,7 @@ describe("router SSR", () => {
 
   it("withSSRRouter resolves Outlet and hooks without a preset router", async () => {
     let seenMode = ""
-    const Users = (): Node => {
+    const Users = (): Renderable => {
       seenMode = useRouter().mode
       return <p>users</p>
     }
@@ -135,7 +135,7 @@ describe("router SSR", () => {
     // 请求 A 的组件在渲染中途挂起，等请求 B 完整渲染完再恢复——
     // 恢复后仍必须解析到 A 的 router（base /a），不能读到 B 或 null。
     const { promise: gate, resolve: release } = Promise.withResolvers<void>()
-    const Nav = async (): Promise<Node> => {
+    const Nav = async (): Promise<Renderable> => {
       await gate
       return <Link to="/about">About</Link>
     }
@@ -149,11 +149,11 @@ describe("router SSR", () => {
 
   it("Router propagates its router to direct children (Outlet/Link/hooks)", async () => {
     let seenPath = ""
-    const Users = (): Node => {
+    const Users = (): Renderable => {
       seenPath = useRouter().location.get().path
       return <p>users</p>
     }
-    const Layout = (): Node => (
+    const Layout = (): Renderable => (
       <main>
         <Outlet />
       </main>
@@ -180,7 +180,7 @@ describe("router SSR", () => {
   })
 
   it("Router propagates its router to nested layout children", async () => {
-    const Layout = (): Node => (
+    const Layout = (): Renderable => (
       <main>
         <Link to="/users">Users</Link>
         <Outlet />
@@ -205,7 +205,7 @@ describe("router SSR", () => {
     // execute the route component with a stale/undefined data snapshot.
     const { promise, resolve } = Promise.withResolvers<string>()
     let runs = 0
-    const User = (): Node => {
+    const User = (): Renderable => {
       runs++
       const data = useLoaderData<string>()
       return <p>{data() ?? "loading"}</p>

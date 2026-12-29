@@ -1,10 +1,17 @@
 /**
  * For 的条目模型与重排引擎——flow.ts(客户端)与 hydrate.ts(水合更新)共用。
  *
- * 同一份条目模型(keyed:per-key state/accessor/idx;默认:条目身份 Map)与
- * 同一份最小移动重排,保证客户端渲染和水合后的更新走完全一致的协调路径,
- * 消除两处手写逻辑的漂移。水合的「初次采纳」(逐游标消费现有节点)是
- * hydrate 特有的,保留在 hydrate.ts,不在此模块。
+ * 同一份条目模型(keyed:per-key state/accessor/idx;默认:身份条目)与同一份
+ * 最小移动重排,保证客户端渲染和水合后的更新走完全一致的协调路径,消除
+ * 两处手写逻辑的漂移。水合的「初次采纳」(逐游标消费现有节点)是 hydrate
+ * 特有的,保留在 hydrate.ts,不在此模块。
+ *
+ * children 收到的 `item` / `index` 都是带 brand 的 `ReactiveAccessor`
+ * (`createReactiveAccessor`):
+ * - keyed:item 包装 per-key 的 computed,index 包装 per-key 的 State;
+ * - 默认(身份):item 是原始值,index 是 per-entry 的 State(重排时更新)。
+ * 既支持旧的调用写法 `item()` / `index()`,也能直接绑定 `{item}` / `{index}`
+ * (isSignal 识别 brand,watchSignals 归一化为 .signal)。
  */
 import { Signal } from "signal-polyfill"
 import { runWithOwner } from "./owner"
@@ -16,6 +23,8 @@ import {
   trackSnapshot,
   untrackSnapshot,
 } from "./jsx-runtime"
+import { assertUniqueForKeys, createReactiveAccessor } from "./reactive"
+import type { ReactiveAccessor } from "./reactive"
 import { defaultForKey } from "./shared"
 
 /** keyed 条目:children 通过 accessor 读取,state 是 per-key 的真值源 */
@@ -23,16 +32,34 @@ export interface ForKeyEntry<T> {
   nodes: Node[]
   state: Signal.State<T>
   accessor: Signal.Computed<T>
+  /** item 响应式 accessor:可调用(`item()`)、`.get()` 或直接绑定 `{item}`。 */
+  item: ReactiveAccessor<T>
   idx: Signal.State<number>
+  /** index 响应式 accessor:重排时通过 idx State 更新。 */
+  index: ReactiveAccessor<number>
   /** 条目 children 求值建立的 owner 释放（条目移除时执行）。 */
+  dispose?: () => void
+}
+
+/**
+ * 默认(身份)条目:item 以值形态传给 children,index 仍是响应式 accessor,
+ * 重排更新 idx 而不重建节点。
+ */
+export interface ForIdentityEntry {
+  nodes: Node[]
+  idx: Signal.State<number>
+  indexAccessor: ReactiveAccessor<number>
   dispose?: () => void
 }
 
 export interface ForCoreOptions<T> {
   /** 分支锚点:重排以 marker 为插入基准 */
   marker: Node
-  /** children 渲染函数(keyed 传 accessor、默认传值,签名在此保持宽松) */
-  children: (item: T | (() => T), index: () => number) => unknown
+  /**
+   * children 渲染函数:keyed 传 `ReactiveAccessor<T>` item,默认(身份)传值
+   * item;两者都传 `ReactiveAccessor<number>` index(签名在此保持宽松)。
+   */
+  children: (item: T | ReactiveAccessor<T>, index: ReactiveAccessor<number>) => unknown
   /**
    * 节点物化钩子:客户端 toNodes;水合传 hydrateValue(逐游标消费现有节点)。
    * adopt* 方法走它,更新方法始终走 toNodes(存活节点复用,只物化新条目)。
@@ -45,8 +72,8 @@ export interface ForCore<T> {
   current: Node[]
   /** keyed 条目表(key → entry) */
   entries: Map<unknown, ForKeyEntry<T>>
-  /** 默认身份条目表(key → 节点数组;水合采纳阶段直接写入) */
-  plain: Map<unknown, Node[]>
+  /** 默认身份条目表(key → entry) */
+  identityEntries: Map<unknown, ForIdentityEntry>
   /** keyed 更新:存活 key 更新 state/idx 并复用节点,dropped 拆除 */
   keyed(list: readonly T[], getKey: (item: T, index: number) => unknown): void
   /** 默认身份 keying:key = 条目本身(SameValueZero),重复条目回退整表重建 */
@@ -65,7 +92,32 @@ export interface ForCore<T> {
 function createKeyedEntry<T>(item: T, index: number): ForKeyEntry<T> {
   const state = new Signal.State<T>(item)
   const accessor = new Signal.Computed<T>(() => state.get())
-  return { nodes: [], state, accessor, idx: new Signal.State(index) }
+  const idx = new Signal.State(index)
+  return {
+    nodes: [],
+    state,
+    accessor,
+    item: createReactiveAccessor(() => accessor.get(), accessor),
+    idx,
+    index: createReactiveAccessor(() => idx.get(), idx),
+  }
+}
+
+/**
+ * 默认(身份)条目工厂:index 由 per-entry State 支撑,重排时只 set(新下标),
+ * 因此 index 绑定无需重建 children 即可更新。renderNode 让水合采纳与客户端
+ * 更新复用同一构造。
+ */
+function createIdentityEntry<T>(
+  item: T,
+  index: number,
+  childFn: (item: T, index: ReactiveAccessor<number>) => unknown,
+  renderNode: (value: unknown) => Node[],
+): ForIdentityEntry {
+  const idx = new Signal.State(index)
+  const indexAccessor = createReactiveAccessor(() => idx.get(), idx)
+  const { value: nodes, dispose } = runWithOwner(() => renderNode(childFn(item, indexAccessor)))
+  return { nodes, idx, indexAccessor, dispose }
 }
 
 /**
@@ -118,23 +170,30 @@ function reconcileForList(
 export function createForCore<T>(opts: ForCoreOptions<T>): ForCore<T> {
   const { marker, children } = opts
   const renderNode = opts.render ?? toNodes
-  /** 默认身份条目的 owner 释放（key → dispose）。 */
-  let plainOwners = new Map<unknown, () => void>()
-  /** 重复身份条目未进 plain 表（仅首项登记）的 owner，宿主清理时兜底。 */
-  let extraOwners: Array<() => void> = []
+  /**
+   * 重复身份条目(只在水合采纳 / full 中可能产生)不进 identityEntries 表,
+   * 但仍持有节点与 owner,由这里兜底释放。
+   */
+  let extraIdentityEntries: ForIdentityEntry[] = []
   const disposeOwners = (owners: Iterable<() => void>): void => {
     for (const dispose of owners) dispose()
   }
   const core: ForCore<T> = {
     current: [],
     entries: new Map(),
-    plain: new Map(),
+    identityEntries: new Map(),
 
     keyed(list, getKey) {
+      // keyed 的重复 key 是正确性错误(下一次更新会折叠条目):所有渲染器
+      // (客户端更新、水合采纳、SSR)统一在入口用同一 helper 拒绝。
+      assertUniqueForKeys(list, getKey)
       const parent = marker.parentNode
       const next: Node[] = []
       const nextEntries = new Map<unknown, ForKeyEntry<T>>()
-      const childFn = children as (item: () => T, index: () => number) => unknown
+      const childFn = children as (
+        item: ReactiveAccessor<T>,
+        index: ReactiveAccessor<number>,
+      ) => unknown
       for (let i = 0; i < list.length; i++) {
         const item = list[i] as T
         const key = getKey(item, i)
@@ -151,12 +210,7 @@ export function createForCore<T>(opts: ForCoreOptions<T>): ForCore<T> {
           // 组件 owner；条目自建 owner 兜住“返回 null 的子组件”，
           // 条目移除（dropped）时释放，不能立即销毁也不应泄漏。
           const { value: nodes, dispose } = runWithOwner(() =>
-            toNodes(
-              childFn(
-                () => entry.accessor.get(),
-                () => entry.idx.get(),
-              ),
-            ),
+            toNodes(childFn(entry.item, entry.index)),
           )
           entry.nodes = nodes
           entry.dispose = dispose
@@ -169,20 +223,24 @@ export function createForCore<T>(opts: ForCoreOptions<T>): ForCore<T> {
       }
       const dropped: Node[][] = []
       const droppedOwners: Array<() => void> = []
-      for (const entry of core.entries.values()) dropped.push(entry.nodes)
       for (const entry of core.entries.values()) {
+        dropped.push(entry.nodes)
         if (entry.dispose) droppedOwners.push(entry.dispose)
       }
-      // 模式切换（identity → keyed）：旧 plain 条目的 watcher 也一并清理，
+      // 模式切换（identity → keyed）：旧身份条目的节点与 owner 也一并清理，
       // 不能只释放 owner——否则旧节点换出后绑定仍留在信号图上。
-      for (const nodes of core.plain.values()) dropped.push(nodes)
-      // 模式切换（identity → keyed）：旧 plain 条目的 owner 也一并释放
-      droppedOwners.push(...plainOwners.values(), ...extraOwners)
+      for (const entry of core.identityEntries.values()) {
+        dropped.push(entry.nodes)
+        if (entry.dispose) droppedOwners.push(entry.dispose)
+      }
+      for (const entry of extraIdentityEntries) {
+        dropped.push(entry.nodes)
+        if (entry.dispose) droppedOwners.push(entry.dispose)
+      }
       core.current = reconcileForList(parent, marker, core.current, next, dropped)
       core.entries = nextEntries
-      core.plain = new Map()
-      plainOwners = new Map()
-      extraOwners = []
+      core.identityEntries = new Map()
+      extraIdentityEntries = []
       disposeOwners(droppedOwners)
     },
 
@@ -201,85 +259,100 @@ export function createForCore<T>(opts: ForCoreOptions<T>): ForCore<T> {
       }
       const parent = marker.parentNode
       const next: Node[] = []
-      const nextPlain = new Map<unknown, Node[]>()
-      const nextPlainOwners = new Map<unknown, () => void>()
-      const childFn = children as (item: T, index: () => number) => unknown
+      const nextIdentity = new Map<unknown, ForIdentityEntry>()
+      const childFn = children as (item: T, index: ReactiveAccessor<number>) => unknown
       for (let i = 0; i < list.length; i++) {
         const item = list[i] as T
         const key = defaultForKey(item)
-        const existing = core.plain.get(key)
+        const existing = core.identityEntries.get(key)
         if (existing) {
-          nextPlain.set(key, existing)
-          const owner = plainOwners.get(key)
-          if (owner) nextPlainOwners.set(key, owner)
-          for (const n of existing) next.push(n)
+          // 身份不变但下标可能变化：更新 idx State 即可驱动 index 绑定，
+          // children 不重跑、节点复用。
+          existing.idx.set(i)
+          nextIdentity.set(key, existing)
+          for (const n of existing.nodes) next.push(n)
         } else {
-          const { value: nodes, dispose } = runWithOwner(() => toNodes(childFn(item, () => i)))
-          trackSnapshot(nodes)
-          nextPlain.set(key, nodes)
-          nextPlainOwners.set(key, dispose)
-          for (const n of nodes) next.push(n)
+          const entry = createIdentityEntry(item, i, childFn, toNodes)
+          trackSnapshot(entry.nodes)
+          nextIdentity.set(key, entry)
+          for (const n of entry.nodes) next.push(n)
         }
       }
       const dropped: Node[][] = []
       const droppedOwners: Array<() => void> = []
-      for (const [key, nodes] of core.plain) {
-        if (!nextPlain.has(key)) {
-          dropped.push(nodes)
-          const owner = plainOwners.get(key)
-          if (owner) droppedOwners.push(owner)
+      for (const [key, entry] of core.identityEntries) {
+        if (!nextIdentity.has(key)) {
+          dropped.push(entry.nodes)
+          if (entry.dispose) droppedOwners.push(entry.dispose)
         }
       }
-      // 模式切换（keyed → identity）：旧 keyed 条目的 owner 一并释放
+      for (const entry of extraIdentityEntries) {
+        dropped.push(entry.nodes)
+        if (entry.dispose) droppedOwners.push(entry.dispose)
+      }
+      // 模式切换（keyed → identity）：旧 keyed 条目的节点与 owner 一并释放
       for (const entry of core.entries.values()) {
         dropped.push(entry.nodes)
         if (entry.dispose) droppedOwners.push(entry.dispose)
       }
-      droppedOwners.push(...extraOwners)
       core.current = reconcileForList(parent, marker, core.current, next, dropped)
-      core.plain = nextPlain
+      core.identityEntries = nextIdentity
+      extraIdentityEntries = []
       core.entries = new Map()
-      plainOwners = nextPlainOwners
-      extraOwners = []
       disposeOwners(droppedOwners)
     },
 
     full(list) {
       const next: Node[] = []
-      const nextOwners: Array<() => void> = []
-      const childFn = children as (item: T, index: () => number) => unknown
+      const nextIdentity = new Map<unknown, ForIdentityEntry>()
+      const nextExtra: ForIdentityEntry[] = []
+      const childFn = children as (item: T, index: ReactiveAccessor<number>) => unknown
       for (let i = 0; i < list.length; i++) {
-        const { value: nodes, dispose } = runWithOwner(() =>
-          toNodes(childFn(list[i] as T, () => i)),
-        )
-        nextOwners.push(dispose)
-        for (const n of nodes) next.push(n)
+        const item = list[i] as T
+        const entry = createIdentityEntry(item, i, childFn, toNodes)
+        trackSnapshot(entry.nodes)
+        const key = defaultForKey(item)
+        // 重复身份在 full 里允许存在(整表重建);只把首个登记进表,其余进
+        // extra 列表,供下一次 identity()/full()/dispose() 清理。
+        if (!nextIdentity.has(key)) nextIdentity.set(key, entry)
+        else nextExtra.push(entry)
+        for (const n of entry.nodes) next.push(n)
       }
-      const droppedOwners: Array<() => void> = [...plainOwners.values(), ...extraOwners]
+      // 旧条目节点全部拆除:core.current 覆盖当前挂载节点;旧条目数组一并
+      // 清理/注销,避免 full 后残留过期快照。
+      const dropped: Node[][] = [core.current]
+      const droppedOwners: Array<() => void> = []
       for (const entry of core.entries.values()) {
+        dropped.push(entry.nodes)
         if (entry.dispose) droppedOwners.push(entry.dispose)
       }
-      core.current = reconcileForList(marker.parentNode, marker, core.current, next, [core.current])
+      for (const entry of core.identityEntries.values()) {
+        dropped.push(entry.nodes)
+        if (entry.dispose) droppedOwners.push(entry.dispose)
+      }
+      for (const entry of extraIdentityEntries) {
+        dropped.push(entry.nodes)
+        if (entry.dispose) droppedOwners.push(entry.dispose)
+      }
+      core.current = reconcileForList(marker.parentNode, marker, core.current, next, dropped)
       core.entries = new Map()
-      core.plain = new Map()
-      plainOwners = new Map()
-      extraOwners = nextOwners
+      core.identityEntries = nextIdentity
+      extraIdentityEntries = nextExtra
       disposeOwners(droppedOwners)
     },
 
     adoptKeyed(list, getKey) {
-      const childFn = children as (item: () => T, index: () => number) => unknown
+      assertUniqueForKeys(list, getKey)
+      const childFn = children as (
+        item: ReactiveAccessor<T>,
+        index: ReactiveAccessor<number>,
+      ) => unknown
       const out: Node[] = []
       for (let i = 0; i < list.length; i++) {
         const item = list[i] as T
         const entry = createKeyedEntry(item, i)
         const { value: nodes, dispose } = runWithOwner(() =>
-          renderNode(
-            childFn(
-              () => entry.accessor.get(),
-              () => entry.idx.get(),
-            ),
-          ),
+          renderNode(childFn(entry.item, entry.index)),
         )
         entry.nodes = nodes
         entry.dispose = dispose
@@ -290,20 +363,17 @@ export function createForCore<T>(opts: ForCoreOptions<T>): ForCore<T> {
     },
 
     adoptIdentity(list) {
-      const childFn = children as (item: T, index: () => number) => unknown
+      const childFn = children as (item: T, index: ReactiveAccessor<number>) => unknown
       const out: Node[] = []
       for (let i = 0; i < list.length; i++) {
         const item = list[i] as T
-        const { value: nodes, dispose } = runWithOwner(() => renderNode(childFn(item, () => i)))
+        const entry = createIdentityEntry(item, i, childFn, renderNode)
         // 重复身份只登记首个条目(游标必须逐项消费,无法回退整表重建);
         // 后续更新遇重复身份会回退全量重建
-        if (!core.plain.has(defaultForKey(item))) {
-          core.plain.set(defaultForKey(item), nodes)
-          plainOwners.set(defaultForKey(item), dispose)
-        } else {
-          extraOwners.push(dispose)
-        }
-        for (const n of nodes) out.push(n)
+        const key = defaultForKey(item)
+        if (!core.identityEntries.has(key)) core.identityEntries.set(key, entry)
+        else extraIdentityEntries.push(entry)
+        for (const n of entry.nodes) out.push(n)
       }
       core.current = out
     },
@@ -313,13 +383,16 @@ export function createForCore<T>(opts: ForCoreOptions<T>): ForCore<T> {
       for (const entry of core.entries.values()) {
         if (entry.dispose) entry.dispose()
       }
-      disposeOwners(plainOwners.values())
-      disposeOwners(extraOwners)
+      for (const entry of core.identityEntries.values()) {
+        if (entry.dispose) entry.dispose()
+      }
+      for (const entry of extraIdentityEntries) {
+        if (entry.dispose) entry.dispose()
+      }
       core.current = []
       core.entries = new Map()
-      core.plain = new Map()
-      plainOwners = new Map()
-      extraOwners = []
+      core.identityEntries = new Map()
+      extraIdentityEntries = []
     },
   }
   return core

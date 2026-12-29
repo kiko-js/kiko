@@ -22,4 +22,10 @@ const userCard = computed(() =>
     .then(r => r.json())
     .then(user => <div class="user-card">{user.name}</div>),
 )
-const reactive = <Suspend fallback={<p>加载中…</p>}>{userCard}</Suspend>
+// children / fallback 也可以是渲染 thunk；信号值变化时重新挂起
+const reactive = (
+  <Suspend fallback={() => <p>加载中…</p>}>
+    {() => <Card />}
+  </Suspend>
+)
+const reactiveBySignal = <Suspend fallback={<p>加载中…</p>}>{userCard}</Suspend>

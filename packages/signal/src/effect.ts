@@ -2,6 +2,7 @@ import { Signal } from "signal-polyfill"
 import { scheduleEffect, untrack } from "./scheduler"
 import { flushScope, onCleanup, runInScope, type CleanupFn } from "./scope"
 import { reportError } from "./report"
+import { getSignalHooks } from "./runtime-hooks"
 
 export type EffectCleanup = () => void
 /**
@@ -28,8 +29,16 @@ export type EffectFn = () => unknown
  *   effect dependencies.
  * - A throwing cleanup is swallowed (`flushScope`) and does not wedge the
  *   effect — the next run still executes.
+ *
+ * SSR: while an SSR render window is active (the DOM runtime's
+ * `beginSSRRealizeCache` window — exposed through the shared runtime hooks),
+ * `effect()` does not call `fn` and registers nothing; it returns a no-op
+ * disposer. Outside that window (including after the server entry is loaded)
+ * effects run normally.
  */
 export function effect(fn: EffectFn): EffectCleanup {
+  // SSR render window: never run side effects or register watchers/scopes.
+  if (getSignalHooks()?.shouldRunEffects?.() === false) return () => {}
   const scope: CleanupFn[] = []
   let disposed = false
 
@@ -44,6 +53,11 @@ export function effect(fn: EffectFn): EffectCleanup {
     if (disposed) return
     scheduleEffect(runEffect)
   })
+  // The first run establishes the watcher's source; later runs only reset the
+  // notified state (`watch()` with no args). Passing `computed` again on every
+  // run would append duplicate producer entries (signal-polyfill's watch()
+  // does not dedupe), leaking a source record per effect run.
+  let watched = false
 
   function runEffect(): void {
     if (disposed) return
@@ -59,7 +73,11 @@ export function effect(fn: EffectFn): EffectCleanup {
     } catch (err) {
       reportError(err)
     }
-    watcher.watch(computed)
+    if (watched) watcher.watch()
+    else {
+      watcher.watch(computed)
+      watched = true
+    }
   }
 
   runEffect()

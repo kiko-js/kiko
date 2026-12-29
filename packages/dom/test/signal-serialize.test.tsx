@@ -1,5 +1,5 @@
 /** @jsxImportSource @kikojs/dom */
-import { describe, it, expect, beforeAll } from "bun:test"
+import { describe, it, expect, beforeAll, afterAll } from "bun:test"
 import { jsx } from "../src/jsx-runtime"
 import { renderToFragment } from "../src/ssr"
 import { setSSRRuntime } from "../src/ssr-mode"
@@ -16,10 +16,17 @@ import {
   isRestoring,
 } from "../src/signal-serialize"
 import { createSignal } from "../src/signal"
+import { createSignal as createSignalFromSignalPackage } from "../../signal/src/index.ts"
 import { captureConsoleError } from "./console-capture"
 beforeAll(async () => {
   await import("./setup")
   setSSRRuntime(ssrRuntime)
+})
+
+afterAll(() => {
+  // Reset per-file SSR runtime state so non-isolated runs (one process for
+  // several test files) do not leak SSR mode into client-only test files.
+  setSSRRuntime(null)
 })
 
 /**
@@ -590,5 +597,28 @@ describe("信号序列化 — 加固回归（#2 重入 / #5 有损补全 / #1 �
       console.error = orig
     }
     expect(errors.join("\n")).not.toContain("type mismatch")
+  })
+})
+
+describe("信号序列化 — @kikojs/signal createSignal 参与同一捕获/恢复窗口", () => {
+  it("按调用顺序同时捕获两个包的 createSignal", async () => {
+    startSignalCapture()
+    const html = await renderToFragment(() => {
+      const fromSignal = createSignalFromSignalPackage(1)
+      const fromDom = createSignal(2)
+      return jsx("div", { children: [fromSignal, fromDom] })
+    })
+    stopSignalCapture()
+    expect(html).toBe("<div><!---->1<!---->2</div>")
+    expect(serializeSignals()).toBe('{"v":1,"s":[1,2]}')
+  })
+
+  it("恢复窗口替换 @kikojs/signal createSignal 的初始值并保持顺序", () => {
+    restoreSignals({ v: 1, s: [10, 20] })
+    const fromSignal = createSignalFromSignalPackage(1)
+    const fromDom = createSignal(2)
+    stopSignalRestore()
+    expect(fromSignal.get()).toBe(10)
+    expect(fromDom.get()).toBe(20)
   })
 })

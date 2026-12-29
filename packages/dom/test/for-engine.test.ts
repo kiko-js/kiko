@@ -6,6 +6,8 @@ import { createSignal } from "../src/signal"
 import { effect } from "@kikojs/signal"
 import { createForCore } from "../src/for-engine"
 import { toNodes } from "../src/jsx-runtime"
+import { isReactiveNode } from "../src/reactive"
+import type { ReactiveAccessor } from "../src/reactive"
 
 beforeAll(async () => {
   await import("./setup")
@@ -202,6 +204,163 @@ describe("createForCore reconcile", () => {
     })
     core.adoptKeyed(["a", "b"], x => x)
     expect(core.current.map(n => n.textContent)).toEqual(["a", "b"])
+    core.dispose()
+  })
+})
+
+describe("createForCore — accessor contract and duplicate keys", () => {
+  it("keyed children receive branded ReactiveAccessors for item and index", () => {
+    const marker = document.createComment("for")
+    const seenItems: unknown[] = []
+    const seenIndexes: unknown[] = []
+    const core = createForCore<{ id: number; name: string }>({
+      marker,
+      children: (item, index) => {
+        seenItems.push(item)
+        seenIndexes.push(index)
+        return jsx("span", { children: (item as ReactiveAccessor<{ name: string }>)().name })
+      },
+    })
+    core.keyed([{ id: 1, name: "a" }], x => x.id)
+    expect(seenItems.length).toBe(1)
+
+    const item = seenItems[0] as ReactiveAccessor<{ id: number; name: string }>
+    const index = seenIndexes[0] as ReactiveAccessor<number>
+    expect(typeof item).toBe("function")
+    expect(typeof index).toBe("function")
+    expect(isReactiveNode(item)).toBe(true)
+    expect(isReactiveNode(index)).toBe(true)
+    expect(item()).toEqual({ id: 1, name: "a" })
+    expect(item.get()).toEqual({ id: 1, name: "a" })
+    expect(item.signal.get()).toEqual({ id: 1, name: "a" })
+    expect(index()).toBe(0)
+    expect(index.get()).toBe(0)
+    expect(index.signal.get()).toBe(0)
+    core.dispose()
+  })
+
+  it("adoptKeyed passes the same branded accessors (not plain closures)", () => {
+    const marker = document.createComment("for")
+    let seenItem: unknown
+    let seenIndex: unknown
+    const core = createForCore<string>({
+      marker,
+      children: (item, index) => {
+        seenItem = item
+        seenIndex = index
+        return jsx("span", { children: (item as ReactiveAccessor<string>)() })
+      },
+      render: toNodes,
+    })
+    core.adoptKeyed(["a"], x => x)
+    const item = seenItem as ReactiveAccessor<string>
+    const index = seenIndex as ReactiveAccessor<number>
+    expect(isReactiveNode(item)).toBe(true)
+    expect(isReactiveNode(index)).toBe(true)
+    expect(item()).toBe("a")
+    expect(item.get()).toBe("a")
+    expect(item.signal.get()).toBe("a")
+    expect(index()).toBe(0)
+    expect(index.get()).toBe(0)
+    core.dispose()
+  })
+
+  it("identity mode keeps item raw and gives each entry a branded reactive index", () => {
+    const marker = document.createComment("for")
+    const items: unknown[] = []
+    const indexes: unknown[] = []
+    const core = createForCore<{ id: number }>({
+      marker,
+      children: (item, index) => {
+        items.push(item)
+        indexes.push(index)
+        return jsx("span", { children: String((item as { id: number }).id) })
+      },
+    })
+    const a = { id: 1 }
+    const b = { id: 2 }
+    core.identity([a, b])
+    expect(items).toEqual([a, b])
+    const aIndex = indexes[0] as ReactiveAccessor<number>
+    const bIndex = indexes[1] as ReactiveAccessor<number>
+    expect(typeof aIndex).toBe("function")
+    expect(isReactiveNode(aIndex)).toBe(true)
+    expect(isReactiveNode(bIndex)).toBe(true)
+    expect(aIndex()).toBe(0)
+    expect(bIndex()).toBe(1)
+    expect(aIndex.signal.get()).toBe(0)
+
+    // Reorder: the same accessor objects update their index values in place;
+    // children do not re-run.
+    core.identity([b, a])
+    expect(indexes).toEqual([aIndex, bIndex])
+    expect(aIndex()).toBe(1)
+    expect(aIndex.get()).toBe(1)
+    expect(bIndex()).toBe(0)
+    expect(bIndex.get()).toBe(0)
+    core.dispose()
+  })
+
+  it("adoptIdentity passes a branded reactive index per entry", () => {
+    const marker = document.createComment("for")
+    const indexes: unknown[] = []
+    const core = createForCore<number>({
+      marker,
+      children: (item, index) => {
+        indexes.push(index)
+        return jsx("span", { children: String(item) })
+      },
+      render: toNodes,
+    })
+    core.adoptIdentity([10, 20])
+    expect(indexes.length).toBe(2)
+    const first = indexes[0] as ReactiveAccessor<number>
+    const second = indexes[1] as ReactiveAccessor<number>
+    expect(isReactiveNode(first)).toBe(true)
+    expect(isReactiveNode(second)).toBe(true)
+    expect(first()).toBe(0)
+    expect(second()).toBe(1)
+    core.dispose()
+  })
+
+  it("keyed() rejects duplicate keys at the start and leaves the current list intact", () => {
+    const marker = document.createComment("for")
+    let childCalls = 0
+    const core = createForCore<string>({
+      marker,
+      children: item => {
+        childCalls++
+        return jsx("span", { children: (item as ReactiveAccessor<string>)() })
+      },
+    })
+    core.keyed(["a", "b"], x => x)
+    expect(core.current.map(n => n.textContent)).toEqual(["a", "b"])
+    expect(childCalls).toBe(2)
+    expect(() => core.keyed(["a", "a"], x => x)).toThrow(TypeError)
+    expect(() => core.keyed(["a", "a"], x => x)).toThrow(
+      /duplicate key a at index 1 \(first used at index 0\)/,
+    )
+    // No partial mutation: the pre-existing entries/nodes remain.
+    expect(childCalls).toBe(2)
+    expect(core.current.map(n => n.textContent)).toEqual(["a", "b"])
+    expect(() => core.keyed(["x", "x"], x => x)).toThrow(
+      /duplicate key x at index 1 \(first used at index 0\)/,
+    )
+    expect(childCalls).toBe(2)
+    core.dispose()
+  })
+
+  it("adoptKeyed rejects duplicate keys", () => {
+    const marker = document.createComment("for")
+    const core = createForCore<number>({
+      marker,
+      children: item => jsx("span", { children: String((item as ReactiveAccessor<number>)()) }),
+      render: toNodes,
+    })
+    expect(() => core.adoptKeyed([1, 1], x => x)).toThrow(TypeError)
+    expect(() => core.adoptKeyed([1, 1], x => x)).toThrow(
+      /duplicate key 1 at index 1 \(first used at index 0\)/,
+    )
     core.dispose()
   })
 })

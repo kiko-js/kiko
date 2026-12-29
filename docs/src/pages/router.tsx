@@ -319,7 +319,9 @@ render(
         </table>
         <p>
           渲染为 <code>{"<a>"}</code>；点击时在 router 上执行导航（<code>ctrl/meta/shift</code>{" "}
-          键或非主键点击、<code>target</code> 为外链时不拦截）。
+          键或非主键点击、<code>target</code> / <code>download</code> / <code>rel="external"</code>{" "}
+          时不拦截）。拦截判断依赖委托 handler 的 <code>e.currentTarget</code>（现为持有 handler
+          的元素）。
         </p>
 
         <h3 id="outlet">Outlet</h3>
@@ -379,7 +381,10 @@ render(
         </p>
         <div class="note">
           路由组件里请用 hooks 的响应式访问器（放进 <code>computed</code> / effect / signal
-          绑定），不要依赖一次性 props 快照——props.params / props.query 只在首次渲染时定格。
+          绑定），不要依赖一次性 props 快照——props.params / props.query 只在首次渲染时定格。 注意{" "}
+          <code>useParams().id</code> 这类<strong>字段读取是时点快照</strong>，直接写在 JSX
+          或普通表达式里不会随后续导航更新；请用 <code>computed(() =&gt; useParams().id)</code>{" "}
+          再绑定。
         </div>
         <p>
           路由组件体里直接创建的 <code>effect</code> / <code>createResource</code> /{" "}
@@ -448,7 +453,10 @@ render(
               <td>
                 <code>RouteParams</code>
               </td>
-              <td>当前动态路由参数快照。</td>
+              <td>
+                当前动态路由参数的响应式快照（字段读取为时点值；用{" "}
+                <code>computed(() =&gt; useParams().id)</code> 响应变化）。
+              </td>
             </tr>
             <tr>
               <td>
@@ -457,7 +465,7 @@ render(
               <td>
                 <code>RouteQuery</code>
               </td>
-              <td>当前查询参数快照。</td>
+              <td>当前查询参数的响应式快照（字段读取为时点值）。</td>
             </tr>
             <tr>
               <td>
@@ -466,7 +474,7 @@ render(
               <td>
                 <code>RouteLocation</code>
               </td>
-              <td>当前 location 快照。</td>
+              <td>当前 location 的响应式快照（字段读取为时点值）。</td>
             </tr>
             <tr>
               <td>
@@ -475,7 +483,7 @@ render(
               <td>
                 <code>{"{ route, matched, params, query, location }"}</code>
               </td>
-              <td>完整路由上下文快照。</td>
+              <td>完整路由上下文的响应式快照（字段读取为时点值）。</td>
             </tr>
             <tr>
               <td>
@@ -498,11 +506,16 @@ render(
           </tbody>
         </table>
         <p class="note">
-          hooks 返回<strong>响应式访问器</strong>（可直接调用 <code>()</code>、读{" "}
-          <code>.get()</code> 或访问字段，如 <code>useParams().id</code>）。同一路由身份下组件函数
-          只执行一次，query/hash/参数变化不重跑组件——需要响应式消费时把 hook 放进{" "}
-          <code>computed</code> / effect / signal 绑定；也可以直接用 <code>router.location</code> /{" "}
-          <code>router.params</code> 等信号。
+          hooks 返回<strong>响应式快照</strong>（<code>ReactiveSnapshot</code>）：可直接调用{" "}
+          <code>()</code>、读 <code>.get()</code>，也可访问字段。注意字段访问（如{" "}
+          <code>useParams().id</code>）是<strong>时点快照</strong>，不会建立后续更新；要响应式
+          消费请把整个 hook 调用放进 <code>computed</code> / effect，例如{" "}
+          <code>computed(() =&gt; useParams().id)</code>，再绑定到 JSX。快照本身带响应式节点标记 （
+          <code>isSignal</code> 识别），可直接作为 <code>Show</code> 的 <code>when</code> /{" "}
+          <code>For</code> 的 <code>each</code> / JSX 绑定的响应式源（例如{" "}
+          <code>{'<Show when={useIsActive("/users")}>…</Show>'}</code> 会随路径变化）。同一路由
+          身份下组件函数只执行一次，query/hash/参数变化不重跑组件；也可以直接用{" "}
+          <code>router.location</code> / <code>router.params</code> 等信号。
         </p>
         <CodeBlock src="./assets/snippets/router-hooks.tsx" lang="tsx" />
       </section>

@@ -1,4 +1,5 @@
 import type { Signal } from "signal-polyfill"
+import type { Renderable } from "@kikojs/dom"
 
 /** URL 参数映射 */
 export type RouteParams = Record<string, string>
@@ -61,7 +62,7 @@ export interface RouteRecord<T extends string = string> {
   /** 路径模式，如 /users/:id */
   path: T
   /** 匹配成功后渲染的组件 */
-  component?: (props: RouteComponentProps<ParamsOf<T>>) => Node
+  component?: (props: RouteComponentProps<ParamsOf<T>>) => Renderable
   /**
    * 路由数据加载器：在导航提交前执行并**阻塞本次导航**（并行加载当前匹配
    * 链上的所有 loader），结果通过 `useLoaderData()` 以响应式快照读取。

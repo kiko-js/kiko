@@ -6,9 +6,11 @@ const theme = createSignal("dark")
 const view = (
   <div
     class="card" // 静态 class
-    style={{ color: "#4cc38a" }} // 对象 style → 逐个设置 CSS 属性
+    // 对象 style：camelCase 与 --custom-properties 都会转换成 CSS 属性名
+    style={{ color: "#4cc38a", fontSize: "14px", "--brand": "#4cc38a" }}
     data-theme="dark" // 任意属性
-    onClick={(e) => console.log(e.target)} // onXxx → 委托到挂载根;当前元素用 ref(e.currentTarget 是挂载根)
+    dataset={{ userId: "42" }} // → data-user-id="42"；signal 更新时消失的键会被移除
+    onClick={(e) => console.log(e.currentTarget)} // 委托 handler：currentTarget 是持有该 handler 的元素
   >
     {"字符串子节点"}
     {42}

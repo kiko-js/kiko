@@ -135,6 +135,79 @@ describe("watchValue disposal", () => {
   })
 })
 
+describe("watchValue — branded reactive nodes", () => {
+  const brand = Symbol.for("kiko.reactive-node")
+
+  it("watches a store node through its .signal and delivers frozen snapshots", async () => {
+    const store = createStore({ user: { name: "Alice" } })
+    const seen: { name: string; frozen: boolean }[] = []
+    const w = watchValue<{ name: string }>(store.user, v => {
+      seen.push({ name: v.name, frozen: Object.isFrozen(v) })
+    })!
+    expect(w).not.toBeNull()
+    store.user.name.set("Bob")
+    await waitForMicrotask()
+    expect(seen).toEqual([{ name: "Bob", frozen: true }])
+    store.user.name.set("Carol")
+    await waitForMicrotask()
+    expect(seen).toEqual([
+      { name: "Bob", frozen: true },
+      { name: "Carol", frozen: true },
+    ])
+    w.dispose()
+  })
+
+  it("accepts a branded node whose .signal is a real signal", async () => {
+    const s = createSignal("a")
+    const node = { get: () => s.get(), signal: s, [brand]: true }
+    const seen: string[] = []
+    const w = watchValue<string>(node, v => seen.push(v))!
+    s.set("b")
+    await waitForMicrotask()
+    expect(seen).toEqual(["b"])
+    w.dispose()
+  })
+
+  it("falls back to a computed around value.get() when .signal is absent", async () => {
+    const s = createSignal(1)
+    const node = { get: () => s.get() * 10, [brand]: true }
+    const seen: number[] = []
+    const w = watchValue<number>(node, v => seen.push(v))!
+    s.set(2)
+    await waitForMicrotask()
+    s.set(3)
+    await waitForMicrotask()
+    expect(seen).toEqual([20, 30])
+    w.dispose()
+  })
+
+  it("unwatch(wrapper) unwatches the normalised signal and stops delivery", async () => {
+    const store = createStore({ a: 1 })
+    let calls = 0
+    const w = watchValue<number>(store.a, () => calls++)!
+    expect(Signal.subtle.hasSources(w)).toBe(true)
+    w.unwatch(store.a)
+    expect(Signal.subtle.hasSources(w)).toBe(false)
+    store.a.set(2)
+    await waitForMicrotask()
+    expect(calls).toBe(0)
+    // A subsequent write must not re-arm the disposed watcher.
+    store.a.set(3)
+    await waitForMicrotask()
+    expect(calls).toBe(0)
+  })
+
+  it("unwatch(normalised signal) also stops a branded watcher", async () => {
+    const store = createStore({ a: 1 })
+    let calls = 0
+    const w = watchValue<number>(store.a, () => calls++)!
+    w.unwatch(store.a.signal!)
+    store.a.set(2)
+    await waitForMicrotask()
+    expect(calls).toBe(0)
+  })
+})
+
 describe("computed write guard and error passthrough", () => {
   it("wraps a real signal write as SignalWriteError with the native error as cause", () => {
     const s = createSignal(1)

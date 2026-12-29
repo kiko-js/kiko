@@ -5,7 +5,7 @@ import { createRouter } from "../src/router"
 import { createMemoryHistory } from "../src/history"
 import { useLoaderData } from "../src/hooks"
 import { renderHead, renderRouterDataScript } from "../src/head"
-import { setSSRRuntime, hydrate } from "@kikojs/dom"
+import { setSSRRuntime, hydrate, type Renderable } from "@kikojs/dom"
 import { renderToFragment, ssrRuntime } from "../../dom/src/ssr"
 import type { RouteRecord } from "../src/types"
 
@@ -96,7 +96,7 @@ async function runSSRThenHydrate(options: {
   return { serverRouter, clientRouter, container, stop, headHtml, dataScript }
 }
 
-const Home = (): Node => <h1>Home</h1>
+const Home = (): Renderable => <h1>Home</h1>
 
 describe("SSR head + router data → client hydration", () => {
   it("server emits head and data script; client adopts both without re-running loaders", async () => {

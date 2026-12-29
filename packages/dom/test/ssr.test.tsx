@@ -8,6 +8,7 @@ import { SSRElement } from "../src/ssr-engine"
 import { chunksToString, streamValue, sync } from "../src/ssr-engine"
 import { setSSRRuntime } from "../src/ssr-mode"
 import { createSignal } from "../src/signal"
+import { isReactiveNode } from "../src/reactive"
 import type { AsyncComponent } from "../src/jsx-runtime"
 import { startSignalCapture, stopSignalCapture, serializeSignals } from "../src/signal-serialize"
 
@@ -992,5 +993,217 @@ describe("renderToStreamPage — 流式整页 + 状态脚本", () => {
     } finally {
       serialize.stopSignalCapture()
     }
+  })
+})
+
+describe("renderToFragment — D3 control-flow accessors and diagnostics", () => {
+  it("keyed For passes branded item/index accessors that bind directly", async () => {
+    const shapes: Array<{ item: boolean; index: boolean }> = []
+    const html = await renderToFragment(() =>
+      For({
+        each: ["a", "b"],
+        getKey: item => item,
+        children: (item, index) => {
+          shapes.push({ item: isReactiveNode(item), index: isReactiveNode(index) })
+          return jsx("li", { children: [item, ":", index] })
+        },
+      }),
+    )
+    expect(html).toBe(`<!--for--><li><!---->a:<!---->0</li><li><!---->b:<!---->1</li>`)
+    expect(shapes).toEqual([
+      { item: true, index: true },
+      { item: true, index: true },
+    ])
+  })
+
+  it("keyed item accessor supports item() / .get() / .signal in SSR", async () => {
+    const shapes: Array<{
+      callable: boolean
+      viaCall: string
+      viaGet: string
+      viaSignal: string
+    }> = []
+    const html = await renderToFragment(() =>
+      For({
+        each: [{ id: 1, v: "a" }],
+        getKey: item => item.id,
+        children: (item: unknown) => {
+          const accessor = item as {
+            (): { v: string }
+            get(): { v: string }
+            signal: { get(): { v: string } }
+          }
+          shapes.push({
+            callable: typeof item === "function",
+            viaCall: accessor().v,
+            viaGet: accessor.get().v,
+            viaSignal: accessor.signal.get().v,
+          })
+          return jsx("li", { children: accessor().v })
+        },
+      }),
+    )
+    expect(shapes).toEqual([{ callable: true, viaCall: "a", viaGet: "a", viaSignal: "a" }])
+    expect(html).toBe(`<!--for--><li>a</li>`)
+  })
+
+  it("non-keyed For passes the raw item and a reactive index accessor", async () => {
+    const itemTypes: string[] = []
+    const indexBranded: boolean[] = []
+    const html = await renderToFragment(() =>
+      For({
+        each: ["a", "b"],
+        children: (item, index) => {
+          itemTypes.push(typeof item)
+          indexBranded.push(isReactiveNode(index))
+          return jsx("li", { children: [item, ":", index] })
+        },
+      }),
+    )
+    expect(itemTypes).toEqual(["string", "string"])
+    expect(indexBranded).toEqual([true, true])
+    expect(html).toBe(`<!--for--><li>a:<!---->0</li><li>b:<!---->1</li>`)
+  })
+
+  it("throws a TypeError for duplicate keyed For keys", async () => {
+    await expect(
+      renderToFragment(() =>
+        For({
+          each: [
+            { id: 1, v: "a" },
+            { id: 1, v: "b" },
+          ],
+          getKey: item => item.id,
+          children: item => jsx("li", { children: item().v }),
+        }),
+      ),
+    ).rejects.toThrow(/duplicate key/)
+  })
+
+  it("rejects a plain getter function as For each / Show when", async () => {
+    const list = createSignal([1])
+    await expect(
+      renderToFragment(() =>
+        For({
+          each: (() => list.get()) as unknown as readonly number[],
+          children: (n: number) => jsx("li", { children: String(n) }),
+        }),
+      ),
+    ).rejects.toThrow(/<For> each=\.\.\. received a plain function/)
+
+    const on = createSignal(true)
+    await expect(
+      renderToFragment(() =>
+        Show({
+          when: (() => on.get()) as unknown as boolean,
+          fallback: "off",
+          children: "on",
+        }),
+      ),
+    ).rejects.toThrow(/<Show> when=\.\.\. received a plain function/)
+  })
+
+  it("SSR keyed For accessors do not enter signal capture", async () => {
+    startSignalCapture()
+    try {
+      const html = await renderToFragment(() => {
+        const s = createSignal("x")
+        return jsx("div", {
+          children: [
+            s,
+            For({
+              each: [1, 2],
+              getKey: n => n,
+              children: item => jsx("li", { children: item }),
+            }),
+          ],
+        })
+      })
+      expect(html).toBe(`<div><!---->x<!--for--><li><!---->1</li><li><!---->2</li></div>`)
+      expect(serializeSignals()).toBe('{"v":1,"s":["x"]}')
+    } finally {
+      stopSignalCapture()
+    }
+  })
+
+  it("Show passes the falsy condition to a function fallback", async () => {
+    const html = await renderToFragment(() =>
+      Show({
+        when: 0,
+        children: "on",
+        fallback: (v: unknown) => jsx("i", { children: `off:${String(v)}` }),
+      }),
+    )
+    expect(html).toBe(`<!--show--><i>off:0</i>`)
+  })
+
+  it("uses JS truthiness for Show when (NaN and 0n are falsy)", async () => {
+    for (const falsy of [NaN, 0n, -0, "", 0, false, null, undefined]) {
+      expect(
+        await renderToFragment(() => Show({ when: falsy, fallback: "off", children: "on" })),
+      ).toBe(`<!--show-->off`)
+    }
+    for (const truthy of [1, 1n, "x", true, {}, []]) {
+      expect(
+        await renderToFragment(() => Show({ when: truthy, fallback: "off", children: "on" })),
+      ).toBe(`<!--show-->on`)
+    }
+  })
+
+  it("Suspend calls a children thunk once and renders its value", async () => {
+    let calls = 0
+    const html = await renderToFragment(() =>
+      Suspend({
+        fallback: "loading",
+        children: () => {
+          calls++
+          return jsx("b", { children: "ok" })
+        },
+      }),
+    )
+    expect(html).toBe(`<!--suspend--><b>ok</b><!--/suspend-->`)
+    expect(calls).toBe(1)
+  })
+
+  it("Suspend renders a fallback thunk on rejection (called once)", async () => {
+    const reported: unknown[] = []
+    const original = globalThis.reportError
+    // @ts-ignore
+    globalThis.reportError = (e: unknown) => reported.push(e)
+    let fallbackCalls = 0
+    try {
+      const { promise, reject } = Promise.withResolvers<Node>()
+      const htmlPromise = renderToFragment(() =>
+        Suspend({
+          fallback: () => {
+            fallbackCalls++
+            return jsx("span", { children: "failed" })
+          },
+          children: promise,
+        }),
+      )
+      reject(new Error("boom"))
+      expect(await htmlPromise).toBe(`<!--suspend--><span>failed</span><!--/suspend-->`)
+      expect(fallbackCalls).toBe(1)
+      expect(reported.length).toBe(1)
+    } finally {
+      // @ts-ignore
+      globalThis.reportError = original
+    }
+  })
+
+  it("rejects plain function children instead of stringifying them", async () => {
+    await expect(
+      renderToFragment(() => jsx("div", { children: (() => "nope") as never })),
+    ).rejects.toThrow(/plain function was passed where a node\/value is rendered/)
+    expect(() => streamValue(() => "nope")).toThrow(
+      /plain function was passed where a node\/value is rendered/,
+    )
+  })
+
+  it("rejects a plain function in raw-text children", async () => {
+    await expect(
+      renderToFragment(() => jsx("script", { children: (() => "x") as never })),
+    ).rejects.toThrow(/plain function was passed where a node\/value is rendered/)
   })
 })

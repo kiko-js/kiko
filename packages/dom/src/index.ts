@@ -15,6 +15,9 @@ export {
   type StyleProps,
 } from "./jsx-runtime"
 export { render } from "./render"
+export { onMount } from "./lifecycle"
+export type { MaybeSignal, ReactiveAccessor } from "./reactive"
+export type { Renderable } from "./jsx-types"
 export { hydrate, isHydrating } from "./hydrate"
 export type { HydrateOptions, HydrateMismatch, HydrateRecover, HydratePosition } from "./hydrate"
 export { createPortal } from "./portal"

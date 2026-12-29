@@ -11,6 +11,7 @@ A fine-grained reactive DOM library built on [signal-polyfill](https://github.co
 - **No virtual DOM, no diff** — JSX compiles to real nodes; reactivity comes from signal bindings.
 - **Fine-grained reactivity** — a signal in props/children creates a watcher at its read site and updates only that node; when a signal value resolves to a node/array, the whole subtree is swapped.
 - **Standard signal interface** — every signal is a standard TC39 `Signal.State` / `Signal.Computed`, so any library consuming those interfaces works unchanged.
+- **Unified reactive nodes** — `createSignal` (identical in `@kikojs/signal` and `@kikojs/dom`), `createStore` nodes, `For` `item`/`index` accessors and router snapshots are all reactive sources recognised by `isSignal`, usable directly in JSX / `Show` / `For` / props.
 - **SSR + hydration** — `@kikojs/dom/server` renders to strings; the client `hydrate` aligns against existing DOM.
 - **Scoped CSS** — the `<style>` inline element is a scoped-style component, giving Vue-style scoped css without a template compiler.
 - **Control-flow components** — `Show` / `For` / `ErrorBoundary` / `Suspend` / `lazy`.
@@ -22,7 +23,7 @@ A fine-grained reactive DOM library built on [signal-polyfill](https://github.co
 | Package          | Entry                                                                          | Purpose                                                                                                                                                                                               |
 | ---------------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `@kikojs/signal` | `@kikojs/signal`                                                               | `createSignal` / `computed` / `effect` / `batch` / `untrack` / `on` / `createStore` / `createResource` / `createEmitter`                                                                              |
-| `@kikojs/dom`    | `@kikojs/dom`, `@kikojs/dom/jsx-runtime`, `@kikojs/dom/server`                 | JSX factory, `render` / `hydrate`, control-flow components, `lazy`, `Style`, `createPortal`, SSR entry                                                                                                |
+| `@kikojs/dom`    | `@kikojs/dom`, `@kikojs/dom/jsx-runtime`, `@kikojs/dom/server`                 | JSX factory, `render` / `hydrate`, `onMount`, control-flow components, `lazy`, `Style`, `createPortal`, SSR entry                                                                                     |
 | `@kikojs/router` | `@kikojs/router`                                                               | `createRouter`, `Router` / `Link` / `Outlet` / `Navigate`, hooks, guards                                                                                                                              |
 | `@kikojs/hmr`    | `@kikojs/hmr`, `/client`, `/server`, `/transform`, `/watcher`, `/bun`, `/node` | HMR runtime + standalone `/hmr` endpoint (SSE / WebSocket over the Fetch API, framework-agnostic) + shared transform / watcher + Bun and Node integrations; `@kikojs/dom/hmr` is the DOM wiring layer |
 
@@ -30,7 +31,17 @@ A fine-grained reactive DOM library built on [signal-polyfill](https://github.co
 
 `signal-polyfill` is a **peer dependency** of every package (auto-installed by `bun add` / `npm install`); only one instance may exist per runtime, and package entries check `globalThis[Symbol.for("kiko:signal-polyfill")]` at load time — a duplicate copy throws immediately (duplicates silently break watcher/effect tracking). `@kikojs/hmr` is an **optional peer** of `@kikojs/dom` (needed only when using the HMR wiring layer), and `oxc-parser` is an optional peer of `@kikojs/hmr` (needed only when `@kikojs/hmr/transform` or the Bun plugin rewrites modules; loaded lazily on first use).
 
-Effects, `createResource` and `onCleanup` created in a component body are owned by that component: they are released when `render` / `hydrate` tears down, a `For` entry is removed, a `Show` function-children branch swaps out, or a route changes (static `Show` children keep their bindings while swapped out and are reused on return).
+Effects, `createResource` and `onCleanup` created in a component body are owned by that component: they are released when `render` / `hydrate` tears down, a `For` entry is removed, a `Show` function-children branch swaps out, or a route changes (static `Show` children / static fallback keep their bindings while swapped out and are reused on return; function children / function fallback re-run on every `when` notification and are disposed on swap). `onMount(fn)` runs in a microtask after the render/insert stack; the callback re-enters its owner, so effects / resources / cleanups it creates and its returned cleanup are released with the owner. Effects / `createResource` created in async callbacks (after `await`, event handlers) are outside the component owner and need their returned `dispose()`. During the SSR render window `effect`, `createResource` auto-fetch and `onMount` do not run; direct (non-delegated) event listeners are removed with node cleanup.
+
+## Behaviour notes
+
+- **Show**: `when` uses JS truthiness (`NaN` / `0n` are falsy) and must be a value or a signal/reactive node — a getter function throws. Static children / fallback are retained while hidden (bindings and effects stay alive) and reused on return; function children and function fallback re-run on every `when` notification and are disposed on swap; a function fallback receives the current falsy value.
+- **For**: in keyed mode both `item` and `index` are reactive accessors — callable, `.get()`, or bound directly via `{item}` / `{index}`; use `computed(() => item().field)` for object fields to stay reactive. Duplicate keyed keys throw `TypeError`; in non-keyed mode `index` is reactive and updates on reorder.
+- **Store**: store nodes are usable directly in JSX / `Show` / `For` / props (`isSignal` recognises them); `.signal` / `.get()` remain available; the initial input is deep-cloned (the caller's object is not frozen); `ref()` nodes are not signal-tracked.
+- **Events and props**: delegated handlers see `e.currentTarget` as the element owning the handler; `style` accepts camelCase and `--custom-properties`; `dataset` maps to `data-*`; `checked` / `selected` use the IDL property while keeping the attribute in sync; `key` is removed from the JSX types (kiko does no reconciliation).
+- **Lifecycle**: `ref` runs after children are appended and before document connection; object refs are cleared back to `null` on dispose; `onMount` runs in a microtask (post-render). During the SSR window `effect`, `createResource` auto-fetch and `onMount` are skipped.
+- **batch / createResource**: `batch()` merges writes, but the flush is still a microtask (effects have not run synchronously when `batch()` returns); `createResource`'s `manual` only disables auto-fetch, and `autoDispose` defaults to `true` (still released with the owner).
+- **Router snapshots**: field reads on `useParams()` / `useQuery()` etc. are point-in-time; use `computed(() => useParams().id)` for reactivity. The snapshot itself is accepted as a reactive source for `Show` / `For` / bindings.
 
 ## Quick Start
 
@@ -54,6 +65,8 @@ const dispose = render(<App />, document.getElementById("app")!)
 ```
 
 `{count}` drops a `Signal.State` straight into the children — kiko creates a watcher for that binding, so clicking updates only that text node.
+
+`createSignal` behaves identically in `@kikojs/signal` and `@kikojs/dom`: both participate in SSR signal capture/restore and HMR reuse, so components whose state comes from `@kikojs/signal` are serialized by SSR and restored on hydration too.
 
 ### Hot Module Replacement
 
@@ -80,7 +93,7 @@ Bun.serve({
 })
 ```
 
-The plugin rewrites top-level components into registry-backed wrappers and injects `import.meta.hot` glue plus endpoint registration (eliminated in production builds). Editing a component file re-runs it with the new implementation and swaps the DOM in place; component-internal signals restore their previous values by creation order and module-level signals reuse the previous signal objects — state survives. Hosts without `import.meta.hot` let the endpoint re-import modules by URL. Two runnable demos: a frontend-only SPA (`examples/hmr-spa`, `bun run dev`, port 3003; browser-side hot replacement only) and a full-stack app (`examples/hmr-fullstack`, `bun run dev`, port 3004; client hot replacement + `bun --hot` server soft reload + `/hmr`-driven full page reload). See the HMR page in the docs site for the API reference.
+The plugin rewrites top-level components into registry-backed wrappers and injects `import.meta.hot` glue plus endpoint registration (eliminated in production builds). Editing a component file re-runs it with the new implementation and swaps the DOM in place; component-internal signals restore their previous values by creation order and module-level signals reuse the previous signal objects — state survives (both `@kikojs/signal` and `@kikojs/dom` `createSignal` take part). Hosts without `import.meta.hot` let the endpoint re-import modules by URL. Two runnable demos: a frontend-only SPA (`examples/hmr-spa`, `bun run dev`, port 3003; browser-side hot replacement only) and a full-stack app (`examples/hmr-fullstack`, `bun run dev`, port 3004; client hot replacement + `bun --hot` server soft reload + `/hmr`-driven full page reload). See the HMR page in the docs site for the API reference.
 
 Node integrates through the same shared code (protocol / hub / client / `@kikojs/hmr/transform` / `@kikojs/hmr/watcher`):
 

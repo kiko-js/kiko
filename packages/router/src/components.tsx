@@ -155,6 +155,37 @@ function isExternalTarget(to: string): boolean {
   return /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(to) || to.startsWith("//")
 }
 
+function isAnchorElement(node: EventTarget | null): node is HTMLAnchorElement {
+  return (
+    node !== null &&
+    typeof (node as Element).getAttribute === "function" &&
+    (node as Element).tagName === "A"
+  )
+}
+
+/**
+ * Resolve the anchor that owns this click. Delegated dispatch shadows
+ * `event.currentTarget` to the handler-owning element; if a dispatcher leaves
+ * it as the mount root (older/foreign implementation), fall back to the
+ * closest anchor from `event.target` so nested markup still works.
+ */
+function resolveLinkAnchor(event: MouseEvent): HTMLAnchorElement | null {
+  if (isAnchorElement(event.currentTarget)) return event.currentTarget
+  let node = event.target as (Element & { parentElement?: Element | null }) | null
+  if (node !== null && typeof node.closest !== "function") node = node.parentElement ?? null
+  if (node !== null && typeof node.closest === "function") {
+    const anchor = node.closest("a")
+    if (anchor) return anchor as HTMLAnchorElement
+  }
+  return null
+}
+
+/**
+ * Router-aware anchor. Plain clicks navigate through the router; clicks that
+ * belong to the browser (modified clicks, external URLs, `target`, `download`,
+ * `rel="external"`) are left alone. A user `onClick` runs first and can cancel
+ * navigation with `preventDefault()`.
+ */
 export function Link(props: LinkProps): Node {
   // 一次性绑定槽位：创建时刻先试帧/ALS/信号；作为 Router 的 JSX children
   // 早创建时为 null，effect/点击时补绑——首个非空 router 永久生效。
@@ -180,12 +211,13 @@ export function Link(props: LinkProps): Node {
     if (e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return
     // 外部目标 / 下载 / 显式新窗口链接交给浏览器原生行为，不拦截。
     if (isExternalTarget(to)) return
-    const anchor = e.currentTarget as HTMLAnchorElement
-    const target = anchor.getAttribute("target")
+    const anchor = resolveLinkAnchor(e)
+    const target = anchor?.getAttribute("target") ?? null
     if (target && target !== "_self") return
-    if (anchor.hasAttribute("download")) return
-    const rel = anchor.getAttribute("rel")
-    if (rel && rel.split(/\s+/).includes("external")) return
+    if (anchor?.hasAttribute("download")) return
+    const rel = anchor?.getAttribute("rel") ?? null
+    // HTML rel tokens are ASCII case-insensitive (`external`, `External`).
+    if (rel && rel.toLowerCase().split(/\s+/).includes("external")) return
     e.preventDefault()
     // 点击时惰性补绑（JSX children 先于 Router 体创建，槽位此刻可能仍空）
     const router = resolve()
@@ -584,7 +616,9 @@ function attachOutletLoop(
       } catch (err) {
         reportError(err)
       } finally {
-        if (!disposed) watcher.watch(snapshot)
+        // `snapshot` is already the watcher's source; a no-arg watch resets
+        // the notified state without appending a duplicate producer entry.
+        if (!disposed) watcher.watch()
       }
     })
   })

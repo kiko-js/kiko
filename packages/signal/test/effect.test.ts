@@ -291,3 +291,82 @@ describe("sync write coalescing", () => {
     expect(runs).toBe(2) // 100k batched writes coalesced into exactly one re-run
   })
 })
+
+describe("effect — SSR render window suppression", () => {
+  const g = globalThis as Record<symbol, unknown>
+  const HOOKS_KEY = Symbol.for("kiko:signal-hooks")
+
+  function withShouldRunEffects(value: boolean, run: () => void): void {
+    const prev = g[HOOKS_KEY]
+    g[HOOKS_KEY] = { shouldRunEffects: () => value }
+    try {
+      run()
+    } finally {
+      g[HOOKS_KEY] = prev
+    }
+  }
+
+  it("does not call fn or subscribe while shouldRunEffects() is false, and returns a no-op disposer", async () => {
+    const count = createSignal(0)
+    let runs = 0
+    let disposer: (() => void) | null = null
+    withShouldRunEffects(false, () => {
+      disposer = effect(() => {
+        count.get()
+        runs++
+      })
+    })
+    expect(runs).toBe(0)
+    expect(typeof disposer).toBe("function")
+    // No watcher was registered: writes cannot wake a suppressed effect.
+    count.set(1)
+    await waitForMicrotask()
+    expect(runs).toBe(0)
+    expect(() => disposer!()).not.toThrow()
+  })
+
+  it("does not register an effect scope while suppressed (onCleanup in fn never runs)", () => {
+    let cleanups = 0
+    withShouldRunEffects(false, () => {
+      effect(() => {
+        onCleanup(() => cleanups++)
+      })
+    })
+    expect(cleanups).toBe(0)
+  })
+
+  it("runs normally again once the window closes", async () => {
+    const count = createSignal(0)
+    let runs = 0
+    withShouldRunEffects(false, () => {
+      effect(() => {
+        count.get()
+        runs++
+      })
+    })
+    expect(runs).toBe(0)
+    const stop = effect(() => {
+      count.get()
+      runs++
+    })
+    expect(runs).toBe(1)
+    count.set(1)
+    await waitForMicrotask()
+    expect(runs).toBe(2)
+    stop()
+  })
+
+  it("treats a non-boolean hook result as 'run' (only explicit false suppresses)", () => {
+    const prev = g[HOOKS_KEY]
+    let runs = 0
+    g[HOOKS_KEY] = { shouldRunEffects: () => undefined as unknown as boolean }
+    try {
+      effect(() => {
+        runs++
+      })
+    } finally {
+      g[HOOKS_KEY] = prev
+    }
+    expect(runs).toBe(1)
+  })
+})

@@ -9,8 +9,10 @@ import { renderToStream } from "../src/ssr-stream"
 import { setSSRRuntime } from "../src/ssr-mode"
 import { hydrate, hydrateValue, onHydrateCleanup } from "../src/hydrate"
 import { createSignal } from "../src/signal"
+import { effect } from "@kikojs/signal"
+import { isReactiveNode } from "../src/reactive"
 import { startSignalCapture, stopSignalCapture, serializeSignals } from "../src/signal-serialize"
-import type { Component } from "../src/jsx-runtime"
+import type { Component, Renderable } from "../src/jsx-runtime"
 import { captureConsoleError, captureConsoleErrorAsync } from "./console-capture"
 
 beforeAll(async () => {
@@ -28,7 +30,7 @@ function flush(): Promise<void> {
 }
 
 /** SSR 产出 HTML → 填入容器 → 关闭 SSR 运行时 → 客户端水合 */
-async function ssrThenHydrate(root: () => unknown, container: Element): Promise<() => void> {
+async function ssrThenHydrate(root: () => Renderable, container: Element): Promise<() => void> {
   setSSRRuntime(ssrRuntime)
   try {
     container.innerHTML = await renderToFragment(root)
@@ -1187,7 +1189,7 @@ describe("hydrate — 信号状态恢复", () => {
         children: [jsx("button", { children: off }), props.children],
       })
     }
-    const root = (): unknown => jsx(Parent, { children: jsx(Child, null) })
+    const root = (): Renderable => jsx(Parent, { children: jsx(Child, null) })
 
     const container = document.createElement("div")
     setSSRRuntime(ssrRuntime)
@@ -1822,5 +1824,447 @@ describe("hydrate — streaming output end to end", () => {
     expect(container.textContent).toContain("client-late")
     expect(errors).toEqual([])
     dispose()
+  })
+})
+
+describe("hydrate — D2/D3 root args and control-flow alignment", () => {
+  it("accepts a root thunk, a root lazy node (<App />), and a real node root", () => {
+    const App = (): Node => jsx("p", { children: "hello" })
+
+    const thunkContainer = document.createElement("div")
+    thunkContainer.innerHTML = "<p>hello</p>"
+    const disposeThunk = hydrate(() => jsx(App, {}), thunkContainer)
+    expect(thunkContainer.innerHTML).toBe("<p>hello</p>")
+    disposeThunk()
+
+    const lazyContainer = document.createElement("div")
+    lazyContainer.innerHTML = "<p>hello</p>"
+    const disposeLazy = hydrate(jsx(App, {}), lazyContainer)
+    expect(lazyContainer.innerHTML).toBe("<p>hello</p>")
+    disposeLazy()
+
+    const nodeContainer = document.createElement("div")
+    nodeContainer.innerHTML = "<p>hello</p>"
+    const node = document.createElement("p")
+    node.textContent = "hello"
+    const disposeNode = hydrate(node, nodeContainer)
+    expect(nodeContainer.innerHTML).toBe("<p>hello</p>")
+    disposeNode()
+
+    const signalContainer = document.createElement("div")
+    signalContainer.innerHTML = "<!---->x"
+    const sig = new Signal.State("x")
+    const disposeSignal = hydrate(sig, signalContainer)
+    expect(signalContainer.textContent).toBe("x")
+    disposeSignal()
+  })
+
+  it("does not call a branded reactive root as a thunk", async () => {
+    const state = new Signal.State("branded")
+    let calls = 0
+    const branded = (() => {
+      calls++
+      throw new Error("branded reactive root must not be called as a thunk")
+    }) as unknown as (() => string) & { get: () => string; signal: typeof state }
+    branded.get = () => state.get()
+    branded.signal = state
+    Object.defineProperty(branded, Symbol.for("kiko.reactive-node"), { value: true })
+
+    const container = document.createElement("div")
+    container.innerHTML = "<!---->branded"
+    const dispose = hydrate(branded, container)
+    expect(calls).toBe(0)
+    expect(container.textContent).toBe("branded")
+    state.set("updated")
+    await flush()
+    expect(container.textContent).toBe("updated")
+    dispose()
+  })
+
+  it("hydrates a Show function fallback receiving the falsy condition and re-runs it", async () => {
+    const container = document.createElement("div")
+    const flag = createSignal<unknown>(false)
+    const seen: unknown[] = []
+    const dispose = await ssrThenHydrate(
+      () =>
+        Show({
+          when: flag,
+          children: "on",
+          fallback: (v: unknown) => {
+            seen.push(v)
+            return jsx("i", { children: `off:${String(v)}` })
+          },
+        }),
+      container,
+    )
+    expect(container.textContent).toBe("off:false")
+    seen.length = 0
+    flag.set(0)
+    await flush()
+    expect(container.textContent).toBe("off:0")
+    flag.set(null)
+    await flush()
+    expect(container.textContent).toBe("off:null")
+    flag.set(true)
+    await flush()
+    expect(container.textContent).toBe("on")
+    expect(seen).toEqual([0, null])
+    dispose()
+  })
+
+  it("hydrates Show with JS truthiness (NaN, 0n, -0 and '' are falsy)", async () => {
+    for (const falsy of [NaN, 0n, -0, ""]) {
+      const container = document.createElement("div")
+      const dispose = await ssrThenHydrate(
+        () => Show({ when: falsy, fallback: "off", children: "on" }),
+        container,
+      )
+      expect(container.textContent).toBe("off")
+      dispose()
+    }
+  })
+
+  it("hydrates Show: a static fallback keeps its bindings while a function child toggles", async () => {
+    const container = document.createElement("div")
+    const when = createSignal(true)
+    const label = createSignal("a")
+    const dispose = await ssrThenHydrate(
+      () =>
+        Show({
+          when,
+          fallback: jsx("span", { children: label }),
+          children: () => jsx("b", { children: "on" }),
+        }),
+      container,
+    )
+    expect(container.textContent).toBe("on")
+    when.set(false)
+    await flush()
+    expect(container.textContent).toBe("a")
+    when.set(true)
+    await flush()
+    expect(container.textContent).toBe("on")
+    when.set(false)
+    await flush()
+    expect(container.textContent).toBe("a")
+    label.set("b")
+    await flush()
+    expect(container.textContent).toBe("b")
+    dispose()
+  })
+
+  it("disposes a hydrated Show function fallback owner when the branch swaps out", async () => {
+    const container = document.createElement("div")
+    const when = createSignal(false)
+    const count = createSignal(0)
+    let runs = 0
+    const dispose = await ssrThenHydrate(
+      () =>
+        Show({
+          when,
+          children: "on",
+          fallback: () => {
+            effect(() => {
+              count.get()
+              runs++
+            })
+            return jsx("span", { children: "off" })
+          },
+        }),
+      container,
+    )
+    expect(container.textContent).toBe("off")
+    expect(runs).toBe(1)
+    when.set(true)
+    await flush()
+    expect(container.textContent).toBe("on")
+    count.set(1)
+    await flush()
+    expect(runs).toBe(1)
+    dispose()
+  })
+
+  it("disposes a hydrated Show function child owner when the truthiness flips", async () => {
+    const container = document.createElement("div")
+    const when = createSignal(true)
+    const count = createSignal(0)
+    let runs = 0
+    const dispose = await ssrThenHydrate(
+      () =>
+        Show({
+          when,
+          fallback: "off",
+          children: () => {
+            effect(() => {
+              count.get()
+              runs++
+            })
+            return jsx("span", { children: "on" })
+          },
+        }),
+      container,
+    )
+    expect(container.textContent).toBe("on")
+    expect(runs).toBe(1)
+    when.set(false)
+    await flush()
+    expect(container.textContent).toBe("off")
+    count.set(1)
+    await flush()
+    expect(runs).toBe(1)
+    dispose()
+  })
+
+  it("hydrates keyed For with direct {item}/{index} bindings and updates them in place", async () => {
+    const container = document.createElement("div")
+    const list = createSignal(["a", "b"])
+    const shapes: Array<{ item: boolean; index: boolean }> = []
+    const dispose = await ssrThenHydrate(
+      () =>
+        For({
+          each: list,
+          getKey: item => item,
+          children: (item, index) => {
+            shapes.push({ item: isReactiveNode(item), index: isReactiveNode(index) })
+            return jsx("li", { children: [item, ":", index] })
+          },
+        }),
+      container,
+    )
+    const texts = (): Array<string | null> =>
+      Array.from(container.querySelectorAll("li")).map(li => li.textContent)
+    expect(texts()).toEqual(["a:0", "b:1"])
+    expect(shapes.every(s => s.item && s.index)).toBe(true)
+    expect(shapes.length).toBe(4) // 2 SSR + 2 hydration adoptions
+
+    // Reorder: keyed entries survive, their index bindings update in place.
+    list.set(["b", "a"])
+    await flush()
+    await flush()
+    expect(texts()).toEqual(["b:0", "a:1"])
+    // Keyed entries update in place: children never re-run on value/reorder.
+    expect(shapes.length).toBe(4)
+    dispose()
+  })
+
+  it("hydrates non-keyed For with a reactive index that updates on reorder", async () => {
+    const a = { id: 1 }
+    const b = { id: 2 }
+    const container = document.createElement("div")
+    const list = createSignal([a, b])
+    const runs: number[] = []
+    const dispose = await ssrThenHydrate(
+      () =>
+        For({
+          each: list,
+          children: (item, index) => {
+            runs.push(item.id)
+            return jsx("li", { children: [`${item.id}@`, index] })
+          },
+        }),
+      container,
+    )
+    const texts = (): Array<string | null> =>
+      Array.from(container.querySelectorAll("li")).map(li => li.textContent)
+    expect(texts()).toEqual(["1@0", "2@1"])
+    runs.length = 0
+    list.set([b, a])
+    await flush()
+    await flush()
+    expect(texts()).toEqual(["2@0", "1@1"])
+    expect(runs).toEqual([])
+    dispose()
+  })
+
+  it("rejects plain getter functions as Show when / For each during hydration", () => {
+    const s = createSignal(true)
+    const container = document.createElement("div")
+    expect(() =>
+      hydrate(
+        () => Show({ when: (() => s.get()) as unknown as boolean, children: "x" }),
+        container,
+      ),
+    ).toThrow(/<Show> when=\.\.\. received a plain function/)
+
+    const list = createSignal([1])
+    expect(() =>
+      hydrate(
+        () =>
+          For({
+            each: (() => list.get()) as unknown as readonly number[],
+            children: (n: number) => jsx("li", { children: String(n) }),
+          }),
+        container,
+      ),
+    ).toThrow(/<For> each=\.\.\. received a plain function/)
+  })
+
+  it("throws a TypeError for duplicate keyed For keys during hydration adoption", () => {
+    const container = document.createElement("div")
+    container.innerHTML = `<!--for--><li><!---->a</li><li><!---->b</li>`
+    const list = createSignal([
+      { id: 1, v: "a" },
+      { id: 1, v: "b" },
+    ])
+    expect(() =>
+      hydrate(
+        () =>
+          For({
+            each: list,
+            getKey: item => item.id,
+            children: item => jsx("li", { children: item }),
+          }),
+        container,
+      ),
+    ).toThrow(/duplicate key/)
+  })
+
+  it("rejects a plain function child during hydration instead of dropping it", () => {
+    const container = document.createElement("div")
+    container.innerHTML = "<div></div>"
+    expect(() =>
+      hydrate(() => jsx("div", { children: (() => "nope") as never }), container),
+    ).toThrow(/plain function was passed where a node\/value is rendered/)
+  })
+
+  it("hydrates Suspend with a children thunk (called once per render)", async () => {
+    const container = document.createElement("div")
+    let calls = 0
+    const root = (): Renderable =>
+      Suspend({
+        fallback: "loading",
+        children: () => {
+          calls++
+          return jsx("b", { children: "ok" })
+        },
+      })
+    setSSRRuntime(ssrRuntime)
+    try {
+      container.innerHTML = await renderToFragment(root)
+    } finally {
+      setSSRRuntime(null)
+    }
+    expect(calls).toBe(1)
+    calls = 0
+    const dispose = hydrate(root, container)
+    expect(calls).toBe(1)
+    expect(container.textContent).toBe("ok")
+    dispose()
+  })
+
+  it("hydrates Suspend with a fallback thunk and re-creates it on each pending", async () => {
+    const container = document.createElement("div")
+    const { promise, resolve } = Promise.withResolvers<Node>()
+    const state = createSignal<unknown>("one")
+    let fallbackRuns = 0
+    const dispose = await ssrThenHydrate(
+      () =>
+        Suspend({
+          fallback: () => {
+            fallbackRuns++
+            return jsx("span", { children: `loading-${fallbackRuns}` })
+          },
+          children: state,
+        }),
+      container,
+    )
+    expect(container.textContent).toBe("one")
+    state.set(promise)
+    await flush()
+    await flush()
+    expect(container.textContent).toBe("loading-1")
+    expect(fallbackRuns).toBe(1)
+    resolve(jsx("i", { children: "two" }))
+    await promise
+    await flush()
+    await flush()
+    expect(container.textContent).toBe("two")
+    dispose()
+  })
+
+  it("disposes a hydrated Suspend fallback thunk owner when content resolves", async () => {
+    const container = document.createElement("div")
+    const { promise, resolve } = Promise.withResolvers<Node>()
+    const state = createSignal<unknown>("one")
+    const count = createSignal(0)
+    let runs = 0
+    const dispose = await ssrThenHydrate(
+      () =>
+        Suspend({
+          fallback: () => {
+            effect(() => {
+              count.get()
+              runs++
+            })
+            return jsx("span", { children: "loading" })
+          },
+          children: state,
+        }),
+      container,
+    )
+    state.set(promise)
+    await flush()
+    await flush()
+    expect(runs).toBe(1)
+    resolve(jsx("i", { children: "two" }))
+    await promise
+    await flush()
+    await flush()
+    expect(container.textContent).toBe("two")
+    count.set(1)
+    await flush()
+    expect(runs).toBe(1)
+    dispose()
+  })
+
+  it("hydrates Suspend treating a branded function children as a reactive source", async () => {
+    const container = document.createElement("div")
+    const source = createSignal<unknown>("first")
+    let calls = 0
+    const branded = (() => {
+      calls++
+      return source.get()
+    }) as (() => unknown) & { get: () => unknown; signal: typeof source }
+    branded.get = () => source.get()
+    branded.signal = source
+    Object.defineProperty(branded, Symbol.for("kiko.reactive-node"), { value: true })
+
+    const dispose = await ssrThenHydrate(
+      () => Suspend({ fallback: "loading", children: branded }),
+      container,
+    )
+    expect(container.textContent).toBe("first")
+    expect(calls).toBe(0)
+    source.set("second")
+    await flush()
+    expect(container.textContent).toBe("second")
+    expect(calls).toBe(0)
+    dispose()
+  })
+
+  it("disposes a hydrated Suspend children thunk's effects when the host is disposed", async () => {
+    const container = document.createElement("div")
+    const count = createSignal(0)
+    let runs = 0
+    const dispose = await ssrThenHydrate(
+      () =>
+        Suspend({
+          fallback: "loading",
+          children: () => {
+            effect(() => {
+              count.get()
+              runs++
+            })
+            return jsx("b", { children: "ok" })
+          },
+        }),
+      container,
+    )
+    expect(container.textContent).toBe("ok")
+    expect(runs).toBe(1)
+    dispose()
+    count.set(1)
+    await flush()
+    expect(runs).toBe(1)
   })
 })

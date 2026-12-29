@@ -4,6 +4,8 @@ import { jsx, cleanupWatchers } from "../src/jsx-runtime"
 import { Show, For, Suspend, ErrorBoundary } from "../src/flow"
 import { Signal } from "signal-polyfill"
 import { createSignal } from "../src/signal"
+import { effect } from "@kikojs/signal"
+import { isReactiveNode } from "../src/reactive"
 
 beforeAll(async () => {
   await import("./setup")
@@ -579,5 +581,414 @@ describe("static branch retention", () => {
     count.set(2)
     await flush()
     expect(el.textContent).toBe("2")
+  })
+})
+
+describe("Show — D3 lifecycle, fallback thunks, diagnostics", () => {
+  it("re-runs function children on truthy -> truthy changes with the new value", async () => {
+    const n = createSignal(1)
+    const seen: number[] = []
+    const el = jsx("div", {
+      children: Show({
+        when: n,
+        fallback: "off",
+        children: (v: number) => {
+          seen.push(v)
+          return jsx("span", { children: `on:${v}` })
+        },
+      }),
+    }) as HTMLElement
+    expect(el.textContent).toBe("on:1")
+    expect(seen).toEqual([1])
+    n.set(2)
+    await flush()
+    expect(el.textContent).toBe("on:2")
+    expect(seen).toEqual([1, 2])
+  })
+
+  it("passes the current falsy condition to a function fallback and re-runs it while falsy", async () => {
+    const cond = createSignal<number | false | null>(0)
+    const seen: unknown[] = []
+    const el = jsx("div", {
+      children: Show({
+        when: cond,
+        children: (v: number) => jsx("span", { children: `on:${v}` }),
+        fallback: v => {
+          seen.push(v)
+          return jsx("span", { children: `off:${String(v)}` })
+        },
+      }),
+    }) as HTMLElement
+    expect(el.textContent).toBe("off:0")
+    cond.set(false)
+    await flush()
+    expect(el.textContent).toBe("off:false")
+    cond.set(null)
+    await flush()
+    expect(el.textContent).toBe("off:null")
+    cond.set(5)
+    await flush()
+    expect(el.textContent).toBe("on:5")
+    cond.set(0)
+    await flush()
+    expect(el.textContent).toBe("off:0")
+    // Falsy -> falsy notifications re-run the fallback thunk (no short-circuit).
+    expect(seen).toEqual([0, false, null, 0])
+  })
+
+  it("disposes a function fallback's owner when the branch swaps out", async () => {
+    const when = createSignal(false)
+    const count = createSignal(0)
+    let runs = 0
+    const el = jsx("div", {
+      children: Show({
+        when,
+        children: "on",
+        fallback: () => {
+          effect(() => {
+            count.get()
+            runs++
+          })
+          return jsx("span", { children: "off" })
+        },
+      }),
+    }) as HTMLElement
+    expect(el.textContent).toBe("off")
+    expect(runs).toBe(1)
+    when.set(true)
+    await flush()
+    expect(el.textContent).toBe("on")
+    count.set(1)
+    await flush()
+    expect(runs).toBe(1)
+  })
+
+  it("disposes a function child's owner when the truthiness flips", async () => {
+    const when = createSignal(true)
+    const count = createSignal(0)
+    let runs = 0
+    const el = jsx("div", {
+      children: Show({
+        when,
+        fallback: "off",
+        children: () => {
+          effect(() => {
+            count.get()
+            runs++
+          })
+          return jsx("span", { children: "on" })
+        },
+      }),
+    }) as HTMLElement
+    expect(el.textContent).toBe("on")
+    expect(runs).toBe(1)
+    when.set(false)
+    await flush()
+    expect(el.textContent).toBe("off")
+    count.set(1)
+    await flush()
+    expect(runs).toBe(1)
+  })
+
+  it("keeps a static fallback's bindings alive while a function child toggles", async () => {
+    const when = createSignal(true)
+    const label = createSignal("a")
+    const fallback = jsx("span", { children: label })
+    const el = jsx("div", {
+      children: Show({
+        when,
+        fallback,
+        children: () => jsx("b", { children: "on" }),
+      }),
+    }) as HTMLElement
+    expect(el.textContent).toBe("on")
+    when.set(false)
+    await flush()
+    expect(el.textContent).toBe("a")
+    when.set(true)
+    await flush()
+    expect(el.textContent).toBe("on")
+    when.set(false)
+    await flush()
+    expect(el.textContent).toBe("a")
+    label.set("b")
+    await flush()
+    expect(el.textContent).toBe("b")
+  })
+
+  it("keeps static children's bindings alive when a function fallback is shown in between", async () => {
+    const when = createSignal(true)
+    const label = createSignal("a")
+    const el = jsx("div", {
+      children: Show({
+        when,
+        fallback: () => jsx("i", { children: "fb" }),
+        children: jsx("span", { children: label }),
+      }),
+    }) as HTMLElement
+    expect(el.textContent).toBe("a")
+    when.set(false)
+    await flush()
+    expect(el.textContent).toBe("fb")
+    when.set(true)
+    await flush()
+    expect(el.textContent).toBe("a")
+    // The static children were retained across the function fallback: their
+    // inner signal binding must still be live after re-show.
+    label.set("b")
+    await flush()
+    expect(el.textContent).toBe("b")
+    when.set(false)
+    await flush()
+    expect(el.textContent).toBe("fb")
+    when.set(true)
+    await flush()
+    expect(el.textContent).toBe("b")
+  })
+
+  it("uses JS truthiness for when (NaN, 0n, -0, '' are falsy)", () => {
+    for (const falsy of [NaN, 0n, -0, "", 0, false, null, undefined]) {
+      const el = jsx("div", {
+        children: Show({ when: falsy, fallback: "off", children: "on" }),
+      }) as HTMLElement
+      expect(el.textContent).toBe("off")
+    }
+    for (const truthy of [1, 1n, "x", true, {}, []]) {
+      const el = jsx("div", {
+        children: Show({ when: truthy, fallback: "off", children: "on" }),
+      }) as HTMLElement
+      expect(el.textContent).toBe("on")
+    }
+  })
+
+  it("rejects a plain getter function as when", () => {
+    const s = createSignal(true)
+    expect(() => Show({ when: (() => s.get()) as never, children: "x" })).toThrow(
+      /<Show> when=\.\.\. received a plain function/,
+    )
+  })
+})
+
+describe("For — D3 accessors, diagnostics, duplicate keys", () => {
+  it("keyed children receive branded item/index accessors that bind directly", async () => {
+    // String items with a stable prefix key: the item VALUE is renderable, so
+    // `{item}` binds directly and updates in place when the key's value changes.
+    const list = createSignal(["1:a", "2:b"])
+    const shapes: {
+      item?: { callable: boolean; branded: boolean; get: string; hasSignal: boolean }
+      index?: { callable: boolean; branded: boolean; get: number; hasSignal: boolean }
+    } = {}
+    const el = jsx("ul", {
+      children: For({
+        each: list,
+        getKey: value => value.slice(0, value.indexOf(":")),
+        children: (item, index) => {
+          if (shapes.item === undefined) {
+            shapes.item = {
+              callable: typeof item === "function",
+              branded: isReactiveNode(item),
+              get: item.get(),
+              hasSignal: item.signal.get() !== undefined,
+            }
+          }
+          if (shapes.index === undefined) {
+            shapes.index = {
+              callable: typeof index === "function",
+              branded: isReactiveNode(index),
+              get: index.get(),
+              hasSignal: index.signal.get() === 0,
+            }
+          }
+          // Direct binding: `{item}` / `{index}` are recognised via isSignal.
+          return jsx("li", { children: [item, ":", index] })
+        },
+      }),
+    }) as HTMLElement
+    const texts = () => Array.from(el.querySelectorAll("li")).map(li => li.textContent)
+    const sync = async (): Promise<void> => {
+      await flush()
+      await flush()
+    }
+    expect(texts()).toEqual(["1:a:0", "2:b:1"])
+    expect(shapes.item).toEqual({ callable: true, branded: true, get: "1:a", hasSignal: true })
+    expect(shapes.index).toEqual({ callable: true, branded: true, get: 0, hasSignal: true })
+
+    // In-place value update: item binding updates, children do not re-run.
+    list.set(["1:A", "2:b"])
+    await sync()
+    expect(texts()).toEqual(["1:A:0", "2:b:1"])
+
+    // Reorder: both item and index bindings update in place.
+    list.set(["2:b", "1:A"])
+    await sync()
+    expect(texts()).toEqual(["2:b:0", "1:A:1"])
+  })
+
+  it("keyed item accessor also supports item() and .get() in derived bindings", async () => {
+    const list = createSignal([
+      { id: 1, v: "a" },
+      { id: 2, v: "b" },
+    ])
+    let accessor: unknown = undefined
+    const el = jsx("ul", {
+      children: For({
+        each: list,
+        getKey: item => item.id,
+        children: item => {
+          if (accessor === undefined) accessor = item
+          const text = new Signal.Computed(() => `${item().v}:${item.get().id}`)
+          return jsx("li", { children: text })
+        },
+      }),
+    }) as HTMLElement
+    const texts = () => Array.from(el.querySelectorAll("li")).map(li => li.textContent)
+    const sync = async (): Promise<void> => {
+      await flush()
+      await flush()
+    }
+    expect(texts()).toEqual(["a:1", "b:2"])
+    list.set([
+      { id: 1, v: "A" },
+      { id: 2, v: "b" },
+    ])
+    await sync()
+    expect(texts()).toEqual(["A:1", "b:2"])
+    // item() and item.get() read the same per-key state.
+    const a = accessor as { (): { v: string; id: number }; get(): { v: string; id: number } }
+    expect(a()).toEqual({ id: 1, v: "A" })
+    expect(a.get()).toEqual({ id: 1, v: "A" })
+  })
+
+  it("identity-mode index is reactive and updates on reorder without re-running children", async () => {
+    const a = { id: 1 }
+    const b = { id: 2 }
+    const c = { id: 3 }
+    const list = createSignal([a, b])
+    const runs: number[] = []
+    const itemTypes: string[] = []
+    const shapes: {
+      index?: { callable: boolean; branded: boolean; get: number; hasSignal: boolean }
+    } = {}
+    const el = jsx("ul", {
+      children: For({
+        each: list,
+        children: (item, index) => {
+          runs.push(item.id)
+          itemTypes.push(typeof item)
+          if (shapes.index === undefined) {
+            shapes.index = {
+              callable: typeof index === "function",
+              branded: isReactiveNode(index),
+              get: index.get(),
+              hasSignal: index.signal.get() === 0,
+            }
+          }
+          // item is the raw value; index is directly bindable.
+          return jsx("li", { children: [`${item.id}@`, index] })
+        },
+      }),
+    }) as HTMLElement
+    const texts = () => Array.from(el.querySelectorAll("li")).map(li => li.textContent)
+    const sync = async (): Promise<void> => {
+      await flush()
+      await flush()
+    }
+    expect(texts()).toEqual(["1@0", "2@1"])
+    expect(runs).toEqual([1, 2])
+    expect(itemTypes).toEqual(["object", "object"])
+    expect(shapes.index).toEqual({ callable: true, branded: true, get: 0, hasSignal: true })
+
+    // Reorder only: nodes move, index bindings update, children do not re-run.
+    list.set([b, a])
+    await sync()
+    expect(texts()).toEqual(["2@0", "1@1"])
+    expect(runs).toEqual([1, 2])
+
+    // Remove a, insert c: only c's children runs; surviving b's index moves.
+    list.set([c, b])
+    await sync()
+    expect(texts()).toEqual(["3@0", "2@1"])
+    expect(runs).toEqual([1, 2, 3])
+  })
+
+  it("rejects a plain getter function as each", () => {
+    const list = createSignal([1])
+    expect(() =>
+      For({
+        each: (() => list.get()) as unknown as number[],
+        children: (n: number) => jsx("li", { children: String(n) }),
+      }),
+    ).toThrow(/<For> each=\.\.\. received a plain function/)
+  })
+
+  it("keyed duplicate keys throw a TypeError up front (client render)", () => {
+    const list = createSignal([{ id: 1 }, { id: 1 }])
+    let childCalls = 0
+    expect(() =>
+      For({
+        each: list,
+        getKey: item => item.id,
+        children: item => {
+          childCalls++
+          return jsx("li", { children: String(item().id) })
+        },
+      }),
+    ).toThrow(TypeError)
+    expect(childCalls).toBe(0)
+    expect(() =>
+      For({
+        each: list,
+        getKey: item => item.id,
+        children: item => jsx("li", { children: String(item().id) }),
+      }),
+    ).toThrow(/duplicate key 1 at index 1 \(first used at index 0\)/)
+  })
+
+  it("accepts a keyed item accessor directly as Show.when", async () => {
+    const flags = createSignal([true, false])
+    const el = jsx("div", {
+      children: For({
+        each: flags,
+        getKey: (_value, i) => i,
+        children: item => Show({ when: item, fallback: "off", children: "on" }),
+      }),
+    }) as HTMLElement
+    const sync = async (): Promise<void> => {
+      await flush()
+      await flush()
+    }
+    expect(el.textContent).toBe("onoff")
+    flags.set([false, true])
+    await sync()
+    expect(el.textContent).toBe("offon")
+  })
+
+  it("accepts a keyed item accessor directly as a nested For.each source", async () => {
+    const rows = createSignal([
+      ["k1", "a"],
+      ["k2", "b"],
+    ])
+    const el = jsx("div", {
+      children: For({
+        each: rows,
+        getKey: row => row[0],
+        children: row =>
+          For({
+            each: row,
+            children: tag => jsx("span", { children: tag }),
+          }),
+      }),
+    }) as HTMLElement
+    const sync = async (): Promise<void> => {
+      await flush()
+      await flush()
+    }
+    expect(el.textContent).toBe("k1ak2b")
+    rows.set([
+      ["k1", "A"],
+      ["k2", "b"],
+    ])
+    await sync()
+    expect(el.textContent).toBe("k1Ak2b")
   })
 })

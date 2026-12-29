@@ -689,6 +689,10 @@ render(
             <strong>组件删除：</strong>本轮模块求值未重新注册的组件会被卸载并清理 watcher。
           </li>
         </ul>
+        <p class="note">
+          <code>@kikojs/signal</code> 与 <code>@kikojs/dom</code> 的 <code>createSignal</code>{" "}
+          都接入同一 HMR 注册表（组件内部按创建序恢复旧值、模块级复用旧信号对象），行为一致。
+        </p>
       </section>
 
       <section id="example" class="api-section">

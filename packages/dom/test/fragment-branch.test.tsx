@@ -128,6 +128,28 @@ describe("DocumentFragment branch values", () => {
     expect(el.textContent).toBe("panel")
   })
 
+  it("Show: function fallback returns a fragment, flips both ways", async () => {
+    const cond = createSignal(false)
+    const el = mount(
+      jsx("div", {
+        children: Show({
+          when: cond,
+          fallback: () => Fragment({ children: "fallback" }),
+          children: "truthy",
+        }),
+      }),
+    )
+    expect(el.textContent).toBe("fallback")
+    cond.set(true)
+    await flush()
+    await flush()
+    expect(el.textContent).toBe("truthy")
+    cond.set(false)
+    await flush()
+    await flush()
+    expect(el.textContent).toBe("fallback")
+  })
+
   it("For: fragment entry removed", async () => {
     const items = createSignal([1, 2])
     const el = mount(
@@ -180,6 +202,24 @@ describe("DocumentFragment branch values", () => {
       jsx("div", {
         children: Suspend({
           fallback: Fragment({ children: "loading" }),
+          children: promise,
+        }),
+      }),
+    )
+    expect(el.textContent).toBe("loading")
+    resolve(jsx("span", { children: "loaded" }))
+    await promise
+    await flush()
+    await flush()
+    expect(el.textContent).toBe("loaded")
+  })
+
+  it("Suspend: fallback thunk returns a fragment", async () => {
+    const { promise, resolve } = Promise.withResolvers<Node>()
+    const el = mount(
+      jsx("div", {
+        children: Suspend({
+          fallback: () => Fragment({ children: "loading" }),
           children: promise,
         }),
       }),

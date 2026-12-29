@@ -2,7 +2,7 @@
 import { describe, it, expect, beforeAll } from "bun:test"
 import { jsx } from "../src/jsx-runtime"
 import { render } from "../src/render"
-import { NoSSR } from "../src/flow"
+import { NoSSR, Show } from "../src/flow"
 import { isLazy, realizeLazy } from "../src/lazy-node"
 import { createSignal } from "../src/signal"
 import { toArray as childrenToArray, childTag, childProps } from "../src/children"
@@ -136,5 +136,19 @@ describe("children inspection tools — edge cases", () => {
     const lazy = jsx(Comp, { ref: () => {} })
     expect(isLazy(lazy)).toBe(true)
     expect(childTag(lazy)).toBe(Comp)
+  })
+})
+
+describe("function children protocol", () => {
+  it("control-flow thunks are accepted where plain element value slots reject plain functions", () => {
+    const host = document.createElement("div")
+    render(
+      jsx("div", {
+        children: Show({ when: true, children: () => jsx("p", { children: "show" }) }),
+      }),
+      host,
+    )
+    expect(host.textContent).toBe("show")
+    expect(() => jsx("div", { children: () => "nope" })).toThrow(/plain function/)
   })
 })

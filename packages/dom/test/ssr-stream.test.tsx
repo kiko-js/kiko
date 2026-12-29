@@ -762,3 +762,75 @@ describe("renderToStream — replacement script execution", () => {
     }
   })
 })
+
+describe("renderToStream — D3 control-flow thunks and accessors", () => {
+  it("accepts a Suspend children thunk (called once) in stream mode", async () => {
+    let calls = 0
+    const html = await streamToString(
+      renderToStream(() =>
+        Suspend({
+          fallback: "loading",
+          children: () => {
+            calls++
+            return Promise.resolve(jsx("b", { children: "done" }))
+          },
+        }),
+      ),
+    )
+    expect(calls).toBe(1)
+    expect(html).toContain("<!--suspend-->")
+    expect(html).toContain("<b>done</b>")
+  })
+
+  it("evaluates a Suspend fallback thunk once even when the promise rejects", async () => {
+    const original = globalThis.reportError
+    // @ts-ignore
+    globalThis.reportError = () => {}
+    let fallbackCalls = 0
+    try {
+      const html = await streamToString(
+        renderToStream(() =>
+          Suspend({
+            fallback: () => {
+              fallbackCalls++
+              return jsx("p", { children: "loading" })
+            },
+            children: Promise.reject(new Error("boom")),
+          }),
+        ),
+      )
+      expect(html).toContain("<p>loading</p><!--/suspend-fallback-->")
+      expect(html).toContain("<template data-kiko-suspend=")
+      expect(fallbackCalls).toBe(1)
+    } finally {
+      // @ts-ignore
+      globalThis.reportError = original
+    }
+  })
+
+  it("keyed For direct item/index bindings stream the same signal markers", async () => {
+    const html = await streamToString(
+      renderToStream(() =>
+        For({
+          each: ["a", "b"],
+          getKey: item => item,
+          children: (item, index) => jsx("li", { children: [item, ":", index] }),
+        }),
+      ),
+    )
+    expect(html).toBe(`<!--for--><li><!---->a:<!---->0</li><li><!---->b:<!---->1</li>`)
+  })
+
+  it("Show passes the falsy condition to a function fallback in stream mode", async () => {
+    const html = await streamToString(
+      renderToStream(() =>
+        Show({
+          when: false,
+          children: "on",
+          fallback: (v: unknown) => jsx("i", { children: `off:${String(v)}` }),
+        }),
+      ),
+    )
+    expect(html).toBe(`<!--show--><i>off:false</i>`)
+  })
+})

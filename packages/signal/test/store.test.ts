@@ -173,12 +173,21 @@ test("circular references do not cause infinite loops", () => {
   circular.self = circular
   const store = createStore({ data: circular })
 
-  expect(store.data.get()).toBe(circular)
-  expect(store.data.self!.get()).toBe(circular)
+  // Initial state is deep-cloned: the snapshot is a cyclic clone and the
+  // caller's object stays untouched/unfrozen.
+  const snapshot = store.data.get()
+  expect(snapshot).not.toBe(circular)
+  expect(snapshot.a).toBe(1)
+  expect(snapshot.self).toBe(snapshot)
+  expect(Object.isFrozen(snapshot)).toBe(true)
+  expect(Object.isFrozen(circular)).toBe(false)
+  expect(store.data.self!.get()).toBe(snapshot)
 
   store.data.a.set(2)
   expect(store.data.a.get()).toBe(2)
-  expect(store.data.self!.get()).toBe(circular)
+  expect(store.data.get().a).toBe(2)
+  // The caller's input is never mutated by store writes.
+  expect(circular.a).toBe(1)
 })
 
 test("self-referencing store path is handled", () => {
@@ -295,7 +304,10 @@ test("STORE_RAW exposes the raw root even when data keys collide with the API", 
   const raw = { get: 1, set: 2, signal: 3, then: 4 }
   const store = createStore(raw)
 
-  expect(store[STORE_RAW]).toBe(raw)
+  // The internal root is a defensive clone of the initial state (so freezing
+  // snapshots never freezes caller objects); STORE_RAW still exposes it.
+  expect(store[STORE_RAW]).toEqual(raw)
+  expect(store[STORE_RAW]).not.toBe(raw)
   // API surface still shadows the colliding data keys
   expect(typeof store.get).toBe("function")
   expect(typeof store.set).toBe("function")
@@ -571,4 +583,106 @@ test("shrinking an array via length detaches pruned index proxies", () => {
   expect(third.get()).toBeUndefined()
   expect(() => third.set(9)).toThrow(/detached/)
   expect(store.get().items).toEqual([1])
+})
+
+test("S3: initial plain containers are deep-cloned so get() never freezes caller input", () => {
+  const input = {
+    user: { name: "Alice" },
+    items: [{ id: 1 }, { id: 2 }],
+  }
+  const store = createStore(input)
+
+  const snapshot = store.get()
+  expect(Object.isFrozen(snapshot)).toBe(true)
+  expect(Object.isFrozen(input)).toBe(false)
+  expect(Object.isFrozen(input.user)).toBe(false)
+  expect(Object.isFrozen(input.items)).toBe(false)
+  expect(Object.isFrozen(input.items[0])).toBe(false)
+
+  // Snapshot is a clone, not the caller's objects.
+  expect(snapshot).not.toBe(input)
+  expect(store.user.get()).not.toBe(input.user)
+  expect(store.items.get()).not.toBe(input.items)
+  // Snapshot identity semantics: repeated reads at the same state are stable.
+  expect(store.get()).toBe(snapshot)
+  expect(store.user.get()).toBe(snapshot.user)
+
+  // Store writes never mutate the caller's input.
+  store.user.name.set("Bob")
+  store.items.set([{ id: 9 }])
+  expect(input.user.name).toBe("Alice")
+  expect(input.items).toEqual([{ id: 1 }, { id: 2 }])
+  expect(store.user.name.get()).toBe("Bob")
+  // A write replaces the root snapshot, as before.
+  expect(store.get()).not.toBe(snapshot)
+})
+
+test("S3: cloning preserves refs, opaque terminals, and nested containers", () => {
+  const inner = { x: 1 }
+  const date = new Date("2020-01-01T00:00:00Z")
+  const map = new Map([["a", 1]])
+  const nested = { list: [1, 2] }
+  const store = createStore({
+    r: ref(inner),
+    date,
+    map,
+    nested,
+  })
+
+  // Refs and opaque terminals keep their identity.
+  expect(store.r.get()).toBe(inner)
+  expect(store.date.get()).toBe(date)
+  expect(store.map.get()).toBe(map)
+
+  // Plain containers are cloned.
+  expect(store.nested.get()).not.toBe(nested)
+  expect(store.nested.list.get()).toEqual([1, 2])
+  expect(Object.isFrozen(nested)).toBe(false)
+})
+
+test("store nodes are branded reactive nodes accepted by isSignal", () => {
+  const store = createStore({ user: { name: "Alice" } })
+  expect(isSignal(store)).toBe(true)
+  expect(isSignal(store.user)).toBe(true)
+  expect(isSignal(store.user.name)).toBe(true)
+  expect(isSignal(store.user.name.signal)).toBe(true)
+  // The brand is reachable through the `has` trap too.
+  expect(Symbol.for("kiko.reactive-node") in store).toBe(true)
+  expect(Symbol.for("kiko.reactive-node") in store.user).toBe(true)
+  // Branding does not shadow the data/API surface.
+  expect(typeof store.user.get).toBe("function")
+  expect(typeof store.user.set).toBe("function")
+  expect(store.user.name.get()).toBe("Alice")
+})
+
+test("direct assignment throws a clear TypeError naming the path and alternatives", () => {
+  const store = createStore({ user: { name: "Alice" }, count: 1 })
+
+  expect(() => {
+    ;(store as unknown as Record<string, unknown>).count = 2
+  }).toThrow(/cannot assign directly to store\.count/)
+  expect(() => {
+    ;(store as unknown as Record<string, unknown>).count = 2
+  }).toThrow(/store\.count\.set\(value\)/)
+  expect(() => {
+    ;(store as unknown as Record<string, unknown>).count = 2
+  }).toThrow(/store\.count\.signal\.set\(value\)/)
+
+  const user = store.user as unknown as { name: string }
+  expect(() => {
+    user.name = "Bob"
+  }).toThrow(TypeError)
+  expect(() => {
+    user.name = "Bob"
+  }).toThrow(/cannot assign directly to store\.user\.name/)
+  expect(() => {
+    user.name = "Bob"
+  }).toThrow(/store\.user\.name\.set\(value\)/)
+  expect(() => {
+    user.name = "Bob"
+  }).toThrow(/store\.user\.name\.signal\.set\(value\)/)
+
+  // Nothing was mutated by the failed assignments.
+  expect(store.count.get()).toBe(1)
+  expect(store.user.name.get()).toBe("Alice")
 })

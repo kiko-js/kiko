@@ -12,7 +12,10 @@ import { untrack } from "./scheduler"
  * `data` 的初值。`source` 抛错会进入 `error` 态并结束 loading。
  *
  * 在 effect 或组件内创建时随作用域/组件 owner 自动 dispose（`onCleanup`）；
- * 其它顶层位置需手动调用 `dispose()`。
+ * 其它顶层位置需手动调用 `dispose()`。`autoDispose: false` 可显式关闭这条
+ * 自动释放（此时即使位于 effect / 组件内也必须手动 `dispose()`）。
+ * 服务端渲染批次内 effect 不执行（见 `effect()`），因此默认不会在 SSR 渲染
+ * 期间发起拉取；需要服务端数据时请在渲染外显式 `load()` 或使用手动模式。
  */
 export interface ResourceOptions<T> {
   /** 首次加载完成前 `data` 的值 */
@@ -20,12 +23,20 @@ export interface ResourceOptions<T> {
   /** 依赖源 getter：其信号依赖变化时自动重新拉取 */
   source?: () => unknown
   /**
-   * 手动模式：不创建自动监听 source 的 effect，改由调用方通过
-   * `load()` / `refetch()` 显式驱动拉取，也不随组件 owner 自动 dispose
-   * （由调用方负责 `dispose()`）。路由 loader 需要在提交导航前等待结果、
-   * 且不希望中间态提前暴露时使用。
+   * 手动模式：只关闭「自动监听 source 的 effect / 自动拉取」，改由调用方通过
+   * `load()` / `refetch()` 显式驱动拉取。**不**影响归属释放：默认仍随所在
+   * effect scope / 组件 owner 自动 `dispose()`（见 `autoDispose`）；在顶层
+   * 创建时没有 owner，`onCleanup` 为 no-op，需要调用方自行 `dispose()`。
+   * 路由 loader 需要在提交导航前等待结果、且不希望中间态提前暴露时使用。
    */
   manual?: boolean
+  /**
+   * 是否随所在 effect scope / 组件 owner 自动 `dispose()`（通过 `onCleanup`），
+   * 默认 `true`；`manual: true` 时同样生效。`false` 时不登记清理，调用方必须
+   * 自行 `dispose()`。在 effect / 组件之外创建时 `onCleanup` 是 no-op，此选项
+   * 无实际影响。
+   */
+  autoDispose?: boolean
 }
 
 /** 传给 fetcher 的请求上下文：`signal` 在中止/新请求/refetch/dispose 时触发。 */
@@ -134,16 +145,18 @@ export function createResource<T>(
     stop()
   }
 
-  // 手动模式不建自动 effect（也不会被组件 owner 自动释放）：由调用方显式
-  // load()/refetch() 与 dispose()。自动模式保持既有的 source 驱动语义。
+  // 手动模式不建自动 effect：由调用方显式 load()/refetch()。自动模式保持
+  // 既有的 source 驱动语义。
   const stop = options.manual
     ? () => {}
     : effect(() => {
         void startRun()
       })
-  if (!options.manual) {
+  if (options.autoDispose !== false) {
     // Inside an effect: dispose when the effect re-runs/disposes. Inside a
-    // component (no effect scope): dispose with the component owner.
+    // component (no effect scope): dispose with the component owner. Outside
+    // both, onCleanup is a no-op. Applies to manual mode too: `manual` only
+    // turns off auto-fetch/subscription, not ownership cleanup.
     onCleanup(dispose)
   }
 

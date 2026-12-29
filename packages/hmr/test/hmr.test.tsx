@@ -4,7 +4,7 @@ import { describe, it, expect, beforeAll, afterAll } from "bun:test"
 import { installHmr } from "@kikojs/dom/hmr"
 import { getHmrRegistry, type KikoHmrRegistry } from "@kikojs/hmr"
 import { createSignal } from "@kikojs/dom"
-import { effect } from "@kikojs/signal"
+import { createSignal as createSignalFromSignal, effect } from "@kikojs/signal"
 import { render, Suspend } from "@kikojs/dom"
 import { jsx } from "@kikojs/dom/jsx-runtime"
 import { Signal } from "signal-polyfill"
@@ -105,6 +105,26 @@ describe("hmr registry", () => {
     }
     try {
       const signal = createSignal(1)
+      expect(calls).toBe(1)
+      expect(signal.get()).toBe(101)
+    } finally {
+      g[key] = saved
+    }
+  })
+
+  it("lets @kikojs/signal createSignal() reuse a signal from the global registry", () => {
+    const key = Symbol.for("kiko:hmr")
+    const g = globalThis as Record<symbol, unknown>
+    const saved = g[key]
+    let calls = 0
+    g[key] = {
+      takeSignal(initial: unknown) {
+        calls++
+        return new Signal.State((initial as number) + 100)
+      },
+    }
+    try {
+      const signal = createSignalFromSignal(1)
       expect(calls).toBe(1)
       expect(signal.get()).toBe(101)
     } finally {
