@@ -4,6 +4,7 @@ import {
   pathsEqual,
   redirect,
   redirectReplace,
+  notFound,
   navigateFrom,
 } from "@kikojs/router"
 import type { RouterInstance } from "@kikojs/router"
@@ -18,6 +19,7 @@ pathsEqual("/a?x=1", "/a/") // true —— 忽略查询串与尾部斜杠
 
 redirect("/login") // { path: "/login" } —— push 语义
 redirectReplace("/login") // { path: "/login", replace: true } —— replace 语义
+notFound({ id: "42" }) // loader 抛出 / 返回时以 404 落定并渲染 catch-all
 
 // navigateFrom 绑定 router，返回导航函数（组件内请用 useNavigate() hook）
 const navigate = navigateFrom(router)

@@ -5,7 +5,7 @@ description: >-
   嵌套对象惰性包裹、链式访问。读取用 .get()（返回 deepFreeze 只读快照）或用
   可调用节点，写入只能用 .set()（代理赋值会抛错）；ref 阻止递归深入；
   .signal 用于 JSX 桥接（ref 之下为 undefined）；STORE_RAW 为逃生通道。
-  适合复杂表单、深层配置等需要按属性精准响应的状态。
+  store 节点本身是响应式节点，可直接用于 JSX / Show / For / props。
 type: sub-skill
 library: kiko
 requires:
@@ -41,8 +41,15 @@ store.count.set(store.count.get() + 1) // 注意：store 的 set 不支持函数
 // 可调用节点：store() 等价 store.get()
 store.user.age() // 35
 
-// JSX 桥接：把 .signal 传给子节点/属性即自动订阅
+// store 节点本身就是响应式节点（isSignal 识别），可直接放进 JSX / Show / For / props
 const user = (
+  <div>
+    {store.name} / {store.user.role}
+  </div>
+)
+
+// .signal 仍暴露该路径的底层 Signal.State，同样可用于绑定
+const legacy = (
   <div>
     {store.name.signal} / {store.user.role.signal}
   </div>
@@ -51,6 +58,10 @@ const user = (
 // 细粒度派生
 const decade = computed(() => Math.floor(store.user.age.get() / 10))
 ```
+
+- `createStore` 会对初始输入的普通对象 / 数组做**深克隆**（循环引用重建为循环），因此 `.get()` 的 deepFreeze 不会冻结调用方传入的对象；`ref()` 与不透明终结点（类实例、Date、Map…）按引用保留。
+- 数组写入：索引与 `store.items.length.set(n)` 都受支持（截断/扩展并联动 `length` 与受影响的索引信号）；非索引 key 写入抛 `TypeError`；`push()` / `splice()` 等原生 mutator 明确抛错，请用 `store.items.set([...])`。
+- 旧代理在其路径被裁剪失效后（例如动态 key 被删除、数组缩短）会拒绝读写（`get()` 返回 `undefined`，`set()` 抛错）。
 
 ## 显式桥接：.signal / .get() / .set()
 
@@ -97,11 +108,11 @@ store[STORE_RAW] // 原始对象（每个节点都可达）
 
 ## 语义与陷阱
 
-- **写入只能用 `.set()`**：代理的 `set` trap 永远返回 `false`，`store.x = v` 在严格模式（ESM）下抛 `TypeError`。
-- **`.get()` 返回 deepFreeze 只读快照**：对普通对象/数组递归 `Object.freeze`（缓存，无克隆）。要修改只能走 `.set()`。
+- **写入只能用 `.set()` / `.signal.set()`**：代理的 `set` trap 永远抛 `TypeError`；`store.x = v` 在严格模式（ESM）下同样抛错。`computed` 内写 store 会在提交 root 前被拒绝，不留半提交状态。
+- **`.get()` 返回 deepFreeze 只读快照**：对普通对象/数组递归 `Object.freeze`（缓存复用、保留对象身份），冻结的是 store 内部克隆，不是调用方初始对象。要修改只能走 `.set()`。
 - **同值短路**：写入与当前值 `Object.is` 相等时不触发任何通知。
-- **数组 `length`**：`store.arr.length.get()` 可追踪，但 `store.arr.length.set(n)` 不会截断数组（会把 `"length"` 当数字解析为 `NaN`）——要改长度请整体 `store.arr.set(nextArray)`。
-- **方法式访问**：普通对象/数组上的原生函数会绑定实时值，如 `store.items.map(fn)` 操作当前数组，而不是游离代理节点。
-- **符号键**：数据 symbol 键正常；`Symbol.iterator` / `Symbol.asyncIterator` / `Symbol.toStringTag` 及 `then`/`catch`/`finally` 一律返回 `undefined`（防止 `await store` 挂起）。
-- **信号可见性**：`Signal.Computed` 订阅到的是路径信号；keyed `For` 的 index 因此做成 `Signal.State`（见 `kiko/control-flow`）。
+- **数组 `length`**：`store.arr.length.get()` 可追踪，`store.arr.length.set(n)` 会截断/扩展数组并联动索引信号；非法 length 抛 `TypeError`。
+- **方法式访问**：普通对象/数组上的原生函数会绑定实时值，如 `store.items.map(fn)` 操作当前数组，而不是游离代理节点；但数组 mutator（`push` / `pop` / `shift` / `unshift` / `splice` / `sort` / `reverse` / `fill` / `copyWithin`）一律抛错。
+- **符号键**：数据 symbol 键正常；`Symbol.iterator` / `Symbol.asyncIterator` / `Symbol.toStringTag` 及 `then`/`catch`/`finally` 一律返回 `undefined`（防止 `await store` 挂起）。`toJSON` 返回当前快照。
+- **响应式源**：`isSignal(store.name)` 为 `true`；store 节点可直接作为 `Show` 的 `when`、`For` 的 `each`、`watchValue` 的源与 JSX 绑定，watcher 会自动归一化到该路径的 signal。`For` 的 `item` / `index` 都是响应式访问器（见 `kiko/control-flow`）。
 - store 是纯状态容器，不含 `effect`/`computed` 定义（派生用独立函数完成）。

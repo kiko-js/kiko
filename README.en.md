@@ -122,7 +122,20 @@ createServer(toNodeListener(hmr)).listen(3000)
 
 Visit the project site: **https://kiko-js.github.io/kiko/**
 
-The site source lives in `docs/` (static HTML, with `guide.html` / `tutorial.html` / `signal.html` / `dom.html` / `router.html` / `hmr.html` / `examples.html` / `api.html`), built and deployed to GitHub Pages via GitHub Actions.
+The site source lives in `docs/` (static HTML entrypoints plus client-rendered kiko pages in `src/pages`, with `guide.html` / `tutorial.html` / `signal.html` / `dom.html` / `router.html` / `hmr.html` / `examples.html` / `api.html`), built and deployed to GitHub Pages via GitHub Actions.
+
+## AI Agents and Skills
+
+The repository maintains kiko usage skills in [Agent Skills](./skills/kiko/SKILL.md) format so AI coding agents can load them before generating or changing kiko code:
+
+- Start at [`skills/kiko/SKILL.md`](./skills/kiko/SKILL.md), then follow its Quick Decision Tree into the sub-skills: `signals` / `store` / `async` / `dom-rendering` / `control-flow` / `ssr` / `router` / `hmr` (located at `skills/kiko/<name>/SKILL.md`).
+- Skills are kept in sync with the current implementation: API semantics, lifecycle ownership, SSR / hydration boundaries, the router data layer, and common pitfalls. When behaviour, docs, or examples change, update the affected skill too.
+
+You can give an AI agent a prompt such as:
+
+> Before modifying any kiko-related code or example, read `skills/kiko/SKILL.md`, then load the relevant sub-skill for the task and follow its semantics and pitfalls.
+
+In other projects, point the agent at this repository's `skills/kiko/SKILL.md`, or copy / link `skills/kiko/` into the agent's skills directory (frontmatter names are `kiko` and `kiko/<name>`, and `requires` lists prerequisite skills).
 
 ## Development
 

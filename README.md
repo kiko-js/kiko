@@ -122,7 +122,20 @@ createServer(toNodeListener(hmr)).listen(3000)
 
 访问项目官网：**https://kiko-js.github.io/kiko/**
 
-官网源码位于 `docs/`（静态 HTML，含 `guide.html` / `tutorial.html` / `signal.html` / `dom.html` / `router.html` / `hmr.html` / `examples.html` / `api.html`），由 GitHub Actions 构建并部署到 GitHub Pages。
+官网源码位于 `docs/`（静态 HTML 入口 + `src/pages` 中由 kiko 客户端渲染的页面，含 `guide.html` / `tutorial.html` / `signal.html` / `dom.html` / `router.html` / `hmr.html` / `examples.html` / `api.html`），由 GitHub Actions 构建并部署到 GitHub Pages。
+
+## AI Agent 与 Skills
+
+仓库以 [Agent Skills](./skills/kiko/SKILL.md) 格式维护 kiko 的使用技能，供 AI 编程代理在生成或修改 kiko 代码前加载：
+
+- 入口是 [`skills/kiko/SKILL.md`](./skills/kiko/SKILL.md)；先读它，再按其中的 Quick Decision Tree 进入子技能：`signals` / `store` / `async` / `dom-rendering` / `control-flow` / `ssr` / `router` / `hmr`（路径为 `skills/kiko/<name>/SKILL.md`）。
+- 技能内容与当前实现保持同步，覆盖 API 语义、生命周期归属、SSR / 水合边界、路由数据层与常见陷阱；改动行为、文档或示例时请同步更新对应 skill。
+
+可以直接给 AI agent 这样的提示：
+
+> 修改任何 kiko 相关代码或示例前，先读取 `skills/kiko/SKILL.md`，再按任务加载对应子技能；以 skill 中的语义和陷阱为准。
+
+在其它项目中使用时，可以让 agent 直接读取本仓库的 `skills/kiko/SKILL.md`，或把 `skills/kiko/` 复制 / 链接到 agent 支持的 skills 目录（frontmatter 名称：`kiko` 与 `kiko/<name>`，`requires` 声明前置技能）。
 
 ## 开发
 

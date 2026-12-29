@@ -2,7 +2,7 @@
 name: kiko/signals
 description: >-
   kiko 的响应式核心：createSignal、computed（只读、禁止内部写信号）、
-  effect（微任务批量、错误隔离、可嵌套、清理作用域）、batch、untrack、
+  effect（微任务批量、错误隔离、可嵌套、清理作用域、SSR 跳过）、batch、untrack、
   on 依赖辅助、onCleanup、watchValue / toSignalValue / createWatcher。
   处理「如何声明可变状态、如何派生、如何跑副作用」。
 type: sub-skill
@@ -25,8 +25,11 @@ count.get() // 0
 count.set(1)
 count.set(v => v + 1) // 函数式写：基于当前值
 
-isSignal(count) // true；同时识别 State 与 Computed（鸭子类型，跨库副本也可识别）
+isSignal(count) // true；同时识别 State、Computed 与 kiko 响应式节点
 ```
+
+- `@kikojs/signal` 与 `@kikojs/dom` 的 `createSignal` 行为一致：都返回标准 `Signal.State`，并在加载了 `@kikojs/dom` 运行时后通过 `kiko:signal-hooks` 参与 **SSR 信号捕获/恢复** 与 **HMR 状态复用**；没有这些钩子时就是普通 `State`。
+- `isSignal` 识别：带 `Symbol.for("kiko.reactive-node")` 品牌的响应式节点（store 节点、`For` 访问器、路由快照）、polyfill 的 `State`/`Computed`、跨副本的同名构造，以及 get+set 鸭子类型对象；`Map` / `Set` / `Headers` / `URLSearchParams` 等集合对象被显式排除。
 
 ## 派生：computed
 
@@ -38,6 +41,7 @@ const double = computed(() => count.get() * 2) // Signal.Computed<number>
 
 - 惰性、按依赖缓存；依赖不变时重复 `.get()` 不重跑。
 - **只读**：在 `computed` 函数体内调用 `set()` 会抛 `Error("Signal writes are not allowed inside a computed")`。
+- `computed` 求值期间会清空作用域，`onCleanup` 不会泄漏到外层 effect / 组件 owner。
 - `derived` **已移除**（旧别名不再导出），一律用 `computed`。
 
 ## 副作用：effect
@@ -53,9 +57,10 @@ stop() // 幂等停止
 ```
 
 - 创建时**同步执行一次**；重跑是微任务批量 + 去重的：同一 flush 内多次写入只触发一次。
-- **错误隔离**：`fn` 抛错经宿主 `reportError` 上报，不阻断兄弟 effect 或后续重跑。
+- **错误隔离**：`fn` 抛错经宿主 `reportError` 上报，不阻断兄弟 effect 或后续重跑；连续自调度超过上限的 effect 被单独丢弃并报告循环依赖。
 - **清理**：返回式 cleanup 与 `onCleanup` 注册项在同一 scope 中按注册逆序执行；cleanup 在 `untrack` 内运行（其中的读取不成为依赖）；单个 cleanup 抛错被吞掉。
 - **嵌套 effect 归外层所有**：外层 effect 重跑 / dispose 时，自动 dispose 其上次运行中创建的内层 effect。
+- **SSR 跳过**：SSR 渲染窗口内 `effect` 不调用 `fn`、不注册 watcher，返回 no-op disposer。需要服务端数据时用 `createResource({ manual: true })` + `load()` 或路由 loader。
 
 ## 批量与不订阅
 
@@ -72,7 +77,7 @@ effect(() => {
 })
 ```
 
-`batch` 只推迟 effect 运行，不冻结 signal 值；嵌套安全，最外层退出时才 flush。
+`batch` 只推迟 effect 运行，不冻结 signal 值；嵌套安全，最外层退出时才 flush。**刷新仍在微任务中**：`batch()` 返回时副作用尚未同步执行。`batch` 只合并同步执行的部分，异步 `fn` 在 `await` 之后的写入不会被等待。
 
 ## 依赖辅助：on
 
@@ -104,13 +109,16 @@ effect(() => {
 ```ts
 import { toSignalValue, watchValue } from "@kikojs/signal"
 
-toSignalValue(x) // x 是信号则 .get()（会建立依赖追踪），否则原样返回
+toSignalValue(x) // x 是信号 / 响应式节点则 .get()（建立依赖追踪），否则原样返回
 
 const watcher = watchValue(count, v => console.log("value:", v)) // 变化时回调（微任务）
-watcher?.unwatch(count) // 手动停止；普通值则立即回调一次并返回 null
+watcher?.dispose() // 永久停止；也支持 watcher.unwatch(count)
 ```
 
-`watchValue` 内部按需重新武装，回调抛错经 `reportError` 上报后仍会 re-arm。
+- 对普通值立即回调一次并返回 `null`。
+- 信号 / 响应式节点（store 节点、`For` 访问器、路由快照）按需归一化为可监听信号后订阅；回调里读取原始源（store 快照保持冻结）。
+- 回调在微任务运行；抛错经 `reportError` 上报后仍会重新武装（`watch()` 无参，避免重复追加 source）。
+- 返回的 watcher 支持 `dispose()`；`unwatch()` 接受真实信号或原始响应式节点，移除最后一个 source 后 watcher 永久停止（队列中的微任务不会复活它）。
 
 ## 底层观察者：createWatcher
 
@@ -126,3 +134,4 @@ w.watch(count)
 - 在 effect/computed 之外读取信号不会建立依赖；组件体只执行一次，`.get()` 出现在组件体顶层只是一次快照。
 - 信号作为 JSX 子节点 / 属性直接传值即可自动绑定（见 `kiko/dom-rendering`），无需手动 `watchValue`。
 - `onCleanup` 与 `computed` 内的清理互不干扰：`computed` 内部会清空作用域，避免清理泄漏到外层 effect。
+- 异步回调（`await` 之后、事件处理器）里创建的 `effect` / `createResource` 不在组件 owner 内，需要自行调用返回的 `dispose()`。

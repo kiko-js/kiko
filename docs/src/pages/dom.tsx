@@ -822,12 +822,15 @@ render(<Card ref={node => console.log(node)} />, container)`}
           </li>
           <li>
             <strong>客户端专属：</strong>
-            <code>render</code> / <code>Router</code> / <code>ReactPortal</code> 在 SSR
-            模式下不可用。
+            <code>render</code> / <code>createPortal</code> / <code>ReactPortal</code> 在 SSR
+            模式下不可用；<code>Router</code> 支持 SSR，需配合 <code>createMemoryHistory</code> +{" "}
+            <code>withSSRRouter</code>（见 <a href="./router.html#ssr">router API 参考</a>）。
           </li>
           <li>
-            <strong>并发安全：</strong>SSR 运行时在服务端 bundle 中永久生效、无开关翻转，
-            多个并发渲染天然互不干扰。
+            <strong>并发安全：</strong>SSR 运行时与信号捕获/恢复槽位是进程级状态；HTTP
+            并发请求必须各自包进 <code>withSSRScope</code>（<code>renderToPage</code> /{" "}
+            <code>renderToStreamPage</code>{" "}
+            已内含），否则请求间的信号值会互相串扰。串行使用无需包裹。
           </li>
           <li>
             <strong>请求态（cookie / 登录）：</strong>渲染器是匿名的——在 <code>withSSRScope</code>{" "}

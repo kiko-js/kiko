@@ -1,6 +1,6 @@
 # @kikojs/router
 
-基于 `@kikojs/dom` 的声明式路由。支持 path / hash / memory 三种模式、嵌套路由、路由守卫、`Link` / `Outlet` 导航原语与路由 hooks。
+基于 `@kikojs/dom` 的声明式路由。支持 path / hash / memory 三种模式、嵌套路由、路由守卫、loader / head / 状态码、SSR 与水合、`Link` / `Outlet` 导航原语与路由 hooks。
 
 ## 安装
 
@@ -153,7 +153,7 @@ declare module "@kikojs/router" {
 
 路由记录的 `path` 传显式字面量泛型时，组件 props 的 `params` 按模式精确类型化：`RouteRecord<"/users/:id">` 的组件里 `params.id` 为 `string` 且拼错报错。`meta` 同样可通过扩展 `RouteMeta` 接口获得项目级类型。
 
-路由组件的 `props.params` / `props.query` / `props.location` 是响应式快照（`ReactiveSnapshot`）：可直接读字段（`props.params.id`）、调用 `()` 或 `.get()`，放进 `computed` / effect / 模板绑定即可随参数变化更新——同一路由身份下组件实例复用，不会因参数变化重建。
+路由组件的 `props.params` / `props.query` / `props.location` 与 hooks 一样是响应式快照（`ReactiveSnapshot`）：可调用（`props.params()`）、可 `.get()`，快照本身带响应式节点品牌（`isSignal` 识别），可直接作为 `Show` / `For` / JSX 绑定的源。**字段访问是时点快照**：`props.params.id` 或 `useParams().id` 只读当前值，不会建立后续更新；需要响应式字段时请写 `computed(() => useParams().id)`（或 effect 内读取）。同一路由身份下组件实例复用，不会因参数变化重建。
 
 ### 可注入的响应式 history
 
@@ -162,6 +162,11 @@ history 是独立的响应式事实源（`location` 为信号），三种实现�
 - `createPathHistory(base?)`——浏览器 History API；
 - `createHashHistory()`——URL hash；
 - `createMemoryHistory(initial?)`——纯内存条目栈，无 DOM 依赖，适用于测试、SSR 与非浏览器环境。
+
+适配器接口为 `kind`（`"path" | "hash" | "memory"`）、`location: Signal.State<HistoryLocation>`
+（唯一事实源）、`push` / `replace` / `go` / `back` / `forward`、
+`getEntryScroll` / `setEntryScroll`（供 `scrollBehavior` 使用）与 `dispose`。
+`HistoryLocation = { path, hash, state }`，其中 `path` 含 query，`hash` 不含 `#`。
 
 默认按 `mode` 自建并拥有其生命周期——`mode: "memory"` 直接得到纯内存路由，不触碰 URL，无需手动注入 history；需要指定初始路径或共享时才注入：
 
@@ -213,8 +218,8 @@ const router = createRouter({
 router 后一次性绑定（组件只跑一次，绑定值随组件生命周期），其后挂载的其他
 Router 不会串扰。
 
-服务端完整流程：**渲染前 `await router.ready`**（初始守卫/重定向落定，否则重定向页
-会按重定向前的内容输出），再用 **`withSSRRouter`**（`@kikojs/router/server`，
+服务端完整流程：**渲染前 `await router.ready`**（初始守卫、重定向与 loader 落定，
+否则重定向页会按重定向前的内容输出），再用 **`withSSRRouter`**（`@kikojs/router/server`，
 AsyncLocalStorage 实现）按请求绑定 router，同一进程并发渲染互不串扰：
 
 ```tsx
@@ -229,6 +234,14 @@ const router = createRouter({
 
 const html = await withSSRRouter(router, () => renderToFragment(() => <Outlet />))
 ```
+
+`await router.ready` 的结果为 `{ ...location, status, head, notFound }`，服务端据此
+设置 HTTP 状态码，并用 `renderHead(router)` 把 `<title>` / `<meta>` / `<link>` 注入
+`<head>`；loader 数据、状态码与 head 可通过 `renderRouterDataScript(router)`（或
+`renderRouterDataScriptFromData(serializeRouterData(router))`）输出为页面中的
+`<script id="kiko-router-data" type="application/json">`，客户端 `createRouter`
+自动扫描该脚本或通过 `hydrationData` 显式传入，路径与匹配链一致时直接采用而不重复
+执行 loader。
 
 ### 水合（hydrate）
 
@@ -259,11 +272,12 @@ const stop = hydrate(
   `router.ready` + HTTP 3xx）。
 
 也可以在 `<Outlet router={router} />` 显式传 prop（嵌套布局由此自动向子级传递）；
-但 `Link` 与 hooks 无法传 prop，建议统一走 `withSSRRouter`。
+但 `Link` 与 hooks 无法传 prop，建议统一走 `withSSRRouter`。客户端水合时按真实 URL
+重建 router，路由表需与服务端一致。
 
-**嵌套 `<Router>`**（微前端/子应用）建议用 thunk children——kiko 的 jsx 急切
-执行组件，普通 JSX children 会先于内层 Router 体运行，被信号兜底绑到外层；
-函数 children 延迟到内层渲染帧内求值，子树精确绑定：
+**嵌套 `<Router>`**（微前端/子应用）可直接使用词法 JSX children——惰性物化让
+children 在内层 Router 的渲染帧内求值并精确绑定；函数 children（thunk）作为兼容形态
+仍然支持。不要依赖外层 router 捕获内层子树：
 
 ```tsx
 <Router router={outer}>
@@ -279,9 +293,10 @@ const stop = hydrate(
 
 - **创建**：`createRouter(options)`（`mode: "path" | "hash" | "memory"`）、`getRouteProps`
 - **组件**：`Router`、`Link`、`Outlet`、`Navigate`
-- **Hooks**：`useRouter`、`useRoute`、`useParams`、`useQuery`、`useLocation`、`useIsActive`、`useMatch`、`useNavigate`
+- **Hooks**：`useRouter`、`tryUseRouter`、`useRoute`、`useParams`、`useQuery`、`useLocation`、`useIsActive`、`useMatch`、`useLoaderData`、`useNavigate`、`setActiveRouter`（仅客户端 / 测试）
 - **数据**：路由 `loader` / `head`、`useLoaderData`、`notFound`、`router.loaderData` / `head` / `status` / `notFound`、`renderHead`、`serializeRouterData`、`renderRouterDataScript`
-- **导航**：`useNavigate`、`redirect`、`redirectReplace`、`notFound`、`buildPath`
+- **导航**：`useNavigate`、`redirect`、`redirectReplace`、`buildPath`
+- **类型**：`defineRoutes`、`RoutePaths`、`RouteRecord`、`RouterPaths`（模块增强）、`RouteMeta`（模块增强）、`ReactiveSnapshot`
 - **守卫**：`createAuthGuard`、`combineGuards`
 - **历史**：`createPathHistory`、`createHashHistory`、`createMemoryHistory`
 - **SSR**：`withSSRRouter`（`@kikojs/router/server`）

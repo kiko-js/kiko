@@ -34,13 +34,13 @@ import { createSignal, render } from "@kikojs/dom"
 
 function Counter() {
   const count = createSignal(0)
-  return <button onClick={() => count.set(count() + 1)}>count: {count}</button>
+  return <button onClick={() => count.set(count.get() + 1)}>count: {count}</button>
 }
 
 render(<Counter />, document.getElementById("app")!)
 ```
 
-信号可以直接嵌入 children / props / 属性，更新时只重写对应的文本节点或属性；信号值为 `Node` 或数组时会触发 marker 锚定的子树替换（结构化响应式）。
+信号可以直接嵌入 children / props / 属性，更新时只重写对应的文本节点或属性；信号值为 `Node` 或数组时会触发 marker 锚定的子树替换（结构化响应式）。store 节点、`For` 的 `item` / `index` 访问器与路由 `ReactiveSnapshot` 也是带 `Symbol.for("kiko.reactive-node")` 品牌的响应式源，`isSignal` 识别它们，可直接用于 JSX / `Show` / `For` / props / `watchValue`。
 
 ## 惰性物化（lazy materialization）
 
@@ -61,18 +61,23 @@ render(<Card ref={node => console.log(node)} />, container)
 
 ## 控制流与扩展
 
-- `Show` / `For`：条件与列表渲染；`For` 无 `getKey` 时默认按条目引用复用节点（移动不重建、children 不重跑；重复条目回退整表重建），`getKey` 提供显式 key
+- `Show`：条件渲染。`when` 必须是值或信号 / 响应式节点（传 getter 函数抛 `TypeError`）；静态 children / fallback 换出期间保留绑定、换回复用，函数 children / fallback 是渲染 thunk，每次通知重跑并在换出时释放（函数 fallback 收到当前假值）。
+- `For`：列表渲染。无 `getKey` 时按条目身份（SameValueZero）复用节点，`index` 是响应式访问器、重排时就地更新；重复条目回退整表重建。显式 `getKey` 时按 key 复用，`item` 与 `index` 都是响应式访问器（可调用 / `.get()` / 直接 `{item}` 绑定），重复 key 在客户端、水合与 SSR 均抛 `TypeError`。
 - `ErrorBoundary`：渲染错误隔离。`children` 传函数是渲染 thunk，会被放进 `Signal.Computed`：thunk 内读取的 signal 是依赖，变化时 thunk 重跑并重建子树（因此直接传组件函数 `children: Comp` 且组件体读取 signal 时，组件函数也会重跑）。要保持「组件只执行一次」，用 JSX 占位写法 `<ErrorBoundary><Comp /></ErrorBoundary>`——组件体在 computed 之外物化并缓存，signal 只驱动其内部绑定；重试时也默认只重新挂载缓存节点。需要「重试即重新创建」时才把 `children` 写成函数。
-- `Suspend` / `lazy`：异步组件与代码分割
+- `Suspend` / `lazy`：异步组件与代码分割；`children` / `fallback` 都支持渲染 thunk，信号值变化时重新挂起并丢弃迟到的旧结果。
 - `Style`：作用域 CSS
 - `hydrate`：服务端 HTML 水合（配合 `@kikojs/dom/server` 的 `renderToFragment`）
 - `createPortal`：渲染到其他容器
 
 ## 行为语义与前提
 
-- **真值判定（SolidJS 风格）**：`false`、`null`、`undefined`、`""`、`0` 均为 falsy——`<Show when={0}>` 走 fallback。
-- **`For` 的条目复用**：无 `getKey` 时按条目引用（SameValueZero）复用——对象/函数按引用、原始值按值，移动不重建、children 不重跑；重复条目（同一引用或相同原始值出现两次）回退整表重建（children 全部重跑）。`getKey` 模式下 children 收到 accessor：存活的 key 原地更新绑定，children 函数每个 key 生命周期内至多跑一次。
-- **`Show` 的 children**：函数 children 在每次 `when` 变化且为真时重跑；静态 children 是同一批节点，切换分支时保留内部绑定，换回时复用，真值不变时不重插 DOM。
+- **真值判定（JS 真值）**：`false`、`null`、`undefined`、`""`、`0`、`0n`、`NaN` 均为 falsy——`<Show when={0}>` 走 fallback；`when` 传 getter 函数会抛 `TypeError`，请传信号 / 响应式节点 / `computed`。
+- **`For` 的条目复用**：无 `getKey` 时按条目身份（SameValueZero）复用——对象/函数按引用、原始值按值，移动不重建、children 不重跑，`index` 是响应式访问器；重复条目（同一引用或相同原始值出现两次）回退整表重建（children 全部重跑）。`getKey` 模式下 children 收到 `ReactiveAccessor<T>` item 与 `ReactiveAccessor<number>` index：存活的 key 原地更新绑定，children 函数每个 key 生命周期内至多跑一次；重复 key 抛 `TypeError`。对象字段用 `computed(() => item().field)` 保持响应式。
+- **`Show` 的 children**：函数 children / fallback 是渲染 thunk，在每次 `when` 通知时重跑（函数 fallback 收到当前假值）；静态 children / fallback 是同一批节点，切换分支时保留内部绑定与副作用，换回时复用，真值不变时不重插 DOM。
+- **函数不是普通值**：普通元素 / Fragment / `<style>` 的 children 槽位传普通函数会抛 `TypeError`；只有控制流组件接受渲染 thunk，事件处理器 / `ref` / `getKey` 等 prop 仍接受函数。
+- **props 与 `key`**：`style` 支持 camelCase 与 `--custom-properties` 并在更新时移除旧键；`dataset` 映射 `data-*` 并移除消失的键；`checked` / `selected` 走 IDL 属性并同步属性；`key` 已从 JSX 类型移除（kiko 不做 reconciliation，运行时忽略），列表复用请用 `For` 的 `getKey`。
+- **生命周期归属**：组件体内直接创建的 `effect` / `createResource` / `onCleanup` 归当前组件 owner，`render` / `hydrate` 卸载、For 条目移除、Show 函数分支换出或路由切换时自动释放；`onMount(fn)` 在渲染/插入栈之后的微任务运行，回调重新进入所属 owner；`ref` 在子节点追加后、文档连接前触发，对象 ref 卸载时清回 `null`。
+- **根与挂载**：`render(root, container)` / `hydrate(root, container, opts?)` 的 `root` 可传节点、片段、数组、信号、响应式节点或 thunk（`() => <App />`）；`render` 会清空容器，`hydrate` 不清空；SSR 渲染窗口内 `effect`、`createResource` 自动拉取与 `onMount` 不执行。
 - **`Suspend` 的 SSR 产物结构**：字符串模式（`renderToFragment` / `renderToPage`）等待整棵树后输出 `<!--suspend-->…<!--/suspend-->`，未决 promise 时中间是 fallback 内容。流式模式（`renderToStream` / `renderToStreamPage`）的 pending 边界先输出 fallback 区段 `<!--suspend--><!--suspend-fallback[:id]-->…fallback…<!--/suspend-fallback--><!--/suspend-->`（骨架立即可见、不阻塞后续同步内容），迟到内容在流末尾以 `<template data-kiko-suspend="id">…</template>` + 内联替换脚本追加，浏览器按 id 原位替换 fallback；reject 时同样落入 fallback。水合端采纳 fallback 区段内容（剥离区段标记，传输模板与替换脚本不计为多余节点），随后由客户端 `Suspend` 逻辑换入真实内容。
 - **`hydrate()` 的前提**：两端组件树一致、`createSignal` 创建顺序一致（数量失配会 `console.error` 报出两端计数）。服务端嵌入了信号状态（`script#kiko-state`，`renderToPage` 默认嵌入）会被自动恢复；也可以显式传 `hydrate(root, el, { state })`。
 - **水合失配与恢复**：错位（tag/节点类型/文本/注释标记/多余节点）默认 `console.error`（带采纳路径与位置）；`opts.onMismatch(mismatch)` 每次失配都会收到结构化诊断（`kind` / `message` / `path` / `position` / `expected` / `found` / `recovered` / `strict`）。`opts.recover` 选择策略：`"warn"` 只报告并保持既有对齐行为，`"client"` 用客户端重建/回填替换错位节点（DOM 以客户端为准），`true`/`false` 是 `"client"`/`"warn"` 的别名。默认开发/测试为 `"warn"`，**生产环境默认 `"client"` 且已恢复的失配静默**（`onMismatch` 仍会调用，便于埋点）；显式 `recover: "warn"` 可在生产保留告警。`opts.strict: true` 始终优先抛错（`onMismatch` 先于 throw 调用）。
@@ -93,11 +98,13 @@ render(<Card ref={node => console.log(node)} />, container)
 ## 子路径导出
 
 - `@kikojs/dom`：客户端运行时（JSX 工厂、render、控制流）
+- `@kikojs/dom/hydrate`：水合入口（`hydrate`、`isHydrating` 等）
+- `@kikojs/dom/hmr`：HMR 的 DOM 接线层（注入适配器并安装全局注册表）
 - `@kikojs/dom/server`：SSR 运行时（`renderToFragment`、`renderToStream`、
   `renderToPage`、`renderToStreamPage`）与请求级作用域 `withSSRScope`。**并发渲染**（HTTP 服务每请求一段）必须把请求
   处理包进 `withSSRScope(async () => { ... })`，SSR 运行时与信号捕获/恢复状态才
   按请求隔离；串行使用无需包裹。
-- `@kikojs/dom/jsx-runtime`：JSX 运行时入口（`jsx`、`jsxs`、`jsxDEV`、`Fragment`）
+- `@kikojs/dom/jsx-runtime` / `@kikojs/dom/jsx-dev-runtime`：JSX 运行时入口（`jsx`、`jsxs`、`jsxDEV`、`Fragment`）
 - `@kikojs/dom/react-portal`：React ↔ kiko 桥接
 
 ## 文档

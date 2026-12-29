@@ -5,7 +5,9 @@
   owner 已落地（2026-12-24）；第三批水合上下文 / scope ID / 失配恢复与
   peer 依赖已落地（2026-12-24）；第四批流式 Suspense fallback + 流式整页
   状态脚本、打包/导出面与 CI 门禁已落地（2026-12-26）；signal / router /
-  hmr 的 P0/P1 缺陷修复已落地（2026-12-26）
+  hmr 的 P0/P1 缺陷修复已落地（2026-12-26）；路由数据层 / head / 状态码 /
+  水合数据已落地（2026-12-28）；AI 易用性审计已落地（2026-12-29，见
+  `docs/design/ai-ergonomics.md`）
 - **范围**：`packages/dom`、`packages/signal`、`packages/router`、`packages/hmr`；
   `docs/`、`examples/`、CI 只做路线图结论，不在本批改动
 - **原则**：客户端渲染是主路径（组件只执行一次、无 vdom、细粒度更新）；
@@ -214,9 +216,9 @@ resource 重构——这些需要单独设计评审，按第 7 节顺序推进�
 1. 属性对拍 + 路由三个 P0（本批，已完成）；
 2. owner scope / `onCleanup` / resource 自动释放（已完成，见第 9 节）；
 3. `HydrateContext` 化 + scoped CSS ID 对齐 + 失配恢复（已完成，见第 10 节）；
-4. 流式 Suspense fallback/替换 + `renderToStreamPage` + 状态脚本；
+4. 流式 Suspense fallback/替换 + `renderToStreamPage` + 状态脚本（已完成，见第 11 节）；
 5. 打包（peer dep、oxc-parser、exports）与 HMR 兜底、CI 矩阵（依赖边界部分已完成，见第 10 节）；
-6. 路由数据层 + head/status，之后再评估 Islands。
+6. 路由数据层 + head/status（已完成，见第 12 节），之后再评估 Islands。
 
 ## 8. 验收
 
@@ -300,3 +302,27 @@ resource 重构——这些需要单独设计评审，按第 7 节顺序推进�
   对未知模块触发 reload。
 - **回归测试**：832 pass / 0 fail（`bun test --isolate`），`bun run typecheck`
   与 `bun run docs:typecheck` 通过。
+
+## 12. 第五批落地：路由数据层、head / 状态码、水合数据与 AI 易用性
+
+- **loader**：路由 `loader` 在导航提交前并行执行并阻塞本次导航（旧页面保持可见）；
+  每个 loader 收到随导航的 `AbortSignal`，新导航覆盖 / dispose 时 abort。
+  `redirect()` 作废全部兄弟 loader，`notFound()` 只作废更深的 loader 并保留布局前缀
+  数据。`router.loaderData` 为响应式数组，`useLoaderData()` 返回当前路由（或指定深度）
+  的快照；参数 / query 变化重跑 loader，但组件不重建。初始路由带 loader 时，`Outlet`
+  等数据落定后再执行路由组件。
+- **head**：路由 `head` 支持静态描述 / 字符串 / 基于 loader 数据的函数；匹配链按父→子
+  合并。客户端 `<Router>` 自动同步 `document.head`，水合时采纳同形服务端标签，卸载时
+  清理；服务端用 `renderHead(router)` 输出。
+- **状态码 / ready**：`router.status`（默认 200，未匹配 / catch-all / `notFound()` 为
+  404，可用路由 `status` 覆盖）与 `router.notFound`；`await router.ready` 在初始守卫、
+  重定向与 loader 整条链落定后 resolve 为 `{ ...location, status, head, notFound }`。
+- **水合数据**：`serializeRouterData(router)` 生成 `RouterHydrationData`，
+  `renderRouterDataScript(router)` / `renderRouterDataScriptFromData(data)` 输出
+  `#kiko-router-data` 脚本；客户端 `createRouter` 自动扫描或通过 `hydrationData`
+  显式传入，location 与匹配链一致时采用数据 / head / status，不重复执行 loader。
+- **AI 易用性审计（2026-12-29）**：统一响应式节点品牌、`createSignal` 跨包 SSR/HMR
+  一致性、生命周期 owner 与 `onMount`、控制流 fail-fast 诊断、根形态与类型统一等，
+  详见 [`ai-ergonomics.md`](./ai-ergonomics.md)。
+- **回归测试**：`packages/router/test/*` 覆盖 loader / head / 状态码 / 水合数据；
+  全量测试、`bun run typecheck` 与 `bun run docs:typecheck` 通过。

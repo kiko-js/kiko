@@ -21,8 +21,10 @@ const TOC: TocItem[] = [
     ],
   },
   { id: "hooks", label: "Hooks" },
+  { id: "data", label: "数据加载与 head" },
   { id: "guards", label: "守卫" },
   { id: "history", label: "History" },
+  { id: "ssr", label: "SSR 与水合" },
   { id: "utils", label: "工具函数" },
   { id: "types", label: "类型定义" },
   { id: "example", label: "完整示例" },
@@ -37,13 +39,15 @@ render(
         <h2>概览</h2>
         <p>
           基于 signal 的声明式路由库。路由表（<code>RouteRecord[]</code>）+ 组件（Router / Link /
-          Outlet）+ hooks 的模型，支持 path / hash
-          模式、嵌套路由、动态参数、路由守卫、重定向与编程式导航，完全与{" "}
+          Outlet）+ hooks 的模型，支持 path / hash / memory 模式、嵌套路由、动态参数、loader / head
+          / 状态码、路由守卫、重定向、SSR 与水合、 编程式导航，完全与{" "}
           <a href="./dom.html">@kikojs/dom</a> 和 <a href="./signal.html">@kikojs/signal</a> 集成。
         </p>
         <div class="note">
           路由状态（location / params / query 等）本身就是标准信号（<code>router.location</code>{" "}
-          等），可以直接放进 JSX 或 <code>computed</code>。
+          等），可以直接放进 JSX 或 <code>computed</code>；hooks 返回的{" "}
+          <code>ReactiveSnapshot</code> 也带响应式节点品牌（<code>isSignal</code>{" "}
+          识别），但字段读取是时点快照。
         </div>
       </section>
 
@@ -101,12 +105,28 @@ render(
                 <code>mode</code>
               </td>
               <td>
-                <code>{'"path" | "hash"'}</code>
+                <code>{'"path" | "hash" | "memory"'}</code>
               </td>
               <td>
                 <code>{'"path"'}</code>
               </td>
-              <td>路由模式，决定内部使用的 history adapter。</td>
+              <td>
+                路由模式，决定内部使用的 history adapter；传入 <code>history</code> 时忽略，模式取自{" "}
+                <code>history.kind</code>。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>history</code>
+              </td>
+              <td>
+                <code>HistoryAdapter</code>
+              </td>
+              <td>—</td>
+              <td>
+                注入 history 实例（可跨 router 共享）。缺省时按 <code>mode</code>{" "}
+                自建并拥有其生命周期；注入时只解绑自身。
+              </td>
             </tr>
             <tr>
               <td>
@@ -135,10 +155,37 @@ render(
                 <code>afterEach</code>
               </td>
               <td>
-                <code>{"((to, from) => void)[]"}</code>
+                <code>{"((to, from) => void) | ((to, from) => void)[]"}</code>
               </td>
               <td>—</td>
               <td>全局后置钩子。</td>
+            </tr>
+            <tr>
+              <td>
+                <code>scrollBehavior</code>
+              </td>
+              <td>
+                <code>{"(to, from, savedPosition) => …"}</code>
+              </td>
+              <td>—</td>
+              <td>
+                导航完成后决定滚动目标；配置后接管 <code>history.scrollRestoration</code>
+                （引用计数，最后 dispose 时恢复），支持坐标、元素、平滑滚动与{" "}
+                <code>savedPosition</code>。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>hydrationData</code>
+              </td>
+              <td>
+                <code>{"RouterHydrationData | string | null"}</code>
+              </td>
+              <td>自动扫描</td>
+              <td>
+                服务端 → 客户端路由水合数据；不传时自动读取页面中的 <code>#kiko-router-data</code>{" "}
+                脚本。路径与匹配链一致时采用 loader 数据 / head / 状态码，不重复执行初始 loader。
+              </td>
             </tr>
           </tbody>
         </table>
@@ -161,6 +208,36 @@ render(
                 路由状态（标准信号，可直接用于 JSX / computed）。其中 <code>path</code>{" "}
                 只含路径部分：query/hash 变化不会触发依赖 <code>matched</code> / <code>params</code>{" "}
                 / <code>currentRoute</code> 的订阅。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>loaderData / head</code>
+              </td>
+              <td>signal</td>
+              <td>
+                当前匹配链的 loader 数据（按匹配深度下标）与合并后的 head 描述（
+                <code>Signal.State</code>）。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>status / notFound</code>
+              </td>
+              <td>signal</td>
+              <td>
+                当前 HTTP 状态码（默认 200；未匹配 / catch-all / <code>notFound()</code> 为
+                404）与是否 404（<code>Signal.Computed</code>）。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>ready</code>
+              </td>
+              <td>Promise</td>
+              <td>
+                初始导航（首屏守卫、重定向、loader）落定后 resolve 为{" "}
+                <code>{"{ ...location, status, head, notFound }"}</code>；SSR 渲染前必须 await。
               </td>
             </tr>
             <tr>
@@ -249,6 +326,14 @@ render(
           <code>/u/:id?</code> 同时匹配 <code>/u</code>、<code>/u/</code> 与 <code>/u/42</code>；
           可选段也可出现在路径中间（<code>/a/:x?/b</code> 匹配 <code>/a/b</code> 与{" "}
           <code>/a/1/b</code>）。嵌套子路由在每一层各自按同样规则排序。
+        </p>
+        <p>
+          路由记录字段：<code>path</code>、<code>component</code>、<code>loader</code>、
+          <code>head</code>、<code>status</code>、children（嵌套相对路径）、
+          <code>meta</code>、<code>beforeEnter</code> / <code>beforeLeave</code>、
+          <code>redirect</code> 与 <code>keepAlive</code>。路径参数支持 <code>:param</code>、
+          <code>:param?</code>、<code>:param(正则)</code> 与段级通配 <code>*</code>（存入{" "}
+          <code>params["*"]</code>）。
         </p>
 
         <h3 id="link">Link</h3>
@@ -423,7 +508,10 @@ render(
             </tr>
           </tbody>
         </table>
-        <p>渲染时立即执行导航，不渲染任何 DOM。</p>
+        <p>
+          客户端挂载后由 effect 触发导航（每次只导航一次），不渲染任何 DOM；SSR 输出为空。
+          服务端重定向请使用守卫 / loader + <code>await router.ready</code> + HTTP 3xx。
+        </p>
       </section>
 
       <section id="hooks" class="api-section">
@@ -499,9 +587,44 @@ render(
                 <code>useNavigate()</code>
               </td>
               <td>
-                <code>{"(to, options?) => Promise<void>"}</code>
+                <code>{"(to, options?) => Promise<void>"}</code>（<code>to</code> 也可传数字触发{" "}
+                <code>go</code>）
               </td>
               <td>获取绑定当前 router 的导航函数（Router 内调用）。</td>
+            </tr>
+            <tr>
+              <td>
+                <code>useLoaderData(index?)</code>
+              </td>
+              <td>
+                <code>{"ReactiveSnapshot<T | undefined>"}</code>
+              </td>
+              <td>
+                当前路由组件所属匹配项（或指定深度）的 loader 数据；参数 / query 变化重跑 loader
+                后快照原地更新，组件不重建。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>useIsActive(to, {"{ exact? }"})</code>
+              </td>
+              <td>
+                <code>ReactiveSnapshot&lt;boolean&gt;</code>
+              </td>
+              <td>
+                当前路径是否命中 <code>to</code>，与 <code>Link</code> 同款分段匹配。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>useMatch(pattern)</code>
+              </td>
+              <td>
+                <code>{"ReactiveSnapshot<RouteParams | null>"}</code>
+              </td>
+              <td>
+                当前路径对任意 <code>pattern</code> 的匹配参数，未匹配为 <code>null</code>。
+              </td>
             </tr>
           </tbody>
         </table>
@@ -518,6 +641,74 @@ render(
           <code>router.location</code> / <code>router.params</code> 等信号。
         </p>
         <CodeBlock src="./assets/snippets/router-hooks.tsx" lang="tsx" />
+      </section>
+
+      <section id="data" class="api-section">
+        <h2>数据加载与 head</h2>
+        <p>
+          路由记录提供 <code>loader</code>、<code>head</code> 与 <code>status</code>，把数据获取、
+          文档 head 与 HTTP 状态纳入路由生命周期。loader 在导航提交前并行执行并阻塞本次导航（旧页面
+          保持可见）；参数 / query 变化会重新执行 loader 并原地更新快照，而组件函数只执行一次。
+        </p>
+        <CodeBlock src="./assets/snippets/router-data.tsx" lang="tsx" />
+        <table>
+          <thead>
+            <tr>
+              <th>字段</th>
+              <th>说明</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>
+                <code>loader</code>
+              </td>
+              <td>
+                接收 <code>{"{ params, query, location, route, router, signal }"}</code>
+                ，返回任意值或 Promise。<code>signal</code> 在新导航覆盖、重定向或 router dispose 时
+                abort；可抛出或返回 <code>redirect()</code> / <code>redirectReplace()</code> /{" "}
+                <code>notFound(data?)</code>。 结果按匹配深度存入 <code>router.loaderData</code>
+                ，通过 <code>useLoaderData()</code> 读取。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>head</code>
+              </td>
+              <td>
+                <code>HeadDescriptor</code>（<code>title</code> / <code>meta</code> /{" "}
+                <code>links</code>）、字符串（等价 <code>{"{ title }"}</code>）或基于 loader
+                数据的函数 （支持异步）。匹配链按父→子合并（子级 title 覆盖父级，meta / links
+                追加）；客户端 <code>{"<Router>"}</code> 自动写 <code>document.head</code>{" "}
+                并在卸载时清理，服务端用 <code>renderHead(router)</code> 输出 HTML。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>status</code>
+              </td>
+              <td>
+                路由 HTTP 状态码（缺省 200；catch-all / 未匹配 / <code>notFound()</code> 为 404），
+                通过 <code>router.status</code> 读取；<code>router.notFound</code> 表示是否 404。
+              </td>
+            </tr>
+          </tbody>
+        </table>
+        <div class="note">
+          <code>useLoaderData(index?)</code> 返回 <code>ReactiveSnapshot</code>：可调用 /{" "}
+          <code>.get()</code>， 字段读取仍是时点快照。初始路由带 loader 时，
+          <code>{"<Outlet>"}</code> 会等数据落定后再执行路由组件。loader 抛出{" "}
+          <code>notFound()</code> 时以 404 落定并渲染 catch-all，同时保留布局前缀的 loader 数据；
+          <code>redirect()</code> 会作废其它 loader 并重新完整跑守卫链。
+        </div>
+        <p class="note">
+          SSR 时用 <code>serializeRouterData(router)</code> 生成 <code>RouterHydrationData</code>，
+          <code>renderRouterDataScript(router)</code>（或{" "}
+          <code>renderRouterDataScriptFromData(data)</code>）输出 <code>#kiko-router-data</code>{" "}
+          脚本。客户端 <code>createRouter</code> 自动扫描该脚本，或通过{" "}
+          <code>{"createRouter({ hydrationData })"}</code> 显式传入；location
+          与匹配链一致时直接采用数据 / head / status，不重复执行 loader。
+        </p>
       </section>
 
       <section id="guards" class="api-section">
@@ -573,7 +764,9 @@ render(
         <p>
           <code>createRouter</code> 按 <code>mode</code> 自动选择 adapter：path 模式用{" "}
           <code>createPathHistory</code>（History API），hash 模式用 <code>createHashHistory</code>
-          （hashchange）。两个工厂也可单独创建，用于测试或非浏览器环境。
+          （hashchange），memory 模式用 <code>createMemoryHistory</code>（纯内存条目栈，无 DOM
+          依赖，适用于测试 / SSR / 非浏览器环境）。三个工厂也可单独创建；传入 <code>history</code>{" "}
+          时 <code>mode</code> 取自 <code>history.kind</code>，同一实例可被多个 router 共享。
         </p>
         <table>
           <thead>
@@ -595,16 +788,45 @@ render(
               </td>
               <td>基于 hashchange 的 hash 模式 adapter。</td>
             </tr>
+            <tr>
+              <td>
+                <code>createMemoryHistory(initial?)</code>
+              </td>
+              <td>纯内存条目栈，不触碰 URL；SSR 必须使用它。</td>
+            </tr>
           </tbody>
         </table>
         <p>
-          adapter 接口：<code>getPath / getHash / push / replace / go / listen / dispose</code>。
-          两种 adapter 的方法语义完全一致，只有实现不同（path 模式基于 <code>popstate</code> +{" "}
-          History API，hash 模式基于 <code>hashchange</code>）：<code>getPath()</code> 返回路径 +
-          query（不含 base、不含 <code>#</code> 片段），<code>getHash()</code> 返回 <code>#</code>{" "}
-          片段（无片段为空字符串）。
+          adapter 接口：<code>kind</code>、
+          <code>location: Signal.State&lt;HistoryLocation&gt;</code> （唯一事实源，push / replace /
+          go / 浏览器事件都会同步它）、<code>push</code> / <code>replace</code> / <code>go</code> /{" "}
+          <code>back</code> / <code>forward</code>、<code>getEntryScroll</code> /{" "}
+          <code>setEntryScroll</code>（供 <code>scrollBehavior</code> 使用）与 <code>dispose</code>
+          。<code>HistoryLocation = {"{ path, hash, state }"}</code>，其中 <code>path</code> 含
+          query，<code>hash</code> 不含 <code>#</code>。
         </p>
         <CodeBlock src="./assets/snippets/router-history.ts" lang="ts" />
+      </section>
+
+      <section id="ssr" class="api-section">
+        <h2>SSR 与水合</h2>
+        <p>
+          路由树可在服务端字符串模式下渲染：服务端使用 <code>createMemoryHistory</code> +{" "}
+          <code>withSSRRouter</code>（<code>@kikojs/router/server</code>，AsyncLocalStorage
+          按请求隔离），并在渲染前 <code>await router.ready</code>；<code>Outlet</code>{" "}
+          静态渲染当前匹配，<code>Link</code> 输出静态 <code>{"<a>"}</code>，<code>Navigate</code>{" "}
+          输出为空。并发请求不要使用模块级 <code>setActiveRouter</code>。
+        </p>
+        <CodeBlock src="./assets/snippets/router-ssr.tsx" lang="tsx" />
+        <div class="note">
+          客户端用 <code>hydrate</code> 直接采纳 SSR 产物：<code>{"<Router>"}</code>{" "}
+          在渲染帧内解析自身，<code>Outlet</code> 采纳当前路由内容并建立后续导航锚点。客户端按真实
+          URL 重建 router，路由表需与服务端一致；<code>#kiko-router-data</code> 或{" "}
+          <code>hydrationData</code> 提供 loader 数据 / head / status，匹配链一致时跳过重复
+          loader。SSR 显式传 <code>{"<Outlet router={router} />"}</code>{" "}
+          也可（嵌套布局自动向子级传递），但 <code>Link</code> 与 hooks 建议统一走{" "}
+          <code>withSSRRouter</code>。
+        </div>
       </section>
 
       <section id="utils" class="api-section">
@@ -635,6 +857,18 @@ render(
                 <code>redirectReplace(path, state?): RedirectDescriptor</code>
               </td>
               <td>创建重定向描述（replace）。</td>
+            </tr>
+            <tr>
+              <td>
+                <code>notFound(data?)</code>
+              </td>
+              <td>
+                <code>notFound(data?): NotFoundDescriptor</code>
+              </td>
+              <td>
+                loader 抛出 / 返回后以 404 落定并渲染 catch-all；<code>data</code> 透传给 catch-all
+                路由的 loader 数据。
+              </td>
             </tr>
             <tr>
               <td>
@@ -674,6 +908,54 @@ render(
                 把 router 绑定为导航函数（组件内请用 <code>useNavigate()</code> hook）。
               </td>
             </tr>
+            <tr>
+              <td>
+                <code>defineRoutes</code>
+              </td>
+              <td>
+                <code>defineRoutes(routes)</code>
+              </td>
+              <td>
+                保留路由表字面量类型；配合 <code>RoutePaths</code> 与模块增强{" "}
+                <code>RouterPaths</code> 获得全库跳转目标校验。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>renderHead</code>
+              </td>
+              <td>
+                <code>renderHead(router | descriptor)</code>
+              </td>
+              <td>
+                把 head 描述渲染为 <code>{"<title>"}</code> / <code>{"<meta>"}</code> /{" "}
+                <code>{"<link>"}</code> HTML，供 SSR 注入 <code>{"<head>"}</code>。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>serializeRouterData</code>
+              </td>
+              <td>
+                <code>serializeRouterData(router)</code>
+              </td>
+              <td>
+                生成 <code>RouterHydrationData</code>（location / matched / loader 数据 / status /
+                head / notFound）。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>renderRouterDataScript</code>
+              </td>
+              <td>
+                <code>renderRouterDataScript(router)</code> /{" "}
+                <code>renderRouterDataScriptFromData(data)</code>
+              </td>
+              <td>
+                输出 <code>#kiko-router-data</code> 内联 JSON 脚本。
+              </td>
+            </tr>
           </tbody>
         </table>
         <CodeBlock src="./assets/snippets/router-utils.ts" lang="ts" />
@@ -710,7 +992,7 @@ render(
                 <code>RouteMode</code>
               </td>
               <td>
-                <code>{'"path" | "hash"'}</code>
+                <code>{'"path" | "hash" | "memory"'}</code>
               </td>
             </tr>
             <tr>
@@ -737,7 +1019,7 @@ render(
                 路由配置记录：
                 <code>
                   {
-                    "{ path, component?, keepAlive?, children?, meta?, beforeEnter?, beforeLeave?, redirect? }"
+                    "{ path, component?, loader?, head?, status?, keepAlive?, children?, meta?, beforeEnter?, beforeLeave?, redirect? }"
                   }
                 </code>
               </td>
@@ -755,7 +1037,8 @@ render(
                 <code>RouteComponentProps</code>
               </td>
               <td>
-                路由组件 props：<code>{"{ params, query, location, router }"}</code>
+                路由组件 props：<code>{"{ params, query, location, router }"}</code>；前三个是{" "}
+                <code>ReactiveSnapshot</code>（字段读取为时点快照）。
               </td>
             </tr>
             <tr>
@@ -803,7 +1086,50 @@ render(
                 <code>RouterOptions</code>
               </td>
               <td>
-                <code>{"{ mode?, base?, routes, beforeEach?, afterEach? }"}</code>
+                <code>
+                  {
+                    "{ mode?, history?, base?, routes?, scrollBehavior?, beforeEach?, afterEach?, hydrationData? }"
+                  }
+                </code>
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>RouterReadyResult</code>
+              </td>
+              <td>
+                <code>{"RouteLocation & { status, head, notFound }"}</code>
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>RouterHydrationData</code>
+              </td>
+              <td>
+                <code>{"{ v, location, matched, data, status, head?, notFound? }"}</code>
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>HistoryAdapter / HistoryLocation</code>
+              </td>
+              <td>
+                <code>
+                  {
+                    "{ kind, location, push, replace, go, back, forward, getEntryScroll, setEntryScroll, dispose }"
+                  }
+                </code>{" "}
+                / <code>{"{ path, hash, state }"}</code>
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>RouteLoader / LoaderContext / HeadDescriptor</code>
+              </td>
+              <td>
+                loader 签名与上下文（
+                <code>{"{ params, query, location, route, router, signal }"}</code>）， 以及 head
+                描述（<code>{"{ title?, meta?, links? }"}</code>）。
               </td>
             </tr>
           </tbody>

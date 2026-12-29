@@ -2,6 +2,8 @@
 
 基于 [signal-polyfill](https://github.com/nicolo-ribaudo/signal-polyfill)（TC39 Signals 提案 polyfill）的信号原语工具集。`createSignal` 返回标准的 `Signal.State<T>`，任何消费标准 TC39 Signals 接口的库都可以直接使用；`batch`、`untrack`、`on`、`createStore` 等辅助能力纯粹是增量扩展，不会改变信号本身的行为。
 
+加载 `@kikojs/dom` 后，本包的 `createSignal` 会通过共享的 `kiko:signal-hooks` 全局钩子接入 SSR 信号捕获/恢复与 HMR 状态复用，行为与 `@kikojs/dom` 的 `createSignal` 一致；单独使用时就是普通的 `Signal.State`。
+
 ## 安装
 
 ```bash
@@ -29,19 +31,19 @@ count.set(1) // count = 1, doubled = 2
 
 ## API
 
-- **信号**：`createSignal`、`isSignal`、`createWatcher`
-- **派生**：`computed`、`toSignalValue`、`watchValue`
-- **副作用**：`effect`（批处理、错误隔离、清理作用域）、`onCleanup`、`on`（显式依赖）。在组件体（不在 effect 内）直接调用 `onCleanup` / `effect` / `createResource` 时，由渲染层建立的组件 owner 持有，组件卸载、节点回收（For 条目移除、Show 函数 children 换出）或路由切换时自动释放
-- **调度**：`batch`（合并写入）、`untrack`（不订阅读取）
-- **Store**：`createStore`（代理式细粒度状态）、`ref` / `isRef` / `REF`。读取返回深冻结快照（保留对象身份并缓存，重复读取不重走子树）；
+- **信号**：`createSignal`（支持函数式写入 `sig.set(v => v + 1)`）、`isSignal`、`createWatcher`。`isSignal` 识别标准 `Signal.State` / `Signal.Computed`、带 `Symbol.for("kiko.reactive-node")` 品牌的响应式节点（store 节点、`For` 访问器、路由快照）以及 get+set 鸭子类型对象；`Map` / `Set` / `Headers` / `URLSearchParams` 等集合对象被排除。
+- **派生**：`computed`、`toSignalValue`、`watchValue`。`computed` 返回只读 `Signal.Computed`，在函数体内写信号会抛错；旧的 `derived` 别名已移除。`watchValue` 接受普通值或响应式节点，返回可 `dispose()` / `unwatch(...)` 的 watcher。
+- **副作用**：`effect`（批处理、错误隔离、清理作用域、嵌套 effect 归外层所有、SSR 渲染窗口内跳过）、`onCleanup`、`on`（显式依赖）。在组件体（不在 effect 内）直接调用 `onCleanup` / `effect` / `createResource` 时，由渲染层建立的组件 owner 持有，组件卸载、节点回收（For 条目移除、Show 函数 children 换出）或路由切换时自动释放；`await` 之后或事件处理器里创建的副作用需自行 `dispose()`。
+- **调度**：`batch`（合并写入，刷新仍在微任务中，`batch()` 返回时副作用尚未同步执行）、`untrack`（不订阅读取）
+- **Store**：`createStore`（代理式细粒度状态）、`ref` / `isRef` / `REF` / `STORE_RAW`。store 节点本身带响应式节点品牌，可直接用于 JSX / `Show` / `For` / props / `watchValue`（`.signal` 仍可用）。
+  初始普通对象/数组会被深克隆（不会冻结调用方对象）；读取返回深冻结快照（保留对象身份并缓存，重复读取不重走子树）；
   store 不可变：`store.a.set(...)` / `store.a.b.c.set(...)` 或 `store.items.set([...])`。数组支持索引写入与
   `store.items.length.set(n)`（截断/扩展并联动 `length` 与索引信号）；非索引 key、`push()` 等原生 mutator 会明确抛错。
   `computed` 内写 store 会在提交 root 前被拒绝（冷热路径一致）。
 - **资源**：`createResource`（异步数据加载）。`fetcher(source, { signal })` 收到 `AbortSignal`：新请求 / `refetch()` / `dispose()`
-  会中止在途请求；`source` getter 的依赖会被追踪，而 fetcher 内部的信号读取不会成为重新拉取的依赖。
-  `manual: true` 时不自动拉取、也不随组件 owner 释放：由调用方 `load(source?)` / `refetch()`
-  显式驱动并负责 `dispose()`（路由 loader 等需要阻塞导航的场景）；`resource.ready` 是最近一次
-  拉取的完成承诺，resolve 为数据（错误仍经 `error` 信号暴露）。
+  会中止在途请求；`source` getter 的依赖会被追踪，而 fetcher 内部的信号读取不会成为重新拉取的依赖（fetcher 在 `untrack` 内调用）。
+  `manual: true` 只关闭自动监听与自动拉取，改由调用方 `load(source?)` / `refetch()` 显式驱动；它**不**关闭 owner 归属，默认仍随 effect scope / 组件 owner 自动释放（`autoDispose` 默认 `true`，要完全手动管理生命周期请传 `autoDispose: false`）。`resource.ready` 是最近一次
+  拉取的完成承诺，resolve 为数据（错误仍经 `error` 信号暴露）。SSR 渲染窗口内不会自动拉取。
 - **事件**：`createEmitter`（类型化事件管道）
 
 ## 文档

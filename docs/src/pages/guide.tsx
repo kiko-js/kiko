@@ -434,7 +434,7 @@ render(
         <h3>路由</h3>
         <p>
           <a href="./router.html">@kikojs/router</a> 是基于 signal 的声明式路由：路由表 + Router /
-          Link / Outlet 组件，支持嵌套、动态参数、守卫与重定向。
+          Link / Outlet 组件，支持嵌套、动态参数、loader / head / 状态码、守卫、重定向、SSR 与水合。
         </p>
         <CodeBlock src="./assets/snippets/router-basic.tsx" lang="tsx" />
         <h3>热更新</h3>

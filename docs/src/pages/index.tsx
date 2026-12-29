@@ -26,7 +26,7 @@ const FEATURES = [
   },
   {
     title: "无构建可用",
-    text: "dom 标签模板在运行时翻译 JSX 语法，纯浏览器环境直接使用；React 组件也能通过 ReactPortal 嵌入。",
+    text: "配合 htm 与一段胶水代码在运行时翻译 JSX，纯浏览器环境直接使用；React 组件也能通过 ReactPortal 嵌入。",
   },
 ]
 
@@ -54,7 +54,7 @@ const DOCS = [
   {
     href: "./router.html",
     title: "@kikojs/router",
-    text: "声明式路由：路由表、Router / Link / Outlet、hooks、守卫、工具函数。",
+    text: "声明式路由：路由表、Router / Link / Outlet、hooks、loader / head、守卫、SSR 与水合。",
   },
   {
     href: "./examples.html",
