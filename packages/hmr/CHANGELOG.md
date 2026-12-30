@@ -1,5 +1,24 @@
 # @kikojs/hmr
 
+## 0.4.0
+
+### Minor Changes
+
+- ### @kikojs/dom (minor)
+  - sync skills and docs with latest design (2e9f01f)
+  - resolve AI-ergonomics audit issues across signal, dom, router and docs (23b5d69)
+
+  ### @kikojs/router (minor)
+  - sync skills and docs with latest design (2e9f01f)
+  - resolve AI-ergonomics audit issues across signal, dom, router and docs (23b5d69)
+
+  ### @kikojs/signal (minor)
+  - sync skills and docs with latest design (2e9f01f)
+  - resolve AI-ergonomics audit issues across signal, dom, router and docs (23b5d69)
+
+  ### @kikojs/hmr (minor)
+  - resolve AI-ergonomics audit issues across signal, dom, router and docs (23b5d69)
+
 ## 0.3.2
 
 ### Patch Changes
