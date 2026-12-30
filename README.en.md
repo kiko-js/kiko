@@ -16,20 +16,20 @@ A fine-grained reactive DOM library built on [signal-polyfill](https://github.co
 - **Scoped CSS** — the `<style>` inline element is a scoped-style component, giving Vue-style scoped css without a template compiler.
 - **Control-flow components** — `Show` / `For` / `ErrorBoundary` / `Suspend` / `lazy`.
 - **React bridge** — `ReactPortal` embeds React components into kiko trees.
-- **HMR** — React Fast Refresh semantics: components hot-swap in place while component-internal and module-level signal state is preserved (`@kikojs/hmr/bun` plugin).
+- **HMR** — React Fast Refresh semantics: components hot-swap in place while component-internal and module-level signal state is preserved (`@kikojs/hmr/bun`, `@kikojs/hmr/vite` plugins).
 
 ## Packages
 
-| Package          | Entry                                                                          | Purpose                                                                                                                                                                                               |
-| ---------------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@kikojs/signal` | `@kikojs/signal`                                                               | `createSignal` / `computed` / `effect` / `batch` / `untrack` / `on` / `createStore` / `createResource` / `createEmitter`                                                                              |
-| `@kikojs/dom`    | `@kikojs/dom`, `@kikojs/dom/jsx-runtime`, `@kikojs/dom/server`                 | JSX factory, `render` / `hydrate`, `onMount`, control-flow components, `lazy`, `Style`, `createPortal`, SSR entry                                                                                     |
-| `@kikojs/router` | `@kikojs/router`                                                               | `createRouter`, `Router` / `Link` / `Outlet` / `Navigate`, hooks, guards                                                                                                                              |
-| `@kikojs/hmr`    | `@kikojs/hmr`, `/client`, `/server`, `/transform`, `/watcher`, `/bun`, `/node` | HMR runtime + standalone `/hmr` endpoint (SSE / WebSocket over the Fetch API, framework-agnostic) + shared transform / watcher + Bun and Node integrations; `@kikojs/dom/hmr` is the DOM wiring layer |
+| Package          | Entry                                                                                   | Purpose                                                                                                                                                                                                     |
+| ---------------- | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@kikojs/signal` | `@kikojs/signal`                                                                        | `createSignal` / `computed` / `effect` / `batch` / `untrack` / `on` / `createStore` / `createResource` / `createEmitter`                                                                                    |
+| `@kikojs/dom`    | `@kikojs/dom`, `@kikojs/dom/jsx-runtime`, `@kikojs/dom/server`                          | JSX factory, `render` / `hydrate`, `onMount`, control-flow components, `lazy`, `Style`, `createPortal`, SSR entry                                                                                           |
+| `@kikojs/router` | `@kikojs/router`                                                                        | `createRouter`, `Router` / `Link` / `Outlet` / `Navigate`, hooks, guards                                                                                                                                    |
+| `@kikojs/hmr`    | `@kikojs/hmr`, `/client`, `/server`, `/transform`, `/watcher`, `/bun`, `/vite`, `/node` | HMR runtime + standalone `/hmr` endpoint (SSE / WebSocket over the Fetch API, framework-agnostic) + shared transform / watcher + Bun, Vite and Node integrations; `@kikojs/dom/hmr` is the DOM wiring layer |
 
 `@kikojs/dom` does **not** depend on `@kikojs/signal` — it carries its own thin signal-polyfill wrapper to stay self-contained.
 
-`signal-polyfill` is a **peer dependency** of every package (auto-installed by `bun add` / `npm install`); only one instance may exist per runtime, and package entries check `globalThis[Symbol.for("kiko:signal-polyfill")]` at load time — a duplicate copy throws immediately (duplicates silently break watcher/effect tracking). `@kikojs/hmr` is an **optional peer** of `@kikojs/dom` (needed only when using the HMR wiring layer), and `oxc-parser` is an optional peer of `@kikojs/hmr` (needed only when `@kikojs/hmr/transform` or the Bun plugin rewrites modules; loaded lazily on first use).
+`signal-polyfill` is a **peer dependency** of every package (auto-installed by `bun add` / `npm install`); only one instance may exist per runtime, and package entries check `globalThis[Symbol.for("kiko:signal-polyfill")]` at load time — a duplicate copy throws immediately (duplicates silently break watcher/effect tracking). `@kikojs/hmr` is an **optional peer** of `@kikojs/dom` (needed only when using the HMR wiring layer), `oxc-parser` is an optional peer of `@kikojs/hmr` (needed only when `@kikojs/hmr/transform` or a bundler plugin rewrites modules; loaded lazily on first use), and `vite` is also an optional peer of `@kikojs/hmr` (needed only for `@kikojs/hmr/vite`, range `>= 5`).
 
 Effects, `createResource` and `onCleanup` created in a component body are owned by that component: they are released when `render` / `hydrate` tears down, a `For` entry is removed, a `Show` function-children branch swaps out, or a route changes (static `Show` children / static fallback keep their bindings while swapped out and are reused on return; function children / function fallback re-run on every `when` notification and are disposed on swap). `onMount(fn)` runs in a microtask after the render/insert stack; the callback re-enters its owner, so effects / resources / cleanups it creates and its returned cleanup are released with the owner. Effects / `createResource` created in async callbacks (after `await`, event handlers) are outside the component owner and need their returned `dispose()`. During the SSR render window `effect`, `createResource` auto-fetch and `onMount` do not run; direct (non-delegated) event listeners are removed with node cleanup.
 
@@ -105,6 +105,46 @@ const hmr = createNodeHmr({ watch: ["src"] })
 createServer(toNodeListener(hmr)).listen(3000)
 // optional: wss.on("connection", socket => hmr.bindSocket(socket))
 ```
+
+For the Vite dev server, use the `@kikojs/hmr/vite` plugin (install the optional peers `oxc-parser` and `vite`):
+
+```ts
+import { defineConfig } from "vite"
+import { kikoHmr } from "@kikojs/hmr/vite"
+
+export default defineConfig({
+  plugins: [kikoHmr()],
+})
+```
+
+The plugin is dev-only (`apply: "serve"`) and runs before Vite's built-in TSX transform (`enforce: "pre"`): it rewrites top-level components inside the Vite root and injects `import.meta.hot.accept` self-accept glue, so Vite's native HMR re-evaluates the module and hands the new module to kiko's registry for an in-place swap that preserves component-internal and module-level signal state. It also mounts the standalone `/hmr` endpoint on Vite middleware (default `/hmr`; pass `path: false` to disable it and skip endpoint client registration). Only sources inside the Vite `root` are rewritten; `node_modules` and framework sources outside the root are left untouched.
+
+### Using with Tailwind CSS
+
+kiko's JSX renders real DOM with a native `class` attribute, so Tailwind CSS v4 needs no adapter: `class` and `className` are equivalent, and both accept static utilities or signal / `computed` bindings (only the attribute updates; the component body never re-runs). Vite is the recommended setup:
+
+```bash
+bun add -D tailwindcss @tailwindcss/vite @kikojs/hmr oxc-parser
+```
+
+```ts
+import { defineConfig } from "vite"
+import tailwindcss from "@tailwindcss/vite"
+import { kikoHmr } from "@kikojs/hmr/vite"
+
+export default defineConfig({
+  plugins: [kikoHmr(), tailwindcss()],
+})
+```
+
+Put `@import "tailwindcss";` in your CSS entry and import it from the app entry (`import "./style.css"`). Tailwind v4 scans project sources automatically — no `tailwind.config.js` needed. Common pitfalls:
+
+- **Runtime-interpolated class names are not scanned**: `` `bg-${tone}-500` `` never gets generated. Use a lookup map of complete class strings (returned from `computed`), or add `@source` for extra directories / `@source inline("...")` to generate specific utilities.
+- **`@apply` cannot live inside kiko's `<style>`**: its contents are runtime JS strings that never pass through Vite / Tailwind, so `@apply` is ignored there. Put `@apply` in a CSS file; inside `<style>` write plain CSS or use utilities directly.
+- **Cascade order**: Tailwind v4 utilities live in `@layer utilities`, while kiko's `<style>` (`adoptedStyleSheets`) is unlayered. Unlayered rules beat layered rules for the same property; if utilities should override custom styles, move custom CSS into `@layer components` in a CSS file (or stop declaring the same property in `<style>`).
+- **Without Vite**: Bun's built-in bundler does not process Tailwind directives — compile CSS with `@tailwindcss/cli` (`bunx @tailwindcss/cli -i src/style.css -o dist/style.css --watch`) or run Vite under Bun (`bunx --bun vite`).
+
+SSR / SSG works the same way: `class` serializes as a normal DOM attribute, hydration preserves it, and you only need to include the compiled Tailwind CSS in the page. See the [Tailwind CSS section of the docs guide](./docs/src/pages/guide.tsx) for the full walkthrough and snippets.
 
 ## Examples
 

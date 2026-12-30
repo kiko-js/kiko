@@ -16,20 +16,20 @@
 - **作用域 CSS**——`<style>` 内联元素即作用域样式组件，Vue 风格 scoped css 而无需模板编译器。
 - **控制流组件**——`Show` / `For` / `ErrorBoundary` / `Suspend` / `lazy`。
 - **React 桥接**——`ReactPortal` 把 React 组件嵌进 kiko 树。
-- **HMR 热更新**——React Fast Refresh 语义：组件原位热替换，组件内部与模块级信号状态保留（`@kikojs/hmr/bun` 插件）。
+- **HMR 热更新**——React Fast Refresh 语义：组件原位热替换，组件内部与模块级信号状态保留（`@kikojs/hmr/bun`、`@kikojs/hmr/vite` 插件）。
 
 ## 包
 
-| 包               | 入口                                                                           | 作用                                                                                                                                                 |
-| ---------------- | ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@kikojs/signal` | `@kikojs/signal`                                                               | `createSignal` / `computed` / `effect` / `batch` / `untrack` / `on` / `createStore` / `createResource` / `createEmitter`                             |
-| `@kikojs/dom`    | `@kikojs/dom`、`@kikojs/dom/jsx-runtime`、`@kikojs/dom/server`                 | JSX 工厂、`render` / `hydrate`、`onMount`、控制流组件、`lazy`、`Style`、`createPortal`、SSR 入口                                                     |
-| `@kikojs/router` | `@kikojs/router`                                                               | `createRouter`、`Router` / `Link` / `Outlet` / `Navigate`、hooks、守卫                                                                               |
-| `@kikojs/hmr`    | `@kikojs/hmr`、`/client`、`/server`、`/transform`、`/watcher`、`/bun`、`/node` | HMR 运行时 + 独立 `/hmr` 端点（SSE / WebSocket，Fetch API 无关框架）+ 通用改写 / watcher + Bun 与 Node 两个接入入口，`@kikojs/dom/hmr` 为 DOM 接线层 |
+| 包               | 入口                                                                                    | 作用                                                                                                                                                   |
+| ---------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `@kikojs/signal` | `@kikojs/signal`                                                                        | `createSignal` / `computed` / `effect` / `batch` / `untrack` / `on` / `createStore` / `createResource` / `createEmitter`                               |
+| `@kikojs/dom`    | `@kikojs/dom`、`@kikojs/dom/jsx-runtime`、`@kikojs/dom/server`                          | JSX 工厂、`render` / `hydrate`、`onMount`、控制流组件、`lazy`、`Style`、`createPortal`、SSR 入口                                                       |
+| `@kikojs/router` | `@kikojs/router`                                                                        | `createRouter`、`Router` / `Link` / `Outlet` / `Navigate`、hooks、守卫                                                                                 |
+| `@kikojs/hmr`    | `@kikojs/hmr`、`/client`、`/server`、`/transform`、`/watcher`、`/bun`、`/vite`、`/node` | HMR 运行时 + 独立 `/hmr` 端点（SSE / WebSocket，Fetch API 无关框架）+ 通用改写 / watcher + Bun、Vite 与 Node 接入入口，`@kikojs/dom/hmr` 为 DOM 接线层 |
 
 `@kikojs/dom` **不依赖** `@kikojs/signal`——它自带一份薄薄的 signal-polyfill 封装，保持自包含。
 
-`signal-polyfill` 是各包的 **peer dependency**（`bun add` / `npm install` 会自动装）；同一运行时里只能有一份实例，包入口加载时会用 `globalThis[Symbol.for("kiko:signal-polyfill")]` 检查，检测到重复副本会直接抛错（重复副本会让 watcher/effect 静默失效）。`@kikojs/hmr` 是 `@kikojs/dom` 的**可选 peer**（只有用 HMR 接线层时才需要）；`@kikojs/hmr` 的 `oxc-parser` 也是可选 peer（仅在 `@kikojs/hmr/transform` / Bun 插件做模块改写时需要，首次调用时懒加载）。
+`signal-polyfill` 是各包的 **peer dependency**（`bun add` / `npm install` 会自动装）；同一运行时里只能有一份实例，包入口加载时会用 `globalThis[Symbol.for("kiko:signal-polyfill")]` 检查，检测到重复副本会直接抛错（重复副本会让 watcher/effect 静默失效）。`@kikojs/hmr` 是 `@kikojs/dom` 的**可选 peer**（只有用 HMR 接线层时才需要）；`@kikojs/hmr` 的 `oxc-parser` 也是可选 peer（仅在 `@kikojs/hmr/transform` / 打包插件做模块改写时需要，首次调用时懒加载），`vite` 同样是可选 peer（仅使用 `@kikojs/hmr/vite` 时需要，`>= 5`）。
 
 组件体内直接创建的 `effect` / `createResource` / `onCleanup` 归属当前组件 owner：`render` / `hydrate` 卸载、For 条目移除、Show 函数 children 换出或路由切换时自动释放（Show 静态 children / 静态 fallback 换出期间保留绑定、换回复用；函数 children / 函数 fallback 每次 `when` 通知重跑、换出即释放）。`onMount(fn)` 在渲染/插入栈之后的微任务运行，回调会重新进入所属 owner，因此其中创建的 `effect` / `createResource` / `onCleanup` 与返回的清理都随 owner 释放。异步回调（`await` 之后、事件处理器）里创建的 `effect` / `createResource` 不在组件 owner 内，需要自行调用返回的 `dispose()`。SSR 渲染窗口内 `effect`、`createResource` 自动拉取与 `onMount` 均不执行；直接（非委托）事件监听器随节点清理一并移除。
 
@@ -105,6 +105,46 @@ const hmr = createNodeHmr({ watch: ["src"] })
 createServer(toNodeListener(hmr)).listen(3000)
 // 可选：wss.on("connection", socket => hmr.bindSocket(socket))
 ```
+
+Vite 开发服务器使用 `@kikojs/hmr/vite` 插件（安装可选 peer `oxc-parser` 与 `vite`）：
+
+```ts
+import { defineConfig } from "vite"
+import { kikoHmr } from "@kikojs/hmr/vite"
+
+export default defineConfig({
+  plugins: [kikoHmr()],
+})
+```
+
+插件只在 dev server（`apply: "serve"`）生效，在 Vite 内置 TSX 转译之前（`enforce: "pre"`）改写项目根内的顶层组件，注入 `import.meta.hot.accept` 自接受粘合：组件由 Vite 自带 HMR 重新求值后交给 kiko 注册表原位热替换，组件内部与模块级信号状态保留。同时自动把独立 `/hmr` 端点挂到 Vite 中间件（默认 `/hmr`，传 `path: false` 关闭并跳过端点客户端登记）；只改写 Vite `root` 内源码，`node_modules` 与根外的 monorepo 框架源码保持原样。
+
+### 结合 Tailwind CSS 使用
+
+kiko 的 JSX 输出真实 DOM 与原生 `class` 属性，配合 Tailwind CSS v4 不需要适配层：`class` / `className` 等价，既能写静态工具类，也能绑定 signal / `computed`（更新时只改属性，组件体不重跑）。推荐 Vite 接入：
+
+```bash
+bun add -D tailwindcss @tailwindcss/vite @kikojs/hmr oxc-parser
+```
+
+```ts
+import { defineConfig } from "vite"
+import tailwindcss from "@tailwindcss/vite"
+import { kikoHmr } from "@kikojs/hmr/vite"
+
+export default defineConfig({
+  plugins: [kikoHmr(), tailwindcss()],
+})
+```
+
+CSS 入口写 `@import "tailwindcss";` 并在应用入口 `import "./style.css"`；Tailwind v4 默认自动扫描项目源码，无需 `tailwind.config.js`。几个常见陷阱：
+
+- **动态拼接类名不会被扫描**：`` `bg-${tone}-500` `` 这类运行时拼接不会生成样式；用完整类名字符串的查表映射（在 `computed` 中返回），或用 `@source` 补充扫描目录 / `@source inline("...")` 显式生成类名。
+- **`@apply` 不能写进 kiko 的 `<style>`**：kiko 的 `<style>` 内容是运行时 JS 字符串，不经过 Vite / Tailwind 处理；`@apply` 写在 CSS 文件里，`<style>` 中写普通 CSS 或直接用工具类。
+- **层叠顺序**：Tailwind v4 工具类位于 `@layer utilities`，kiko `<style>`（`adoptedStyleSheets`）是未分层样式，同属性上未分层规则优先；需要让工具类覆盖自定义样式时，把自定义 CSS 放进 CSS 文件的 `@layer components`，或避免在 `<style>` 中声明同一属性。
+- **不用 Vite 时**：Bun 内置打包器不解析 Tailwind 指令，用 `@tailwindcss/cli` 单独编译 CSS（`bunx @tailwindcss/cli -i src/style.css -o dist/style.css --watch`），或以 `bunx --bun vite` 运行 Vite。
+
+SSR / SSG 同样适用：`class` 是普通 DOM 属性，服务端序列化与水合一致，只需在页面中引入编译后的 Tailwind CSS。完整说明与代码片段见[文档站指南「结合 Tailwind CSS」](./docs/src/pages/guide.tsx)。
 
 ## 示例
 

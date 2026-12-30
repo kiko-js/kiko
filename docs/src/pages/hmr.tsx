@@ -12,6 +12,7 @@ const TOC: TocItem[] = [
   { id: "endpoint", label: "独立端点（/hmr）" },
   { id: "hub", label: "createHmrHub" },
   { id: "bun", label: "Bun 接入" },
+  { id: "vite", label: "Vite 接入" },
   { id: "node", label: "Node 接入" },
   { id: "client", label: "客户端" },
   { id: "cache", label: "缓存击穿（dev）" },
@@ -57,9 +58,10 @@ render(
         <div class="note">
           架构：<strong>通用代码</strong>（<code>@kikojs/hmr</code>：协议 / Hub / 客户端 / 注册表；
           <code>@kikojs/hmr/transform</code>：模块改写；<code>@kikojs/hmr/watcher</code>：文件监听）
-          + <strong>接入方式</strong>（<code>@kikojs/hmr/bun</code>、<code>@kikojs/hmr/node</code>
-          ）。 根入口保持浏览器 / SSR 安全，不引入 <code>oxc-parser</code> / <code>node:fs</code>；
-          <code>oxc-parser</code> 是可选 peer，仅在做模块改写的宿主里懒加载（首次调用
+          + <strong>接入方式</strong>（<code>@kikojs/hmr/bun</code>、<code>@kikojs/hmr/vite</code>、
+          <code>@kikojs/hmr/node</code>）。 根入口保持浏览器 / SSR 安全，不引入{" "}
+          <code>oxc-parser</code> / <code>node:fs</code>；<code>oxc-parser</code> 是可选
+          peer，仅在做模块改写的宿主里懒加载（首次调用
           <code>transformForHmr</code> 时才加载）。
         </div>
       </section>
@@ -67,9 +69,11 @@ render(
       <section id="install" class="api-section">
         <h2>安装与入口</h2>
         <p>
-          通用代码与接入入口分开导出。使用打包器插件（<code>@kikojs/hmr/bun</code>）或直接调用
-          <code>transformForHmr</code> 时，还需要安装可选 peer <code>oxc-parser</code>（
-          <code>bun add -d oxc-parser</code>）；仅用运行时 / 客户端 / 端点时无需安装。
+          通用代码与接入入口分开导出。使用打包器插件（<code>@kikojs/hmr/bun</code> 或{" "}
+          <code>@kikojs/hmr/vite</code>）或直接调用 <code>transformForHmr</code> 时，还需要安装可选
+          peer <code>oxc-parser</code>（ <code>bun add -d oxc-parser</code>）；Vite
+          接入还需要宿主安装 <code>vite</code>（可选 peer，<code>vite &gt;= 5</code>）。仅用运行时 /
+          客户端 / 端点时无需安装。
           <code>signal-polyfill</code> 是必需的 peer dependency，需与其它 <code>@kikojs/*</code>{" "}
           包共享同一份实例（重复副本会在入口加载时抛错）。
         </p>
@@ -139,6 +143,15 @@ render(
               <td>
                 Node 接入：<code>createNodeHmr</code>、<code>toNodeListener</code>（
                 <code>node:http</code>）、<code>bindSocket</code>。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>@kikojs/hmr/vite</code>
+              </td>
+              <td>
+                Vite 接入：开发期插件 <code>kikoHmr</code>（改写 + <code>import.meta.hot</code>{" "}
+                自接受 + 自动挂载 <code>/hmr</code> 端点）。
               </td>
             </tr>
             <tr>
@@ -375,6 +388,130 @@ render(
           （或自建 fetch 入口），需自行设置 <code>idleTimeout: 0</code>，或把{" "}
           <code>heartbeatMs</code> 调到 10 秒以内。
         </p>
+      </section>
+
+      <section id="vite" class="api-section">
+        <h2>Vite 接入</h2>
+        <p>
+          <code>@kikojs/hmr/vite</code> 提供一个 Vite 插件：开发期（<code>apply: "serve"</code>） 在
+          Vite 内置 TSX 转译<strong>之前</strong>（<code>enforce: "pre"</code>）把项目根内的顶层组件
+          改写为注册表包装，并注入 <code>import.meta.hot.accept</code> 自接受粘合；组件重求值后由{" "}
+          <code>__kiko_hmr.moduleUpdated</code>{" "}
+          触发原位热替换，状态保留。生产构建不经过插件，产物中没有 HMR 胶水。
+        </p>
+        <p>
+          安装可选 peer <code>oxc-parser</code> 后，在 <code>vite.config.ts</code>{" "}
+          中加入插件即可（与 <code>@tailwindcss/vite</code> 等其它插件并列）：
+        </p>
+        <CodeBlock src="./assets/snippets/hmr-vite.ts" lang="ts" />
+        <ul style="color: var(--muted)">
+          <li>
+            <strong>改写范围与 Bun 一致：</strong>只改写 Vite <code>root</code> 内的项目源码，
+            <code>node_modules</code> 与根外的 monorepo 框架源码不改写（避免循环依赖）； 模块 id
+            以相对 <code>root</code> 的正斜杠路径规范化。
+          </li>
+          <li>
+            <strong>组件替换走 Vite 自带 HMR：</strong>模块被 Vite 重新求值后，{" "}
+            <code>import.meta.hot.accept</code> 回调把新模块交给 kiko 注册表（<code>managed</code>{" "}
+            ，端点不重复导入）；非组件模块（如导出模块级信号的 <code>store.ts</code>）不作为 accept
+            边界，更新冒泡到引用它的组件，模块级信号按「模块 + 创建序」复用旧对象。
+          </li>
+          <li>
+            <strong>独立端点自动挂载：</strong>插件在 <code>configureServer</code> 中把{" "}
+            <code>createNodeHmr</code> 挂到 Vite 中间件（默认 <code>/hmr</code>），插件注入的
+            客户端默认连接它。组件替换不需要它参与；它保留给与其它宿主一致的客户端连接、{" "}
+            <code>publish()</code> / <code>reload()</code> 广播（可通过 <code>plugin.api.hmr</code>{" "}
+            访问适配器）。 传 <code>path: false</code>{" "}
+            关闭端点时，改写器自动跳过端点客户端登记；也可单独传 <code>clientModule: false</code>。
+          </li>
+          <li>
+            <strong>与 Tailwind CSS 一起用：</strong> <code>kikoHmr()</code> 与{" "}
+            <code>tailwindcss()</code> 都是普通 Vite 插件，按任意顺序并列在 <code>plugins</code>{" "}
+            中即可；改 Tailwind 类名时由 Vite 走 CSS HMR，组件状态不丢。
+          </li>
+        </ul>
+        <table>
+          <thead>
+            <tr>
+              <th>选项</th>
+              <th>默认值</th>
+              <th>说明</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>
+                <code>root</code>
+              </td>
+              <td>
+                Vite <code>config.root</code>
+              </td>
+              <td>改写范围与模块 id 基准；一般无需设置，自动读取解析后的 Vite root。</td>
+            </tr>
+            <tr>
+              <td>
+                <code>include</code>
+              </td>
+              <td>
+                <code>{"/\\.(tsx|jsx|ts)$/"}</code>
+              </td>
+              <td>参与 HMR 改写的文件。</td>
+            </tr>
+            <tr>
+              <td>
+                <code>runtimeModule</code> / <code>clientModule</code>
+              </td>
+              <td>
+                <code>@kikojs/dom/hmr</code> / <code>@kikojs/hmr/client</code>
+              </td>
+              <td>
+                注入的运行时与端点客户端模块；<code>clientModule: false</code> 跳过端点登记。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>path</code>
+              </td>
+              <td>
+                <code>{'"/hmr"'}</code>
+              </td>
+              <td>
+                独立端点路径；<code>false</code> 不挂端点（并默认跳过端点客户端登记）。自定义路径时
+                客户端默认仍连 <code>/hmr</code>，可在入口前设{" "}
+                <code>
+                  globalThis.__KIKO_HMR__ = {"{"} url: "/custom-hmr" {"}"}
+                </code>
+                。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>hub</code>
+              </td>
+              <td>新建</td>
+              <td>
+                复用已有 Hub，与 <code>createBunHmr</code> / <code>createNodeHmr</code> 一致。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>heartbeatMs</code> / <code>allowedOrigins</code>
+              </td>
+              <td>
+                <code>15000</code> / 同源
+              </td>
+              <td>透传给 Hub（SSE 心跳间隔、Origin 白名单）。</td>
+            </tr>
+          </tbody>
+        </table>
+        <div class="note">
+          Vite 插件自动挂载端点后，改写器默认仍会注入{" "}
+          <code>
+            acceptHmrModule(moduleId, {"{"} url, managed {"}"})
+          </code>
+          ；有 <code>import.meta.hot</code>{" "}
+          时端点只通知、不重新导入模块，所以不会出现同一次保存替换两次。
+        </div>
       </section>
 
       <section id="node" class="api-section">
@@ -642,7 +779,7 @@ render(
         <p>
           通用改写器 <code>transformForHmr()</code> 基于 <code>oxc-parser</code> 的 AST span
           做文本拼接（不重排格式）；接入方式决定是否注入 bundler 粘合（
-          <code>bundler: "bun" | false</code>）。<code>oxc-parser</code>{" "}
+          <code>bundler: "bun" | "vite" | false</code>）。<code>oxc-parser</code>{" "}
           在首次调用时同步懒加载并缓存，宿主需安装它（<code>bun add -d oxc-parser</code>）：
         </p>
         <ul style="color: var(--muted)">
@@ -659,8 +796,8 @@ render(
             （端点登记）。
           </li>
           <li>
-            <code>bundler: "bun"</code> 时组件模块再注入 <code>import.meta.hot.accept</code>{" "}
-            自接受粘合；
+            <code>bundler: "bun" | "vite"</code> 时组件模块再注入{" "}
+            <code>import.meta.hot.accept</code> 自接受粘合；
             <code>false</code>（Node 等无 bundler HMR 的接入）不注入，由端点驱动。
             非组件模块只登记端点，不成为 accept 边界（否则更新停止冒泡）。
           </li>

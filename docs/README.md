@@ -7,12 +7,12 @@
 ```
 docs/
 ├── index.html      首页：特性、文档地图、实时 demo、快速开始
-├── guide.html      指南：设计理念 → 安装 → 上手 → 响应式 → 样式 → 生态
+├── guide.html      指南：设计理念 → 安装 → 上手 → 响应式 → 样式 → Tailwind CSS → 生态
 ├── tutorial.html   教程：用 Bun 搭一个 dom + signal + router 的单页应用
 ├── signal.html     @kikojs/signal API 参考
 ├── dom.html        @kikojs/dom API 参考
 ├── router.html     @kikojs/router API 参考（组件 / hooks / loader / head / SSR）
-├── hmr.html        @kikojs/hmr API 参考（独立端点 / 传输 / 状态保留）
+├── hmr.html        @kikojs/hmr API 参考（独立端点 / 传输 / 状态保留 / Bun、Vite、Node 接入）
 ├── examples.html   示例：实时 demo + 代码 + 本地示例项目
 ├── api.html        旧链接重定向（→ guide.html）
 ├── build.ts        构建脚本

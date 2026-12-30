@@ -5,7 +5,7 @@ description: >-
   无虚拟 DOM、无 diff，JSX 编译为真实 DOM 节点，组件函数只执行一次（惰性物化），
   信号变化只更新被读取到的节点。提供 @kikojs/signal（信号 / store / resource / emitter）、
   @kikojs/dom（JSX / 渲染 / 控制流 / SSR 与水合 / 生命周期）、@kikojs/router（路由 /
-  loader / head / 守卫）、@kikojs/hmr（独立 /hmr 端点 + Bun/Node 接入的热更新）。
+  loader / head / 守卫）、@kikojs/hmr（独立 /hmr 端点 + Bun/Vite/Node 接入的热更新）。
   本技能是所有 kiko 技能的入口，先读本文件，再按需进入子技能。
 type: core
 library: kiko
@@ -16,12 +16,12 @@ library_version: monorepo (packages/signal, packages/dom, packages/router, packa
 
 kiko 把响应式状态（signal）直接绑到真实 DOM 节点上：没有虚拟 DOM 与协调过程，组件函数只执行一次，信号变化时只更新被读取到的那个节点。四个包共同构成使用面：
 
-| 包               | 入口                                                                           | 作用                                                                                                                                                                            |
-| ---------------- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@kikojs/signal` | `@kikojs/signal`                                                               | `createSignal` / `computed` / `effect` / `batch` / `untrack` / `on` / `onCleanup` / `watchValue` / `createStore` / `ref` / `createResource` / `createEmitter` / `createWatcher` |
-| `@kikojs/dom`    | `@kikojs/dom`、`/server`、`/hmr`、`/hydrate`、`/jsx-runtime`、`/react-portal`  | JSX 工厂、`render` / `hydrate`、`onMount`、控制流 `Show`/`For`/`ErrorBoundary`/`Suspend`/`NoSSR`、`lazy`/`realize`、`Style`、`createPortal`、`ReactPortal`、SSR 入口            |
-| `@kikojs/router` | `@kikojs/router`、`/server`                                                    | `createRouter`、`Router`/`Link`/`Outlet`/`Navigate`、hooks、loader、head、守卫、`withSSRRouter`                                                                                 |
-| `@kikojs/hmr`    | `@kikojs/hmr`、`/client`、`/server`、`/transform`、`/watcher`、`/bun`、`/node` | HMR 运行时 + 独立 `/hmr` 端点（SSE / WebSocket，纯 Fetch API）+ 通用改写 / watcher + Bun 与 Node 两个接入入口（`@kikojs/dom/hmr` 为 DOM 接线层）                                |
+| 包               | 入口                                                                                    | 作用                                                                                                                                                                            |
+| ---------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@kikojs/signal` | `@kikojs/signal`                                                                        | `createSignal` / `computed` / `effect` / `batch` / `untrack` / `on` / `onCleanup` / `watchValue` / `createStore` / `ref` / `createResource` / `createEmitter` / `createWatcher` |
+| `@kikojs/dom`    | `@kikojs/dom`、`/server`、`/hmr`、`/hydrate`、`/jsx-runtime`、`/react-portal`           | JSX 工厂、`render` / `hydrate`、`onMount`、控制流 `Show`/`For`/`ErrorBoundary`/`Suspend`/`NoSSR`、`lazy`/`realize`、`Style`、`createPortal`、`ReactPortal`、SSR 入口            |
+| `@kikojs/router` | `@kikojs/router`、`/server`                                                             | `createRouter`、`Router`/`Link`/`Outlet`/`Navigate`、hooks、loader、head、守卫、`withSSRRouter`                                                                                 |
+| `@kikojs/hmr`    | `@kikojs/hmr`、`/client`、`/server`、`/transform`、`/watcher`、`/bun`、`/vite`、`/node` | HMR 运行时 + 独立 `/hmr` 端点（SSE / WebSocket，纯 Fetch API）+ 通用改写 / watcher + Bun、Vite 与 Node 接入入口（`@kikojs/dom/hmr` 为 DOM 接线层）                              |
 
 `@kikojs/dom` **不依赖** `@kikojs/signal`——它自带一份薄薄的 signal-polyfill 封装（只导出 `createSignal` / `isSignal` / `createWatcher`）。信号统一为标准 TC39 `Signal.State` / `Signal.Computed`，任何消费该接口的库都可直接使用。
 
@@ -59,7 +59,7 @@ render(app, document.getElementById("app")!)
 | 控制流：Show / For / ErrorBoundary / Suspend / NoSSR / lazy                                                | `kiko/control-flow`  |
 | SSR 与水合：@kikojs/dom/server / renderToPage / renderToStreamPage / withSSRScope                          | `kiko/ssr`           |
 | 路由：createRouter / Router / Link / Outlet / hooks / loader / head / 守卫 / keepAlive                     | `kiko/router`        |
-| 热更新：@kikojs/hmr / 独立端点 / Bun 与 Node 接入 / 状态保留                                               | `kiko/hmr`           |
+| 热更新：@kikojs/hmr / 独立端点 / Bun、Vite 与 Node 接入 / 状态保留                                         | `kiko/hmr`           |
 
 ## Quick Decision Tree
 
