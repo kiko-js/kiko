@@ -15,6 +15,7 @@ const TOC: TocItem[] = [
   { id: "control", label: "控制流" },
   { id: "async", label: "错误与异步" },
   { id: "style", label: "scoped 样式" },
+  { id: "tailwind", label: "结合 Tailwind CSS" },
   { id: "htm", label: "无构建环境" },
   { id: "lifecycle", label: "生命周期与清理" },
   { id: "state", label: "状态管理" },
@@ -334,6 +335,106 @@ render(
         </p>
       </section>
 
+      <section id="tailwind" class="api-section">
+        <h2>结合 Tailwind CSS</h2>
+        <p>
+          kiko 的 JSX 直接输出真实 DOM 与原生 <code>class</code> 属性，和
+          <a href="https://tailwindcss.com" target="_blank" rel="noopener">
+            Tailwind CSS
+          </a>
+          （v4）配合不需要任何适配层。推荐使用 Vite：<code>@tailwindcss/vite</code> 负责扫描
+          源码并按需生成工具类，<code>@kikojs/hmr/vite</code> 提供组件级热替换（仅开发期
+          生效，生产构建不注入 HMR 胶水）。
+        </p>
+        <h3>安装与配置</h3>
+        <Code code="bun add -D tailwindcss @tailwindcss/vite" lang="shell" />
+        <p>
+          若同时启用 kiko 的 Vite HMR，再安装 <code>@kikojs/hmr</code> 及其可选 peer
+          <code>oxc-parser</code>，然后在 Vite 配置里挂上两个插件：
+        </p>
+        <Code code="bun add -D @kikojs/hmr oxc-parser" lang="shell" />
+        <CodeBlock src="./assets/snippets/tailwind-vite-config.ts" lang="ts" />
+        <p>
+          CSS 入口只要一行 <code>@import "tailwindcss";</code>，在应用入口（如
+          <code>main.ts</code>）<code>import "./style.css"</code> 即可。Tailwind v4 默认自动
+          扫描项目源码，无需 <code>tailwind.config.js</code> 或 <code>content</code> 配置：
+        </p>
+        <CodeBlock src="./assets/snippets/tailwind.css" lang="css" />
+        <div class="note">
+          Tailwind v4 的配置写在 CSS 里（<code>@theme</code> / <code>@source</code>
+          等），不再自动读取 JavaScript 配置文件；旧的 <code>tailwind.config.js</code>
+          若仍需要，只能用 <code>@config</code> 显式加载。
+        </div>
+        <h3>在组件里使用</h3>
+        <p>
+          <code>class</code> 与 <code>className</code> 等价（都映射到 DOM 的<code>class</code>{" "}
+          属性），都能直接绑定字符串、signal 或 computed。工具类只是普通字符串：静态样式照常写在 JSX
+          上，选中态等随状态变化的类名用 <code>computed</code>
+          派生并绑定到 <code>class</code>，更新时只改该属性，组件体不会重跑：
+        </p>
+        <CodeBlock src="./assets/snippets/tailwind-app.tsx" lang="tsx" />
+        <h3>类名扫描与动态类名</h3>
+        <p>
+          Tailwind 按<strong>纯文本</strong>扫描源码并只生成完整出现的类名，不会执行你的 JS。因此{" "}
+          <code>{"`bg-${tone}-500`"}</code> 这类运行时拼接的类名不会被生成，对应样式
+          会悄悄缺失。需要按数据切换样式时，用<strong>完整类名字符串的查表映射</strong>，或在{" "}
+          <code>computed</code> 里写完整字面量：
+        </p>
+        <CodeBlock src="./assets/snippets/tailwind-classes.ts" lang="ts" />
+        <p>
+          类名来自自动扫描范围之外（monorepo 共享组件库、后端返回、运行时拼接）时，在 CSS 文件里用{" "}
+          <code>@source</code> 补充扫描目录，或用
+          <code>@source inline("...")</code> 显式列出必须生成的类名（对应 v3 的 safelist）。
+        </p>
+        <h3>与 kiko scoped 样式共存</h3>
+        <ul style="color: var(--muted)">
+          <li>
+            <strong>Tailwind 工具类是全局的：</strong>生成在构建产出的 CSS 里，不带 kiko
+            作用域；组件的 <code>{"<style>"}</code> 仍只作用于最近祖先元素（自动加{" "}
+            <code>data-kiko-vN</code>），两者可以同时使用。
+          </li>
+          <li>
+            <strong>
+              <code>@apply</code> 不能写进 kiko 的 <code>{"<style>"}</code>：
+            </strong>
+            kiko 的 <code>{"<style>"}</code> 内容是运行时 JS 字符串，不经过 Vite / Tailwind
+            处理，其中的 <code>@apply</code> 会被浏览器当作未知 at-rule 忽略。需要{" "}
+            <code>@apply</code> 时写在 CSS 文件里（Tailwind 会处理）；在
+            <code>{"<style>"}</code> 里请写普通 CSS 或直接使用工具类。
+          </li>
+          <li>
+            <strong>层叠顺序：</strong>Tailwind v4 把样式放进原生级联层（
+            <code>@layer theme, base, components, utilities</code>）；kiko 的
+            <code>{"<style>"}</code> 通过 <code>adoptedStyleSheets</code> 注入，是
+            <strong>未分层</strong>样式。按 CSS 级联规则，未分层规则优先于所有分层规则（与
+            选择器特异性和源码顺序无关），所以同一属性上 scoped 样式会压过 Tailwind 工具类。
+            想让工具类覆盖自定义组件样式，就把自定义 CSS 放进全局 CSS 文件的
+            <code>@layer components</code> 中，或避免在 <code>{"<style>"}</code> 里声明同一属性。
+          </li>
+        </ul>
+        <h3>不用 Vite：Bun + Tailwind CLI</h3>
+        <p>
+          Bun 内置打包器不解析 Tailwind 指令。不用 Vite 时，安装
+          <code>@tailwindcss/cli</code> 单独编译 CSS，再在 HTML 里引入产物：
+        </p>
+        <Code code="bun add -D tailwindcss @tailwindcss/cli" lang="shell" />
+        <Code
+          code="bunx @tailwindcss/cli -i src/style.css -o dist/style.css --watch"
+          lang="shell"
+        />
+        <p>
+          <code>src/style.css</code> 仍是上面的 <code>@import "tailwindcss";</code>。若用 Vite
+          但想以 Bun 作为运行时，直接 <code>bunx --bun vite</code> 即可，插件配置不变。
+        </p>
+        <h3>SSR / SSG</h3>
+        <p>
+          Tailwind 在构建期生成 CSS；kiko 的 <code>class</code> / <code>className</code>
+          最终都是普通 DOM 属性，SSR 与客户端序列化规则一致，服务端渲染出的 HTML 直接带类名，水合后{" "}
+          signal 驱动的 computed 类名照常更新。SSR / 静态站点只需确保页面 HTML 引入了编译后的
+          Tailwind CSS（Vite 构建会自动注入）；水合本身不需要任何 Tailwind 专用配置。
+        </p>
+      </section>
+
       <section id="htm" class="api-section">
         <h2>无构建环境</h2>
         <p>
@@ -439,11 +540,13 @@ render(
         <CodeBlock src="./assets/snippets/router-basic.tsx" lang="tsx" />
         <h3>热更新</h3>
         <p>
-          <a href="./hmr.html">@kikojs/hmr</a> 提供 React Fast Refresh 语义的 HMR：独立{" "}
-          <code>/hmr</code> 端点（SSE / WebSocket，纯 Fetch API）+
-          <code>Bun.serve</code> 适配器。组件原位热替换，信号状态保留。
+          <a href="./hmr.html">@kikojs/hmr</a> 提供 React Fast Refresh 语义的 HMR：Bun（打包插件 +{" "}
+          <code>Bun.serve</code> 适配器）、Vite（<code>@kikojs/hmr/vite</code> 插件）与 Node
+          接入，共享独立 <code>/hmr</code> 端点（SSE / WebSocket，纯 Fetch API）。组件原位热替换，
+          信号状态保留。
         </p>
         <CodeBlock src="./assets/snippets/hmr-server.ts" lang="ts" />
+        <CodeBlock src="./assets/snippets/hmr-vite.ts" lang="ts" />
         <h3>React 桥接</h3>
         <p>
           <code>ReactPortal</code> 把 React 组件嵌入 kiko 树，signal prop 变化自动触发 React

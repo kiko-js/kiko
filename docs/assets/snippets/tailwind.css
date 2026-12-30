@@ -1,0 +1,9 @@
+@import "tailwindcss";
+
+/*
+ * Tailwind v4 默认自动扫描项目源码（遵循 .gitignore），无需 tailwind.config.js。
+ * 需要补充扫描范围时写 @source，路径相对本 CSS 文件，例如：
+ *   @source "../../packages/ui/src";
+ * 需要强制生成某些类名时（对应 v3 的 safelist）：
+ *   @source inline("bg-sky-500 text-emerald-500 bg-rose-500");
+ */

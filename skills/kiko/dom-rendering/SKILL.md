@@ -183,6 +183,15 @@ const globalStyle = <style global>{`body { background: #0b0d10; }`}</style>
 - 基于 constructable stylesheets（`adoptedStyleSheets`），不支持的环境回退为真实 `<style>` 元素。
 - 水合前会校验并采纳 SSR 的 Style，并把 scope 计数器推进到 SSR 已占用的最大值，避免客户端新建 `<Style>` 复用服务端 id。
 
+## Tailwind CSS
+
+Tailwind v4 可直接配合使用：`class` / `className` 都映射到 `class` 属性（均可绑定 signal / `computed`），静态工具类直接写在 JSX 上，状态类名用 `class={computed(() => ...)}` 绑定，只更新属性、不重跑组件体。
+
+- **内容扫描**：Tailwind 按纯文本扫描源码，只生成完整出现的类名；`` `bg-${tone}-500` `` 这类运行时拼接无效，用完整类名字符串查表或 `@source inline(...)`，扫描范围外用 `@source`。
+- **Vite / Bun**：Vite 用 `plugins: [kikoHmr(), tailwindcss()]`（`@kikojs/hmr/vite` + `@tailwindcss/vite`），CSS 入口 `@import "tailwindcss";`；Bun 内置打包器不解析 Tailwind 指令，改用 `@tailwindcss/cli` 或 `bunx --bun vite`。
+- **与 `<style>` 共存**：Tailwind 工具类是全局 CSS；kiko `<style>` 是运行时 JS 字符串，不经过 Tailwind，`@apply` 在其中无效（写普通 CSS 或用工具类）。v4 工具类位于 `@layer utilities`，而 kiko `<style>`（`adoptedStyleSheets`）未分层，未分层样式优先于分层样式——同属性上 scoped 样式压过工具类；要让工具类生效，把自定义 CSS 放进 CSS 文件的 `@layer components`，或别在 `<style>` 里声明该属性。
+- **SSR / SSG**：`class` 是普通 DOM 属性，服务端序列化与水合一致；引入构建期生成的 Tailwind CSS 即可。
+
 ## ReactPortal（React 桥接）
 
 ```tsx
