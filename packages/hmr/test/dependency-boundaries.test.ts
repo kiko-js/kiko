@@ -47,6 +47,14 @@ describe("dependency boundaries", () => {
     expect(hmr.devDependencies?.["oxc-parser"]).toBe("^0.148.0")
   })
 
+  it("keeps vite optional for @kikojs/hmr", () => {
+    const hmr = pkg("hmr")
+    expect(hmr.dependencies?.["vite"]).toBeUndefined()
+    expect(hmr.peerDependencies?.["vite"]).toBe(">=5")
+    expect(hmr.peerDependenciesMeta?.["vite"]?.optional).toBe(true)
+    expect(hmr.devDependencies?.["vite"]).toBeDefined()
+  })
+
   it("installs oxc-parser in the examples that run the bundler plugin", () => {
     for (const example of ["hmr-spa", "hmr-fullstack"]) {
       expect(

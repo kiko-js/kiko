@@ -28,14 +28,20 @@ export interface HmrTransformResult {
 export interface HmrTransformOptions {
   /** HMR 运行时模块（注入 `installHmr`）；默认 `@kikojs/dom/hmr`。 */
   runtimeModule?: string
-  /** 端点客户端模块（注入 `acceptHmrModule`）；默认 `@kikojs/hmr/client`。 */
-  clientModule?: string
+  /**
+   * 端点客户端模块（注入 `acceptHmrModule`）；默认 `@kikojs/hmr/client`。
+   * 传 `false` 跳过端点登记：只让 bundler 原生 HMR 驱动替换（如 Vite 插件
+   * 关闭独立端点时），不注入 `@kikojs/hmr/client` 依赖。
+   */
+  clientModule?: string | false
   /**
    * bundler 热替换粘合：
    * - `"bun"`：注入 `import.meta.hot.accept` 自接受粘合；
+   * - `"vite"`：同 Bun，注入 `import.meta.hot.accept` 自接受粘合（Vite 的
+   *   模块重求值后回调新模块导出）；
    * - `false`（默认）：不注入，端点负责驱动模块更新。
    */
-  bundler?: "bun" | false
+  bundler?: "bun" | "vite" | false
   /**
    * 解析失败回调（语法错误等）。改写无法进行时返回 null，但宿主可借此区分
    * 「模块无需改写」与「解析失败」，决定告警或整页 reload。
@@ -152,7 +158,8 @@ export function transformForHmr(
   options: HmrTransformOptions = {},
 ): HmrTransformResult | null {
   const runtimeModule = options.runtimeModule ?? "@kikojs/dom/hmr"
-  const clientModule = options.clientModule ?? "@kikojs/hmr/client"
+  const clientModule =
+    options.clientModule === undefined ? "@kikojs/hmr/client" : options.clientModule
   const bundler = options.bundler ?? false
 
   // 依赖缺失必须显式报错（给出安装提示），不能被下面「语法错误返回 null」
@@ -316,16 +323,22 @@ export function transformForHmr(
   if (needsScope) {
     header.push(
       `import { installHmr as __kiko_installHmr } from ${quote(runtimeModule)};`,
-      `import { acceptHmrModule as __kiko_acceptHmrModule } from ${quote(clientModule)};`,
+      ...(clientModule === false
+        ? []
+        : [`import { acceptHmrModule as __kiko_acceptHmrModule } from ${quote(clientModule)};`]),
       `const __kiko_hmr = __kiko_installHmr();`,
       `__kiko_hmr.beginModule(${quote(moduleId)});`,
       ``,
     )
     footer.push(
       `__kiko_hmr.endModule(${quote(moduleId)});`,
-      // 登记到独立端点客户端：`managed` 为真时 bundler 的 import.meta.hot
-      // 负责替换模块，端点仅通知；否则端点会按 import.meta.url 重新导入。
-      `__kiko_acceptHmrModule(${quote(moduleId)}, { url: import.meta.url, managed: typeof import.meta.hot !== "undefined" });`,
+      ...(clientModule === false
+        ? []
+        : [
+            // 登记到独立端点客户端：`managed` 为真时 bundler 的 import.meta.hot
+            // 负责替换模块，端点仅通知；否则端点会按 import.meta.url 重新导入。
+            `__kiko_acceptHmrModule(${quote(moduleId)}, { url: import.meta.url, managed: typeof import.meta.hot !== "undefined" });`,
+          ]),
     )
   }
   if (registrations.length > 0) {
@@ -361,7 +374,7 @@ export function transformForHmr(
       // 先引用后声明的代码在模块体执行前已经能解析到 var 绑定（提升）。
       header.push(...hoisted, ``)
     }
-    if (bundler === "bun") {
+    if (bundler === "bun" || bundler === "vite") {
       // 只用 accept：模块自身变更或依赖冒泡到本模块时，Bun 都会重求值并回调。
       // 刻意不注册 `import.meta.hot.on("bun:afterUpdate", ...)`——Bun 的 `on()`
       // 内部会 `this.dispose(...)`，在 1.4.x 上会触发其 HMR 运行时

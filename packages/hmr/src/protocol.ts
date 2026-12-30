@@ -7,7 +7,8 @@
  *
  * - `./server`（`createHmrHub`）在服务端广播；
  * - `./client`（`connectHmr`）在浏览器端消费；
- * - `@kikojs/hmr/bun` 把 Bun 的 `fetch` / `websocket` 接成同一协议。
+ * - `@kikojs/hmr/bun` 把 Bun 的 `fetch` / `websocket` 接成同一协议；
+ * - `@kikojs/hmr/vite` 把端点挂到 Vite 中间件（`@kikojs/hmr/node` 提供桥接）。
  */
 
 export const HMR_PROTOCOL_VERSION = 1

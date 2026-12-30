@@ -7,6 +7,8 @@ const MOD = "src/app.tsx"
 
 /** Bun 接入的改写选项（bundler 提供 import.meta.hot）。 */
 const BUN: HmrTransformOptions = { runtimeModule: RUNTIME, bundler: "bun" }
+/** Vite 接入的改写选项（Vite 同样提供 import.meta.hot 自接受）。 */
+const VITE: HmrTransformOptions = { runtimeModule: RUNTIME, bundler: "vite" }
 /** 通用改写：不带 bundler 粘合，交给端点驱动（如 Node 接入）。 */
 const GENERIC: HmrTransformOptions = { runtimeModule: RUNTIME }
 
@@ -52,6 +54,40 @@ describe("transformForHmr", () => {
     expect(code).not.toContain("import.meta.hot.accept")
     expect(code).not.toContain("bun:afterUpdate")
     expect(code).toContain("__kiko_acceptHmrModule(")
+    expectParses(code)
+  })
+
+  it("injects self-accept glue for the Vite bundler mode", () => {
+    const src = `export function App() {\n  return <p />\n}\n`
+    const out = transform(src, MOD, VITE)
+    const code = out!.code
+    expect(out?.components).toBe(1)
+    expect(code).toContain("import.meta.hot.accept")
+    expect(code).toContain("__kiko_hmr.moduleUpdated")
+    expect(code).toContain("__kiko_acceptHmrModule")
+    expect(code).not.toContain("bun:afterUpdate")
+    expectParses(code)
+  })
+
+  it("can skip the endpoint client registration when clientModule is false", () => {
+    const src = `export function App() {\n  return <p />\n}\n`
+    const out = transformForHmr(MOD, src, MOD, { ...VITE, clientModule: false })
+    const code = out!.code
+    expect(code).not.toContain("acceptHmrModule")
+    expect(code).not.toContain("@kikojs/hmr/client")
+    expect(code).toContain("__kiko_hmr.beginModule")
+    expect(code).toContain("import.meta.hot.accept")
+    expectParses(code)
+  })
+
+  it("keeps module-scope glue without endpoint registration for signal-only modules", () => {
+    const src = `import { createSignal } from "@kikojs/dom"\nexport const count = createSignal(0)\n`
+    const out = transformForHmr(MOD, src, MOD, { ...VITE, clientModule: false })
+    const code = out!.code
+    expect(code).toContain("beginModule")
+    expect(code).toContain("endModule")
+    expect(code).not.toContain("acceptHmrModule")
+    expect(code).not.toContain("import.meta.hot.accept")
     expectParses(code)
   })
 

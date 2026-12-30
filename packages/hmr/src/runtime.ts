@@ -5,7 +5,7 @@ import { registerSignalPolyfill } from "./signal-instance"
 registerSignalPolyfill(Signal)
 
 /**
- * HMR 运行时（`@kikojs/hmr`）。与 `@kikojs/hmr/bun` 插件配合，实现
+ * HMR 运行时（`@kikojs/hmr`）。与打包插件（`@kikojs/hmr/bun` / `@kikojs/hmr/vite`）配合，实现
  * React Fast Refresh 语义的热替换：
  *
  * - 插件把组件声明改写为 `installHmr().ref(moduleId, name, impl)` 的稳定包装，

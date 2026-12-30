@@ -1,7 +1,8 @@
 import { createRequire } from "node:module"
 
 /**
- * `oxc-parser` 懒加载器（`@kikojs/hmr/transform` 与 `@kikojs/hmr/bun` 的
+ * `oxc-parser` 懒加载器（`@kikojs/hmr/transform` 与打包插件 `@kikojs/hmr/bun` /
+ * `@kikojs/hmr/vite` 的
  * 构建期能力）。
  *
  * `oxc-parser` 是 optional peer dependency：只有真正做模块改写的宿主才需要

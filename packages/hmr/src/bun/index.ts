@@ -1,7 +1,6 @@
-import { isAbsolute, relative } from "node:path"
 import type { BunPlugin, OnLoadArgs } from "bun"
 import { transformForHmr } from "../transform"
-import { DEFAULT_HMR_INCLUDE } from "../watcher"
+import { DEFAULT_HMR_INCLUDE, isHmrTransformTarget, toModuleId } from "../watcher"
 
 /**
  * `@kikojs/hmr/bun` — kiko 的 Bun 接入入口（插件 + `Bun.serve` 适配器）。
@@ -22,7 +21,8 @@ import { DEFAULT_HMR_INCLUDE } from "../watcher"
  * 的宿主则由端点驱动 `moduleUpdated`（必要时按模块 URL 重新导入）。
  */
 
-export { createBunHmr, toModuleId, type BunHmr, type BunHmrOptions } from "./serve"
+export { createBunHmr, type BunHmr, type BunHmrOptions } from "./serve"
+export { isHmrTransformTarget, toModuleId } from "../watcher"
 export { transformForHmr, type HmrTransformOptions, type HmrTransformResult } from "../transform"
 
 export interface KikoHmrOptions {
@@ -42,8 +42,8 @@ export interface KikoHmrOptions {
   root?: string
   /** HMR 运行时模块（默认 `@kikojs/dom/hmr`）。 */
   runtimeModule?: string
-  /** 端点客户端模块（默认 `@kikojs/hmr/client`）。 */
-  clientModule?: string
+  /** 端点客户端模块（默认 `@kikojs/hmr/client`）；传 `false` 跳过端点登记。 */
+  clientModule?: string | false
 }
 
 type Loader = "ts" | "tsx" | "jsx"
@@ -52,16 +52,6 @@ function loaderOf(path: string): Loader {
   if (path.endsWith(".tsx")) return "tsx"
   if (path.endsWith(".jsx")) return "jsx"
   return "ts"
-}
-
-/**
- * 文件是否应参与 HMR 改写：必须在 `root` 内（项目源码），且不在
- * `node_modules` 里（第三方依赖按原样交给默认加载器）。
- */
-export function isHmrTransformTarget(root: string, file: string): boolean {
-  if (file.includes("node_modules")) return false
-  const rel = relative(root, file)
-  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)
 }
 
 /** 转义正则元字符，用于把 root 拼进 onLoad 过滤正则。 */
@@ -83,7 +73,7 @@ export function kikoHmr(options: KikoHmrOptions = {}): BunPlugin {
         if (!isHmrTransformTarget(root, args.path)) return undefined
         if (!include.test(args.path)) return undefined
         const source = await Bun.file(args.path).text()
-        const moduleId = relative(root, args.path).replaceAll("\\", "/")
+        const moduleId = toModuleId(root, args.path)
         const result = transformForHmr(args.path, source, moduleId, {
           runtimeModule: options.runtimeModule,
           clientModule: options.clientModule,

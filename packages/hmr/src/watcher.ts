@@ -1,16 +1,31 @@
 import { statSync, watch as watchFs, type FSWatcher } from "node:fs"
-import { relative, resolve } from "node:path"
+import { isAbsolute, relative, resolve } from "node:path"
 
 /**
  * 通用文件监听 / 模块 id 规范化（与接入方式无关）。
  *
- * 接入层（`@kikojs/hmr/bun`、`@kikojs/hmr/node`）用同一套规则把磁盘变化
+ * 接入层（`@kikojs/hmr/bun`、`@kikojs/hmr/vite`、`@kikojs/hmr/node`）用同一套规则把磁盘变化
  * 映射成不透明模块 id，保证插件改写、watcher 发布、客户端重新导入三者
  * 针对同一个 id。核心 Hub 不关心 id 是不是路径。
  */
 
 /** 默认参与 HMR 的文件。 */
 export const DEFAULT_HMR_INCLUDE = /\.(tsx|jsx|ts)$/
+
+/**
+ * 文件是否应参与 HMR 改写：必须在 `root` 内（项目源码），且不在
+ * `node_modules` 里（第三方依赖按原样交给默认加载器）。
+ *
+ * 接入层（Bun / Vite 插件）必须共用这条规则：monorepo 里 workspace 包经
+ * tsconfig `paths` 解析到 `packages` 下的 `src`，位于项目根之外；若被改写，
+ * 注入的 `@kikojs/dom/hmr` 会与框架内部模块（jsx-runtime ↔ dom/hmr）形成
+ * 循环依赖，客户端直接崩溃。框架自身代码永不参与 HMR。
+ */
+export function isHmrTransformTarget(root: string, file: string): boolean {
+  if (file.includes("node_modules")) return false
+  const rel = relative(root, file)
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)
+}
 
 /** 文件绝对路径 → 相对 `cwd` 的模块 id（正斜杠，跨平台一致）。 */
 export function toModuleId(cwd: string, file: string): string {

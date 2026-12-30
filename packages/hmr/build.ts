@@ -12,10 +12,12 @@ await buildPackage({
     // 接入方式
     "src/bun/index.ts",
     "src/node/index.ts",
+    "src/vite/index.ts",
   ],
   external: [
     "oxc-parser",
     "signal-polyfill",
+    "vite",
     "bun",
     "node:module",
     "node:path",
