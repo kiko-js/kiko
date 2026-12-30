@@ -60,7 +60,8 @@
   },
   "devDependencies": {
     "@kikojs/dom": "*",
-    "oxc-parser": "^0.148.0"
+    "oxc-parser": "^0.148.0",
+    "vite": "^8.4.6"
   },
   "peerDependencies": {
     "oxc-parser": "^0.148.0",
