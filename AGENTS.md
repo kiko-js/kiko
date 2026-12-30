@@ -45,7 +45,8 @@ Monorepo: `@kikojs/signal` (signal toolkit), `@kikojs/dom` (DOM + SSR), `@kikojs
 
 ### Development Workflow
 
-- After finishing any code change (verified + cleaned up), commit it locally by default.
+- **Commit granularity is the smallest verifiable unit**: each commit should be one small, self-contained change that can be verified on its own (its focused test or check passes). Split larger work into a series of such commits; never bundle unrelated changes or a large batch of edits into one commit.
+- Commit promptly once a change is complete, verified, and cleaned up — do not leave finished work uncommitted or let changes pile up.
 - **MUST run `bun run typecheck` (tsc) and get it clean BEFORE every commit** — enforced by `.husky/pre-commit`; NEVER commit with type errors or with `--no-verify`.
 - **Do NOT `git push`** unless the user explicitly asks to push; leave commits local and report the commit hash.
 
