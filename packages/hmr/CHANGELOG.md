@@ -1,5 +1,13 @@
 # @kikojs/hmr
 
+## 0.5.0
+
+### Minor Changes
+
+- ### @kikojs/hmr (minor)
+  - **hmr**: add Vite plugin integration (a8afb5f)
+  - **deps**: add Vite and Tailwind dev dependencies (246366b)
+
 ## 0.4.0
 
 ### Minor Changes
