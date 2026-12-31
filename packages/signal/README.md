@@ -2,7 +2,7 @@
 
 基于 [signal-polyfill](https://github.com/nicolo-ribaudo/signal-polyfill)（TC39 Signals 提案 polyfill）的信号原语工具集。`createSignal` 返回标准的 `Signal.State<T>`，任何消费标准 TC39 Signals 接口的库都可以直接使用；`batch`、`untrack`、`on`、`createStore` 等辅助能力纯粹是增量扩展，不会改变信号本身的行为。
 
-加载 `@kikojs/dom` 后，本包的 `createSignal` 会通过共享的 `kiko:signal-hooks` 全局钩子接入 SSR 信号捕获/恢复与 HMR 状态复用，行为与 `@kikojs/dom` 的 `createSignal` 一致；单独使用时就是普通的 `Signal.State`。
+加载 `@kikojs/dom` 后，本包的 `createSignal` 会通过共享的 `kiko:signal-hooks` 全局钩子接入 SSR 信号捕获/恢复与 HMR 状态复用，行为与 `@kikojs/dom` 的 `createSignal` 一致；单独使用时就是普通的 `Signal.State`。传 `createSignal(initial, { key: "name" })` 可为信号指定稳定的 SSR 恢复身份：服务端把 key 随值写入状态信封，客户端按 key 恢复（创建顺序不同或 `await` 之后创建也能取回服务端值）。
 
 ## 安装
 
@@ -31,7 +31,7 @@ count.set(1) // count = 1, doubled = 2
 
 ## API
 
-- **信号**：`createSignal`、`isSignal`、`createWatcher`。`Signal.State.set(value)` **直接存储传入的值，不支持函数式更新**——`sig.set(v => v + 1)` 会把函数本身存进信号（之后 `sig.get()` 返回该函数，不会算出新值）；需要基于旧值更新时请先读取再写入：`count.set(count.get() + 1)`，或把派生值放进 `computed`。`isSignal` 识别标准 `Signal.State` / `Signal.Computed`、带 `Symbol.for("kiko.reactive-node")` 品牌的响应式节点（store 节点、`For` 访问器、路由快照）以及 get+set 鸭子类型对象；`Map` / `Set` / `Headers` / `URLSearchParams` 等集合对象被排除。
+- **信号**：`createSignal(initial, { key?: string })`、`isSignal`、`createWatcher`。可选 `key` 提供跨 SSR 水合的稳定恢复身份（唯一、重复 key 在捕获序列化/恢复时 fail-fast；不传 key 时保持原有按位置恢复语义，旧信封无 `k` 仍兼容）；`createSignal` 仍返回标准 `Signal.State`。`Signal.State.set(value)` **直接存储传入的值，不支持函数式更新**——`sig.set(v => v + 1)` 会把函数本身存进信号（之后 `sig.get()` 返回该函数，不会算出新值）；需要基于旧值更新时请先读取再写入：`count.set(count.get() + 1)`，或把派生值放进 `computed`。`isSignal` 识别标准 `Signal.State` / `Signal.Computed`、带 `Symbol.for("kiko.reactive-node")` 品牌的响应式节点（store 节点、`For` 访问器、路由快照）以及 get+set 鸭子类型对象；`Map` / `Set` / `Headers` / `URLSearchParams` 等集合对象被排除。
 - **派生**：`computed`、`toSignalValue`、`watchValue`。`computed` 返回只读 `Signal.Computed`，在函数体内写信号会抛错；旧的 `derived` 别名已移除。`watchValue` 接受普通值或响应式节点，返回可 `dispose()` / `unwatch(...)` 的 watcher。
 - **副作用**：`effect`（批处理、错误隔离、清理作用域、嵌套 effect 归外层所有、SSR 渲染窗口内跳过）、`onCleanup`、`on`（显式依赖）。在组件体（不在 effect 内）直接调用 `onCleanup` / `effect` / `createResource` 时，由渲染层建立的组件 owner 持有，组件卸载、节点回收（For 条目移除、Show 函数 children 换出）或路由切换时自动释放；`await` 之后或事件处理器里创建的副作用需自行 `dispose()`。
 - **调度**：`batch`（合并写入，刷新仍在微任务中，`batch()` 返回时副作用尚未同步执行）、`untrack`（不订阅读取）

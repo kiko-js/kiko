@@ -334,3 +334,17 @@ describe("watchSignals", () => {
     expect(calls).toBe(0)
   })
 })
+
+describe("createSignal options", () => {
+  it("accepts an optional string key without changing the Signal.State shape", () => {
+    const s = createSignal(1, { key: "k" })
+    expect(s).toBeInstanceOf(Signal.State)
+    expect(s.get()).toBe(1)
+    s.set(2)
+    expect(s.get()).toBe(2)
+  })
+
+  it("rejects a non-string key option", () => {
+    expect(() => createSignal(1, { key: 7 as never })).toThrow(TypeError)
+  })
+})

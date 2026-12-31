@@ -2426,3 +2426,64 @@ describe("hydrate — 嵌套异步与 innerHTML 契约", () => {
     dispose()
   })
 })
+
+describe("hydrate — keyed signal state across async", () => {
+  it("restores a keyed signal created after await from the SSR state script", async () => {
+    const { renderToPage } = await import("../src/ssr-page")
+    setSSRRuntime(ssrRuntime)
+    let page: { html: string; stateScript: string }
+    try {
+      page = await renderToPage(() => {
+        const a = createSignal(0)
+        const c = createSignal("server-c")
+        const Async = async (): Promise<Node> => {
+          await Promise.resolve()
+          const b = createSignal("server-b", { key: "b" })
+          return jsx("span", { children: b }) as Node
+        }
+        return jsx("div", {
+          children: [a, jsx(Suspend, { fallback: "loading", children: jsx(Async, {}) }), c],
+        })
+      })
+    } finally {
+      setSSRRuntime(null)
+    }
+    expect(page.stateScript).toContain('"k":[null,null,"b"]')
+    const container = document.createElement("div")
+    container.innerHTML = page.html + page.stateScript
+    let clientA!: Signal.State<number>
+    let clientB!: Signal.State<string>
+    let clientC!: Signal.State<string>
+    const errors: string[] = []
+    const orig = console.error
+    console.error = (m: unknown) => errors.push(String(m))
+    let dispose: (() => void) | undefined
+    try {
+      dispose = hydrate(() => {
+        clientA = createSignal(-1)
+        clientC = createSignal("client-c")
+        const Async = async (): Promise<Node> => {
+          await Promise.resolve()
+          clientB = createSignal("client-b", { key: "b" })
+          return jsx("span", { children: clientB }) as Node
+        }
+        return jsx("div", {
+          children: [
+            clientA,
+            jsx(Suspend, { fallback: "loading", children: jsx(Async, {}) }),
+            clientC,
+          ],
+        })
+      }, container)
+      for (let i = 0; i < 6; i++) await flush()
+    } finally {
+      console.error = orig
+    }
+    expect(errors).toEqual([])
+    expect(clientA.get()).toBe(0)
+    expect(clientC.get()).toBe("server-c")
+    expect(clientB.get()).toBe("server-b")
+    expect(container.textContent).toBe("0server-bserver-c")
+    dispose?.()
+  })
+})

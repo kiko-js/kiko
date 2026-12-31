@@ -296,4 +296,28 @@ describe("createSignal — shared runtime hooks", () => {
       expect(s.get()).toBe(5)
     })
   })
+
+  it("passes the optional key to restore and track hooks", () => {
+    const restoreCalls: Array<{ initial: unknown; key: string | undefined }> = []
+    const tracked: Array<{ sig: Signal.State<unknown>; key: string | undefined }> = []
+    withHooks(
+      {
+        restore: (initial, key) => {
+          restoreCalls.push({ initial, key })
+          return { value: key === "b" ? 2 : initial, restored: key === "b" }
+        },
+        track: (sig, key) => tracked.push({ sig, key }),
+      },
+      () => {
+        const s = createSignal(1, { key: "b" })
+        expect(s.get()).toBe(2)
+        expect(restoreCalls).toEqual([{ initial: 1, key: "b" }])
+        expect(tracked).toEqual([{ sig: s, key: "b" }])
+      },
+    )
+  })
+
+  it("rejects a non-string createSignal key option", () => {
+    expect(() => createSignal(1, { key: 7 as never })).toThrow(TypeError)
+  })
 })

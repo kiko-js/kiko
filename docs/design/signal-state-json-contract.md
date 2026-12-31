@@ -36,19 +36,22 @@ Map/Set→{}、类实例→纯对象（原型/方法丢失）、undefined/NaN/±
      `Date → { $date: iso }`），开发模式下通过 gate 即不再标记降级。
    - `decode`（客户端）：`restoreSignals` 对每个解析值还原为类型化形式作 `createSignal` 初始值。
    - 对称性：encode/decode 必须同一份实现、逐位置应用、未处理值原样返回——对称由用户负责。
-   - envelope 格式不因 codec 改变（仍是 `{v,s,l?}`），v 保持 1，无破坏性变更。
+   - envelope 格式不因 codec 改变（仍是 `{v,s,l?}`，另有可选 key 表 `k`，见
+     `signal-restore-async.md`），v 保持 1，无破坏性变更。
 4. **结构与树漂移指纹保留**：`typeof` + 对象类别（array/plain/Map/Set/Date/class）比对仍用于
    防「树漂移错序」（与值类型问题正交，非开发 env 也生效）。
 
 ## 保留的既有指纹（防树漂移，非类型）
 
-- `stopSignalRestore()` 数量错位报错（服务端多于客户端时附 async/Suspend 窗口提示）。
+- `stopSignalRestore()` 数量错位报错（服务端多于客户端时附 async/Suspend 窗口提示）；
+  未消费的 **keyed** 槽位不计入数量失配（可迟到恢复），未 key 槽位保持旧告警。
 - `noteRestoreType`：基础类型 typeof + 对象 restoreShape（不比对 key，避免误报默认值少字段）。
   同型基础类型错序仍是位置契约固有盲区（记录在案）。
 
 ## 关联
 
-- `docs/design/signal-restore-async.md`：恢复的同步窗口 vs `<Suspend>` async 子树（独立、开放）。
+- `docs/design/signal-restore-async.md`：恢复的同步窗口 vs `<Suspend>` async 子树；
+  `createSignal(initial, { key })` 与信封 `k` 表的 keyed 恢复语义。
 - AGENTS.md / `packages/dom/README.md`「行为语义与前提」：契约已写入用户文档。
 
 ## 流程约束

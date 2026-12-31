@@ -39,8 +39,8 @@ registerSignalPolyfill(Signal)
 
 const SIGNAL_HOOKS_KEY: unique symbol = Symbol.for("kiko:signal-hooks")
 
-function restoreSignalValue(initial: unknown): { value: unknown; restored: boolean } {
-  const restored = nextRestoreValue()
+function restoreSignalValue(initial: unknown, key?: string): { value: unknown; restored: boolean } {
+  const restored = nextRestoreValue(key)
   if (restored !== undefined) {
     noteRestoreType(restored, initial)
     return { value: restored, restored: true }
@@ -62,7 +62,7 @@ function restoreSignalValue(initial: unknown): { value: unknown; restored: boole
 ;(globalThis as Record<symbol, unknown>)[SIGNAL_HOOKS_KEY] = {
   isHydrating: () => isHydrating(),
   restore: restoreSignalValue,
-  track: (sig: Signal.State<unknown>) => trackSignal(sig),
+  track: (sig: Signal.State<unknown>, key?: string) => trackSignal(sig, key),
   shouldRunEffects: () => getSSRRealizeCache() === null,
 }
 
@@ -245,8 +245,19 @@ function primeWatchSignals(signals: readonly WatchableSignal<unknown>[]): void {
   }
 }
 
-/** Convenience: create a `Signal.State<T>` (standard TC39 Signals interface). */
-export function createSignal<T>(initial: T): Signal.State<T> {
+/**
+ * Convenience: create a `Signal.State<T>` (standard TC39 Signals interface).
+ *
+ * Pass `{ key: "name" }` to give the signal a stable SSR restore identity:
+ * the server captures the key with the value, and the client restores by key
+ * (even when signal creation order differs or happens after an `await`).
+ * Payloads from older servers without keys keep the positional restore contract.
+ */
+export function createSignal<T>(initial: T, options?: { key?: string }): Signal.State<T> {
+  const key = options?.key
+  if (key !== undefined && typeof key !== "string") {
+    throw new TypeError("[kiko] createSignal option `key` must be a string")
+  }
   // HMR 热替换模式：实例/模块作用域内复用旧信号对象（身份与值保留）。
   // 水合期例外：此时必须走下面的恢复路径消费 SSR 快照，HMR 复用会把快照
   // 整体吞掉（组件信号在 dev 下全部退回初始值）。
@@ -269,13 +280,14 @@ export function createSignal<T>(initial: T): Signal.State<T> {
     const hmr = registry?.takeSignal?.(initial)
     if (hmr) return hmr as Signal.State<T>
   }
-  // 恢复模式：用序列化值替代初始值（客户端水合前恢复服务端状态）
-  const restored = nextRestoreValue()
+  // 恢复模式：用序列化值替代初始值（客户端水合前恢复服务端状态；keyed 信号
+  // 可在水合同步窗口结束后按 key 迟到恢复，解决 async/乱序创建）
+  const restored = nextRestoreValue(key)
   const value = restored !== undefined ? (restored as T) : initial
   if (restored !== undefined) noteRestoreType(restored, initial)
   const sig = new Signal.State(value)
-  // 捕获模式：记录信号供序列化（服务端渲染后嵌入 HTML）
-  trackSignal(sig)
+  // 捕获模式：记录信号（及可选 key）供序列化（服务端渲染后嵌入 HTML）
+  trackSignal(sig, key)
   return sig
 }
 

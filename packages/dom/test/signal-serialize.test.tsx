@@ -622,3 +622,134 @@ describe("信号序列化 — @kikojs/signal createSignal 参与同一捕获/恢
     expect(fromDom.get()).toBe(20)
   })
 })
+
+describe("信号序列化 — keyed 信号恢复", () => {
+  it("captures aligned k only when keys exist; no-key payload stays minimal", () => {
+    startSignalCapture()
+    createSignal(0)
+    createSignal("B", { key: "b" })
+    createSignal(false)
+    stopSignalCapture()
+    expect(serializeSignals()).toBe('{"v":1,"s":[0,"B",false],"k":[null,"b",null]}')
+    startSignalCapture()
+    createSignal(0)
+    createSignal("plain")
+    stopSignalCapture()
+    expect(serializeSignals()).toBe('{"v":1,"s":[0,"plain"]}')
+  })
+
+  it("restores keyed signals out of order and skips keyed slots for unkeyed signals", () => {
+    restoreSignals({ v: 1, s: [0, "B", false], k: [null, "b", null] })
+    const b = createSignal("init-b", { key: "b" })
+    const a = createSignal(-1)
+    const c = createSignal(true)
+    const errors = captureConsoleError(() => stopSignalRestore()).errors
+    expect(a.get()).toBe(0)
+    expect(b.get()).toBe("B")
+    expect(c.get()).toBe(false)
+    expect(errors).toEqual([])
+  })
+
+  it("restores a keyed signal created after an await (post-window late restore)", async () => {
+    restoreSignals({ v: 1, s: [0, "B", false], k: [null, "b", null] })
+    const a = createSignal(-1)
+    const c = createSignal(true)
+    // 模拟 hydrate 同步窗口关闭：未消费的 keyed 槽位不触发数量失配告警。
+    const errors = captureConsoleError(() => stopSignalRestore()).errors
+    expect(errors).toEqual([])
+    await Promise.resolve()
+    const b = createSignal("init-b", { key: "b" })
+    expect(a.get()).toBe(0)
+    expect(c.get()).toBe(false)
+    expect(b.get()).toBe("B")
+  })
+
+  it("supports keyed signal from @kikojs/signal createSignal", () => {
+    startSignalCapture()
+    createSignal(0)
+    createSignalFromSignalPackage("B", { key: "b" })
+    createSignal(false)
+    stopSignalCapture()
+    const json = serializeSignals()
+    expect(json).toBe('{"v":1,"s":[0,"B",false],"k":[null,"b",null]}')
+    restoreSignals(json)
+    const b = createSignalFromSignalPackage("init", { key: "b" })
+    const a = createSignal(-1)
+    const c = createSignal(true)
+    const errors = captureConsoleError(() => stopSignalRestore()).errors
+    expect(a.get()).toBe(0)
+    expect(b.get()).toBe("B")
+    expect(c.get()).toBe(false)
+    expect(errors).toEqual([])
+  })
+
+  it("legacy payloads without k keep positional restore and ignore keys", () => {
+    restoreSignals({ v: 1, s: [10, 20] })
+    const a = createSignal(0, { key: "a" })
+    const b = createSignal(0)
+    const errors = captureConsoleError(() => stopSignalRestore()).errors
+    expect(a.get()).toBe(10)
+    expect(b.get()).toBe(20)
+    expect(errors).toEqual([])
+  })
+
+  it("duplicate keyed consumption fails fast", () => {
+    restoreSignals({ v: 1, s: [1, 2], k: ["x", "y"] })
+    expect(createSignal(0, { key: "x" }).get()).toBe(1)
+    expect(() => createSignal(0, { key: "x" })).toThrow(/duplicate signal key "x".*more than once/)
+    expect(createSignal(0, { key: "y" }).get()).toBe(2)
+    const errors = captureConsoleError(() => stopSignalRestore()).errors
+    expect(errors).toEqual([])
+  })
+
+  it("duplicate key in envelope or capture fails fast", () => {
+    expect(() => restoreSignals({ v: 1, s: [1, 2], k: ["dup", "dup"] })).toThrow(
+      /duplicate signal key "dup"/,
+    )
+    expect(isRestoring()).toBe(false)
+    expect(createSignal("client").get()).toBe("client")
+    startSignalCapture()
+    createSignal(1, { key: "dup" })
+    createSignal(2, { key: "dup" })
+    stopSignalCapture()
+    expect(() => serializeSignals()).toThrow(/duplicate signal key "dup"/)
+  })
+
+  it("rejects malformed k without leaving a half-open restore window", () => {
+    const cases: Array<{ state: unknown; pattern: RegExp }> = [
+      { state: { v: 1, s: [1], k: "x" }, pattern: /"k" must be an array/ },
+      { state: { v: 1, s: [1, 2], k: ["a"] }, pattern: /"k" must align with "s"/ },
+      { state: { v: 1, s: [1], k: [7] }, pattern: /"k" entries must be strings or null/ },
+    ]
+    for (const { state, pattern } of cases) {
+      expect(() => restoreSignals(state as never)).toThrow(pattern)
+      expect(isRestoring()).toBe(false)
+      expect(createSignal("client").get()).toBe("client")
+    }
+  })
+
+  it("lossy gate uses the original index for keyed signals", () => {
+    restoreSignals({ v: 1, s: ["ok", "degraded"], k: [null, "b"], l: [1] })
+    expect(createSignal("").get()).toBe("ok")
+    expect(() => createSignal("init", { key: "b" })).toThrow(/signal #1.*degraded/)
+    expect(createSignal("fallback").get()).toBe("fallback")
+    const errors = captureConsoleError(() => stopSignalRestore()).errors
+    expect(errors.join("\n")).toContain("server serialized 2 signals, client created 3")
+  })
+
+  it("type mismatch diagnostics report the original index for keyed signals", () => {
+    restoreSignals({ v: 1, s: [1, "x"], k: ["a", null] })
+    createSignal(0) // unkeyed skips keyed idx0 → consumes idx1 (string vs number)
+    createSignal("", { key: "a" }) // keyed idx0 (number vs string)
+    const errors = captureConsoleError(() => stopSignalRestore()).errors
+    const msg = errors.join("\n")
+    expect(msg).toContain("at 2 position(s)")
+    // 首例按原始 index 定位（未 key 信号跳过了 keyed 槽位 idx0）。
+    expect(msg).toContain("#1: serialized string, client initial number")
+    // 单独的 keyed 错位也用其原始 index 报出。
+    restoreSignals({ v: 1, s: [1], k: ["a"] })
+    createSignal("", { key: "a" })
+    const keyedErrors = captureConsoleError(() => stopSignalRestore()).errors
+    expect(keyedErrors.join("\n")).toContain("#0: serialized number, client initial string")
+  })
+})

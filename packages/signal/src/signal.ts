@@ -17,8 +17,17 @@ export type SignalSource<T> = Signal.State<T> | Signal.Computed<T> | ReactiveNod
  * Participates in HMR instance reuse and SSR capture/restore when
  * `@kikojs/dom` is loaded (via the shared `kiko:signal-hooks` global). Without
  * those hooks the behaviour is unchanged (plain `Signal.State`).
+ *
+ * Pass `{ key: "name" }` to give the signal a stable SSR restore identity: the
+ * server captures the key alongside the value, and the client restores by key
+ * (even when signals are created in a different order or after an `await`).
+ * Old payloads without keys keep the positional restore contract.
  */
-export function createSignal<T>(initial: T): Signal.State<T> {
+export function createSignal<T>(initial: T, options?: { key?: string }): Signal.State<T> {
+  const key = options?.key
+  if (key !== undefined && typeof key !== "string") {
+    throw new TypeError("[kiko] createSignal option `key` must be a string")
+  }
   const hooks = getSignalHooks()
   // HMR 热替换模式：实例/模块作用域内复用旧信号对象（身份与值保留）。
   // 水合期例外：此时必须走下面的恢复路径消费 SSR 快照，HMR 复用会把快照
@@ -39,11 +48,11 @@ export function createSignal<T>(initial: T): Signal.State<T> {
   // 捕获模式：记录信号供序列化（服务端渲染后嵌入 HTML）。
   let value = initial
   if (hooks?.restore) {
-    const restored = hooks.restore(initial)
+    const restored = hooks.restore(initial, key)
     value = restored.value as T
   }
   const sig = new Signal.State(value)
-  hooks?.track?.(sig)
+  hooks?.track?.(sig, key)
   return sig
 }
 

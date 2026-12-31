@@ -1,69 +1,88 @@
-# 设计记录：信号恢复的同步窗口 vs async/Suspend 子树 —— 开放，待讨论
+# 设计记录：信号恢复的同步窗口 vs async/Suspend 子树 —— keyed 恢复（已实现）
 
-- **日期**: 2026-09-05
-- **状态**: 开放（OPEN — 需要讨论方案后再实现；当前已加检测提示，未做架构性修复）
-- **决策**: 不做代码层面的「恢复 async 信号」改动。确认这是位置化恢复的固有边界，
-  本次只：(a) 在 `stopSignalRestore()` 的数量错位告警里给出 async 提示；(b) 在
-  `signal-serialize.ts` 头部如实记录该限制。真正修复需重开设计，见下。
+- **日期**: 2026-12-31（原记录 2026-09-05）
+- **状态**: 已实现（keyed 信号恢复；原「同步窗口」限制保留，未 key 的 async 信号仍无法恢复）
+- **决策**: 为 `createSignal` 增加显式 `{ key }` 身份，服务端在状态信封记录 key 表，客户端按 key 恢复；未 key 信号保留旧的位置恢复语义，旧载荷（无 `k`）行为不变。
 
 ## 背景
 
 kiko 的 SSR 信号恢复是**位置化 + 同步窗口**：
 
-- 服务端在**一个同步渲染栈 + await 整体**后 `serializeSignals()`，快照含 async 子树
+- 服务端在一个同步渲染栈 + await 整体后 `serializeSignals()`，快照含 async 子树
   （`<Suspend>` 内 lazy / async 组件）awaited 之后创建的信号，按其文档序 ID 排列。
-- 客户端 `hydrate()` 是**单同步栈**：`hydrate()` 返回时（`finally` 里）
+- 客户端 `hydrate()` 是单同步栈：`hydrate()` 返回时（`finally` 里）
   `stopSignalRestore()` 立即关闭恢复窗口。
 
-于是出现不对称：
+于是出现不对称：async 子树在两端创建时机不同（SSR awaited / client
+post-hydration），按位置消费会错位，且 await 之后创建的信号根本不在窗口内。
 
-```
-服务端                          客户端
-Suspend(async)                  Suspend(async)
-  s = createSignal('a')  #0       s = createSignal('a')  #0   ← 窗口内,恢复 ✓
-  await …                         await …
-  t = createSignal('b')  #1       t = createSignal('b')  #1   ← 窗口已关,不恢复
-```
+## 已实现设计
 
-- `t` 拿客户端初始值，服务端快照里的 `#1` 没被消费。
-- 若 Suspend 下方还有兄弟信号，它们整体错位消费 `#1..#n`（同 typeof 时静默换值，
-  数量错位时报「树不同」——归因误导）。
+### 1. 显式 key 身份
 
-这是 AGENTS.md「signal creation order must match between server and client」在
-async 子树上的直接塌缩：async 子树在两端**创建时机不同**（SSR awaited / client
-post-hydration），位置化对齐天然失效。
+- `@kikojs/dom` 与 `@kikojs/signal` 的 `createSignal(initial, { key?: string })`
+  均支持（仍返回标准 `Signal.State`，既有调用不变；非字符串 key 抛 `TypeError`）。
+- `kiko:signal-hooks` 的钩子更新为 `restore(initial, key?)` / `track(sig, key?)`；
+  HMR 的 `takeSignal(initial)` 不涉及 key，行为不变。
+- 同一捕获内 key 重复在 `serializeSignals()` fail-fast；信封内 key 重复在
+  `restoreSignals()` fail-fast（校验先于任何槽位变更）。
 
-## 为什么不能简单修
+### 2. 信封格式
 
-1. **时序不可对齐**：客户端 async 模块在 `hydrate()` 返回后的微任务/宏任务里才跑
-   完 await 并 `createSignal`。没有同步点能「等到」它再关窗口，除非把 `hydrate()`
-   变异步——破坏现有同步契约（disposer 同步返回、事件立即可用）。
-2. **归属不可判定**：恢复是纯位置消费。窗口关闭后创建的信号，无法可靠判断它对应
-   服务端快照里哪个迟到 ID——尤其多个 async 子树、乱序 resolve 时。
-3. **跨模块状态**：async 子树往往来自独立模块（`lazy`），其信号是模块级、与文档序
-   无稳定映射。
+`{"v":1,"s":[...],"k":[key|null,...]?,"l":[...]?}`：
 
-## 候选方向（讨论用，未实现）
+- `k` 与 `s` 等长；未 key 信号为 `null`。没有任何 key 时不输出 `k`，旧载荷体积不变。
+- `l` 仍为无法完美 JSON 化的信号**原始位置**索引；keyed 信号恢复时按原始 index 兑现
+  lossy gate 并报 `signal #<index>`。
+- 若注册 codec，`k` 不参与 encode/decode（encode/decode 仍逐位置作用于 `s`）。
 
-| 方向                                                                                                                           | 代价                    | 收益               |
-| ------------------------------------------------------------------------------------------------------------------------------ | ----------------------- | ------------------ |
-| **A. 同步子树内禁 async 信号**：文档/告警要求 async 组件把状态放到 Suspend 外（同步顶层）或模块级，await 后不再 `createSignal` | 约束用户，需可执行检查  | 边界收死，消除盲区 |
-| **B. 每异步子树独立小状态包**：async 模块在客户端加载后自行拿「本模块的 SSR 快照」（模块级 key 化恢复，非文档序）              | 新协议 + 序列化格式变更 | 真恢复             |
-| **C. 保持现状 + 检测提示**（本次）                                                                                             | 零                      | 至少不误导         |
+### 3. 恢复语义（`restoreSignals` / `nextRestoreValue`）
 
-## 为什么先落 C（不直接实现 A/B）
+- `restoreSignals` 解析 `k`，建立 key → 原始 index 映射与每位置的已消费位图。
+- `nextRestoreValue(key)`：
+  - 信封带 `k` 且 key 存在：按 key 取对应原始 index 的值并标记已消费；
+  - 同一 key 被消费两次：fail-fast throw（`duplicate signal key ... more than once`）；
+  - 信封带 `k` 但 key 不存在：不偷取其它槽位，计为 deficit 并使用客户端初始值；
+  - 未 key 信号：按旧位置语义从前往后消费，跳过已消费与 keyed 槽位；
+  - 旧载荷（无 `k`）：忽略 key，完全沿用原位置语义（兼容）。
+- 诊断保持原契约：未消费的 unkeyed 槽位 / deficit 在 `stopSignalRestore()` 报数量失配；
+  类型指纹按原始 index 采样并汇总；lossy gate 按原始 index throw。
 
-恢复协议改了要动 envelope 版本号与两端契约，且 B 需要真实消费场景验证 API 形状；
-A 的「可执行检查」在编译期做不到（createSignal 在 await 后无法静态识别）。按
-`context-scope.md` 的流程约束——讨论优先于实现——先留档，遇 ≥1 个真实 async
-状态需求时重开。
+### 4. 同步窗口关闭后的 keyed 迟到恢复
 
-## 触发条件
+- `stopSignalRestore()` 时：
+  - 未消费的 **keyed** 槽位不计入数量失配告警（它们可能由 await 之后的代码创建）；
+  - 未消费的 **unkeyed** 槽位仍报数量失配（旧行为不变，提示改用 key）；
+  - 将 keyed 条目（含 consumed 标记、原始 index、lossy 标记）保存为迟到恢复表。
+- `hydrate()` 的根槽位随同步栈弹出，迟到表会合并到兜底槽；async 续体运行在栈外
+  （`slot()` 回落兜底槽）时，`createSignal(initial, { key })` 仍可按键取回服务端值。
+- 迟到表生命周期：已消费条目在下一个水合根（`withSerializeSlot`）开始或新
+  `restoreSignals` / `startSignalCapture` 时清理；未消费条目保留待异步信号消费。
+  因此 key 应在一次捕获/页面内唯一，不要用同一 key 代表后续无关信号。
+- 迟到 keyed 恢复同样兑现 lossy gate、重复消费 fail-fast；类型失配因不再有
+  `stopSignalRestore` 汇总点，会在迟到恢复时立即 `console.error` 报出（含原始 index）。
 
-出现真实场景：async 组件在 await 后必须持有**随请求变化**且需水合一致的状态，
-且不能上提到同步顶层时，重开讨论 A/B。
+## 保留的限制
 
-## 流程约束
+- 未 key 的 async 信号在 `await` 之后创建仍无法恢复（窗口已关闭）；需要跨 async
+  恢复的信号必须在服务端与客户端都传同一个 `key`。
+- 位置化恢复下，同型基础类型（两个 number / 两个 string…）未 key 信号错序仍不可
+  区分（旧契约固有盲区）；keyed 信号不受此影响。
+- 捕获覆盖 `@kikojs/dom` / `@kikojs/signal` 的 `createSignal`（需在渲染前加载
+  `@kikojs/dom` 或 server 入口）；computed 不捕获；模块级 pre-created 信号不在
+  捕获窗口内。
 
-**讨论优先于实现**：本记录存在即约定——任何后续会话在落地 A 或 B 前，必须先与
-用户对齐方案，不得以本记录为由直接实现。
+## 候选方向回顾
+
+原记录曾列出 A（禁 async 信号）/ B（每异步子树独立状态包）/ C（保持现状+提示）。
+本次落地的是 B 的显式身份变体：不改变 envelope 版本、不要求独立小状态包，只给需要
+跨 async/乱序恢复的信号一个显式 key；未 key 路径与旧载荷保持兼容。
+
+## 相关测试
+
+- `packages/dom/test/signal-serialize.test.tsx`：捕获 `k` 对齐/省略、乱序混合恢复、
+  await 后 keyed 迟到恢复、@kikojs/signal 参与、旧载荷兼容、重复 key（捕获/信封/消费）、
+  malformed `k`、lossy 原始 index、类型失配原始 index。
+- `packages/dom/test/hydrate.test.tsx`：`renderToPage` 状态脚本 + `hydrate()` 后 async
+  创建的 keyed 信号恢复端到端。
+- `packages/signal/test/signal.test.ts`：hooks 透传 key / 非字符串 key 拒绝。

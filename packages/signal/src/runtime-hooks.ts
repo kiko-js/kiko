@@ -13,10 +13,10 @@ import type { Signal } from "signal-polyfill"
 export interface SignalHooks {
   /** True while a DOM hydration root is evaluating (HMR reuse is skipped). */
   isHydrating?: () => boolean
-  /** Consume the next SSR restored value, falling back to `initial`. */
-  restore?: (initial: unknown) => { value: unknown; restored: boolean }
-  /** Record a signal for SSR capture. */
-  track?: (sig: Signal.State<unknown>) => void
+  /** Consume the SSR restored value for `key` (or next positional slot), falling back to `initial`. */
+  restore?: (initial: unknown, key?: string) => { value: unknown; restored: boolean }
+  /** Record a signal (and optional SSR restore key) for capture. */
+  track?: (sig: Signal.State<unknown>, key?: string) => void
   /**
    * False while an SSR render window is active: effects must not run or
    * register watchers in that window.
