@@ -34,6 +34,35 @@ export interface NavigateOptions {
   state?: unknown
 }
 
+/** 导航/提交生命周期状态：初始加载与导航加载为 loading，表单提交为 submitting */
+export type NavigationState = "idle" | "loading" | "submitting"
+
+/** 提交选项：`formData` 可直接传 FormData，或传普通对象自动转成 FormData */
+export interface SubmitOptions {
+  /** HTTP 方法，默认 `POST`；`GET` / `HEAD` 不带请求体 */
+  method?: string
+  /** 表单数据：FormData 原样使用；普通对象按 key 逐项 append（数组值重复 append） */
+  formData?: FormData | Record<string, unknown>
+  /** 传给 action 所读 Request 的请求头 */
+  headers?: HeadersInit
+  /** 是否替换当前历史记录（同 URL 提交缺省不产生新历史条目） */
+  replace?: boolean
+  /** 随提交保存到 location.state 的状态 */
+  state?: unknown
+}
+
+/** `router.submit()` 的落定结果 */
+export interface SubmitResult {
+  /** `committed` 已提交；`blocked` 被守卫中止；`stale` 被更新的导航/提交覆盖 */
+  status: "committed" | "blocked" | "stale"
+  /** 落定后的位置（重定向后为目标位置） */
+  location: RouteLocation
+  /** 本次 action 的返回值（无 action / 被重定向 / 被阻止时为 undefined） */
+  actionData: unknown
+  /** 本次 action 抛出的非控制流错误；无错为 null */
+  actionError: unknown
+}
+
 /** 路由记录 */
 /**
  * Extract `:param` names from a path pattern into a params object type.
@@ -73,6 +102,19 @@ export interface RouteRecord<T extends string = string> {
    * 渲染 catch-all 路由）。
    */
   loader?: RouteLoader<unknown, ParamsOf<T>>
+  /**
+   * 路由 action：由 `router.submit()` / `useSubmit()` 触发的提交阶段执行。
+   * 目标匹配链最深层（leaf）路由的 action 在守卫之后、loader 重跑之前运行；
+   * 可 `await ctx.request.formData()`，返回 redirect()/notFound() 走控制流，
+   * 其余返回值写入 `router.actionData` 并可经 `useActionData()` 读取。
+   */
+  action?: RouteAction<unknown, ParamsOf<T>>
+  /**
+   * 路由错误组件：当该匹配深度存在 loader / action 错误时，`<Outlet>` 用
+   * 它替代路由组件渲染。上下文提供 `error` / `route` / `params` / `query` /
+   * `location` / `router` 与 `reset()`（清除本层及更深错误并重跑 loader）。
+   */
+  errorComponent?: RouteErrorComponent<ParamsOf<T>>
   /**
    * 路由级 head 描述：title / meta / links。匹配链上的 head 按父→子合并
    * （子路由的 title 覆盖父路由，meta / links 追加）。函数形式在 loaders
@@ -121,6 +163,35 @@ export type RouteLoader<T = unknown, P extends RouteParams = RouteParams> = (
   context: LoaderContext<P>,
 ) => T | Promise<T>
 
+/** action 执行上下文：在 loader 上下文基础上增加本次提交构造的 Request */
+export interface ActionContext<P extends RouteParams = RouteParams> extends LoaderContext<P> {
+  /** 客户端/服务端按目标 URL 构造的 Request，可 `await request.formData()` */
+  request: Request
+}
+
+/** 路由 action：返回任意提交数据，或返回/抛出 redirect() / notFound() */
+export type RouteAction<T = unknown, P extends RouteParams = RouteParams> = (
+  context: ActionContext<P>,
+) => T | Promise<T>
+
+/** 路由错误组件上下文（error / params / query / location 均为响应式快照） */
+export interface RouteErrorContext<P extends RouteParams = RouteParams> {
+  /** 当前深度的错误（响应式快照；无错时为 null） */
+  error: ReactiveSnapshot<unknown>
+  route: RouteRecord
+  params: ReactiveSnapshot<P>
+  query: ReactiveSnapshot<RouteQuery>
+  location: ReactiveSnapshot<RouteLocation>
+  router: Router
+  /** 清除本层及更深错误并重跑 loader（可 await）；成功后恢复渲染路由组件 */
+  reset: () => Promise<void>
+}
+
+/** 路由错误组件 */
+export type RouteErrorComponent<P extends RouteParams = RouteParams> = (
+  context: RouteErrorContext<P>,
+) => Renderable
+
 /** head 描述（title / meta / links） */
 export interface HeadDescriptor {
   title?: string
@@ -165,6 +236,12 @@ export interface RouterHydrationData {
   head?: HeadDescriptor | null
   /** loader 抛出 notFound() 导致的兜底匹配 */
   notFound?: boolean
+  /** 非 null 的路由错误（按匹配深度）；仅在存在错误时输出 */
+  errors?: Array<{ index: number; error: unknown }>
+  /** 最近一次 action 的错误（无错时不输出） */
+  actionError?: unknown
+  /** 最近一次 action 的返回数据（undefined 时不输出） */
+  actionData?: unknown
 }
 
 /**
@@ -407,6 +484,18 @@ export interface Router {
    * 组件通过 `useLoaderData()` 响应式读取。
    */
   readonly loaderData: Signal.State<readonly unknown[]>
+  /** 最近一次提交的 action 返回数据（无 action / 导航后为 undefined） */
+  readonly actionData: Signal.State<unknown>
+  /** 最近一次提交的 action 错误（无错为 null；invalidate 保留，下次导航清除） */
+  readonly actionError: Signal.State<unknown>
+  /**
+   * 按匹配深度的路由错误数组：loader / action 抛非控制流错误时记录到对应
+   * 下标（无错为 null）。`<Outlet>` 在对应深度存在 error 且路由定义了
+   * `errorComponent` 时渲染错误组件。
+   */
+  readonly errors: Signal.State<readonly (unknown | null)[]>
+  /** 导航/提交状态：`idle` / `loading`（初始与导航）/ `submitting`（表单提交） */
+  readonly navigation: Signal.Computed<NavigationState>
   /** 当前匹配链合并后的 head 描述（无 head 时为 null） */
   readonly head: Signal.State<HeadDescriptor | null>
   /** 当前路由的 HTTP 状态码（默认 200；未匹配 / catch-all / notFound 为 404） */
@@ -421,6 +510,12 @@ export interface Router {
    */
   readonly ready: Promise<RouterReadyResult>
   navigate(to: NavPath | number, options?: NavigateOptions): Promise<void>
+  /** 提交表单到目标路由链：守卫 → leaf action → 重跑 loader → 提交位置/afterEach */
+  submit(to: NavPath, options?: SubmitOptions): Promise<SubmitResult>
+  /** 重跑当前 URL 匹配链 loader 并提交新数据（保留 location/state；awaitable） */
+  invalidate(): Promise<void>
+  /** 预取目标匹配链 loader；结果缓存供下一次导航复用，失败不抛出 */
+  prefetch(to: NavPath): Promise<void>
   push(to: NavPath, state?: unknown): void
   replace(to: NavPath, state?: unknown): void
   back(): void
@@ -452,6 +547,8 @@ export interface RouterOptions {
     | ((to: RouteLocation, from: RouteLocation | null) => void)[]
   /** 基础路径（path 模式下生效） */
   base?: string
+  /** action Request 的 origin（SSR 无 window.location 时使用；默认 http://localhost） */
+  origin?: string
   /**
    * 服务端 → 客户端的水合数据（`serializeRouterData(router)` 或页面
    * `kiko-router-data` 脚本）。提供时初始导航匹配且路径一致则不重复执行

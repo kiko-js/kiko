@@ -9,7 +9,16 @@ import { createMatcher } from "./matcher"
 import { toReactive, type ReactiveSnapshot } from "./reactive"
 import { navigateFrom } from "./utils"
 import { Signal } from "signal-polyfill"
-import type { NavPath, RouteLocation, RouteParams, RouteQuery, Router } from "./types"
+import type {
+  NavPath,
+  NavigationState,
+  RouteLocation,
+  RouteParams,
+  RouteQuery,
+  Router,
+  SubmitOptions,
+  SubmitResult,
+} from "./types"
 
 export type { ReactiveSnapshot }
 
@@ -122,4 +131,45 @@ export function useNavigate(): (
 ) => Promise<void> {
   const router = useRouter()
   return navigateFrom(router)
+}
+
+/** 当前导航/提交状态（`idle` | `loading` | `submitting`）的响应式快照。 */
+export function useNavigation(): ReactiveSnapshot<NavigationState> {
+  const router = useRouter()
+  const signal = new Signal.Computed(() => router.navigation.get())
+  return toReactive(signal)
+}
+
+/**
+ * 读取当前路由组件所属匹配深度（或指定深度）的路由错误；无错时为 null。
+ * 路由组件里也可在 `errorComponent` 内使用（帧深度即错误深度）。
+ */
+export function useRouteError<T = unknown>(index?: number): ReactiveSnapshot<T | null> {
+  const router = useRouter()
+  const depth = currentFrame()?.depth ?? 0
+  const ownIndex = index ?? Math.max(depth - 1, 0)
+  const signal = new Signal.Computed(
+    () => (router.errors.get()[ownIndex] as T | null | undefined) ?? null,
+  )
+  return toReactive(signal)
+}
+
+/** 读取最近一次 action 提交的返回数据（无 action 数据时为 undefined）。 */
+export function useActionData<T = unknown>(): ReactiveSnapshot<T | undefined> {
+  const router = useRouter()
+  const signal = new Signal.Computed(() => router.actionData.get() as T | undefined)
+  return toReactive(signal)
+}
+
+/** 读取最近一次 action 提交抛出的错误（无错时为 null）。 */
+export function useActionError<T = unknown>(): ReactiveSnapshot<T | null> {
+  const router = useRouter()
+  const signal = new Signal.Computed(() => (router.actionError.get() as T | null) ?? null)
+  return toReactive(signal)
+}
+
+/** 表单提交函数：绑定当前 router 的 `submit(to, options?)` → `Promise<SubmitResult>`。 */
+export function useSubmit(): (to: NavPath, options?: SubmitOptions) => Promise<SubmitResult> {
+  const router = useRouter()
+  return (to, options) => router.submit(to, options)
 }

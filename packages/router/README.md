@@ -1,6 +1,6 @@
 # @kikojs/router
 
-基于 `@kikojs/dom` 的声明式路由。支持 path / hash / memory 三种模式、嵌套路由、路由守卫、loader / head / 状态码、SSR 与水合、`Link` / `Outlet` 导航原语与路由 hooks。
+基于 `@kikojs/dom` 的声明式路由。支持 path / hash / memory 三种模式、嵌套路由、路由守卫、loader / action / 错误边界 / head / 状态码、导航 pending、invalidate / prefetch、SSR 与水合、`Link` / `Outlet` 导航原语与路由 hooks。
 
 ## 安装
 
@@ -98,9 +98,82 @@ const routes = [
   或 `notFound(data?)`（以 404 落定并渲染 catch-all，保留布局前缀的 loader 数据）。
 - 初始路由带 loader 时，`<Outlet>` 会等数据落定再执行路由组件，保证组件首次执行时
   数据已就绪；普通导航期间旧页面保持挂载，提交时 location 与 loaderData 同时更新。
+- loader 抛出非控制流错误时会 `reportError` 并记录到 `router.errors[index]`，但导航仍然
+  提交 location（向后兼容）；路由定义 `errorComponent` 时由 `<Outlet>` 在该深度渲染错误
+  组件（见下方“错误态与 errorComponent”）。
 - SSR 在水合数据中携带 loader 结果：`serializeRouterData(router)` /
   `renderRouterDataScript(router)` 生成 `#kiko-router-data` 脚本，客户端自动扫描或通过
   `createRouter({ hydrationData })` 传入，路径与匹配链一致时直接采用，不重复执行 loader。
+
+### action / submit / navigation
+
+路由记录可定义 `action`，用于表单提交（`POST` 等）后写入数据并重跑 loader：
+
+```tsx
+import { useActionData, useNavigation, useSubmit } from "@kikojs/router"
+import { computed } from "@kikojs/signal"
+
+const routes = [
+  {
+    path: "/users",
+    loader: () => listUsers(),
+    action: async ({ request }) => {
+      const form = await request.formData()
+      const name = String(form.get("name") ?? "")
+      if (!name) return { error: "name required" }
+      await createUser(name)
+      // 也可以 return / throw redirect("/users") 或 notFound()
+    },
+    component: () => {
+      const data = useActionData<{ error?: string }>()
+      const nav = useNavigation()
+      const submit = useSubmit()
+      return (
+        <form
+          onSubmit={e => {
+            e.preventDefault()
+            void submit("/users", { formData: new FormData(e.currentTarget) })
+          }}
+        >
+          <input name="name" />
+          <button disabled={computed(() => nav() === "submitting")}>Create</button>
+          <p>{computed(() => data()?.error ?? "")}</p>
+        </form>
+      )
+    },
+  },
+]
+```
+
+- **`action`**：签名 `(ctx) => unknown | Promise<unknown>`，`ctx = { request, params, query, location, route, router, signal }`。`request` 由客户端/服务端按目标 URL 构造（当前 `origin` + `base` + `fullPath`；SSR 无 `window.location` 时默认 `http://localhost`，可用 `createRouter({ origin })` 覆盖），支持 `await ctx.request.formData()`。`formData` 传 `FormData` 原样使用，传普通对象会按 key 转成 FormData（数组值重复 append，`undefined` 跳过）；`method` 默认 `POST`，`GET` / `HEAD` 不带请求体；`headers` 透传给 Request。
+- **`router.submit(to, options?)`**：`options = { method?, formData?, headers?, replace?, state? }`，返回 `Promise<SubmitResult>`（`{ status: "committed" | "blocked" | "stale", location, actionData, actionError }`）。流程：`navigation = submitting` → 守卫 → **目标匹配链最深层（leaf）路由**的 action（leaf 无 action 则跳过）→ redirect/notFound 处理 → 重跑目标链 loader → 提交 URL / location / afterEach → `navigation = idle`。同 URL 提交且未传 `replace` 时不会新增历史条目（仍会重跑 action/loader 并触发 afterEach）。
+- **控制流**：action 返回或抛出 `redirect()` / `redirectReplace()` 走重定向；返回或抛出 `notFound(data?)` 以 404 落定并渲染 catch-all（保留布局前缀 loader 数据，不运行失败 leaf 与 catch-all 的 loader，catch-all 槽位得到 `data`）。**返回值只有 helper 描述符才算控制流**：action 返回恰好含 `path` 字段的普通对象仍作为 `actionData` 提交（与 loader 的结构同形识别不同）；抛出的结构同形对象按控制流处理。
+- **`useSubmit()`**：返回绑定的 `(to, options?) => Promise<SubmitResult>`；`SubmitResult` 用于判断 `status` / 读取 `actionData` / `actionError`。
+- **导航状态**：`router.navigation` 是 `Signal.Computed<"idle" | "loading" | "submitting">`——初始加载与普通导航（含 push/replace/popstate/invalidate/等待在途 prefetch）为 `loading`，表单提交全程为 `submitting`（从 action 到 loader 重跑完成），空闲为 `idle`。`useNavigation()` 返回 `ReactiveSnapshot`，可直接放进 `computed` / effect / JSX 绑定。
+- **action 数据**：成功返回值写入 `router.actionData`（无 action / 普通导航后为 `undefined`），通过 `useActionData<T>()` 响应式读取；action 抛出的非控制流错误写入 `router.actionError`（无错为 `null`）与 `router.errors[leafIndex]`，通过 `useActionError<T>()` 或错误组件读取。普通导航与提交会清除 action 状态，`invalidate()` 保留 action 状态。
+- **SSR 提交**：服务端可在 `await router.ready` 之后直接 `await router.submit(to, options)`（如根据请求方法/表单调用），再渲染页面；`actionData` 会出现在 `useActionData()` 与水合数据中。
+
+### 错误态与 errorComponent
+
+- `router.errors` 是按匹配深度的数组（`readonly (unknown | null)[]`，无错为 `null`）；loader 抛非控制流错误记录到对应深度并 `reportError`，action 抛错同时记录到 `router.errors[leafIndex]` 与 `router.actionError`。导航仍提交 location。
+- 路由记录 `errorComponent?: (ctx) => Renderable`。`<Outlet>` 在对应深度存在 error 且该路由定义 `errorComponent` 时渲染它，否则保持原行为（继续渲染路由组件，错误仍可在 `router.errors` / `useRouteError()` 中读取）。
+- 错误组件上下文 `ctx = { error, route, params, query, location, router, reset }`：`error` / `params` / `query` / `location` 均为响应式快照（错误更新时绑定原地刷新，错误组件函数只执行一次）；`route` 为当前路由记录；`reset()` 清除本层及更深错误并重跑 loader（可 await），成功后 `<Outlet>` 恢复渲染路由组件。
+- `useRouteError(index?)` 读取当前匹配深度（或指定深度）的错误快照；`useActionError<T>()` 读取最近一次 action 错误。
+- SSR 下同样生效：`await router.ready` 后 `renderToFragment`（或流式渲染）渲染 `errorComponent`；`serializeRouterData` 会在存在错误时携带 `errors` / `actionError` / `actionData` 可选字段，客户端采用水合数据后保持同一分支渲染而不重跑 loader。
+
+### invalidate（重验证）
+
+`await router.invalidate()` 重新执行当前 URL 匹配链的 loader 并提交新数据：保留 location / state 与组件实例（不重建路由组件），不运行守卫与 afterEach；更新 loaderData / head / errors / notFound（loader 抛出 notFound 会切换 catch-all，redirect 会发起导航）；期间 `navigation` 为 `loading`。同时清空 prefetch 缓存并中止在途 prefetch。
+
+### prefetch
+
+`await router.prefetch(to)` 预取目标匹配链的 loader（没有 loader 的路由链不缓存；不预热路由组件——本包无 lazy 路由字段）：
+
+- 缓存键为目标的 `fullPath`（含 query / hash；不含 state），结果缓存整条 data phase（loader 数据 / errors / notFound 兜底 / head），供**下一次**导航到同一 `fullPath` 复用一次（消耗后删除；不同 query 不复用）；复用时不执行 loader / 函数 head。
+- 并发 `prefetch` 同一 `fullPath` 会去重；在途 prefetch 会被随后发起的同路径导航等待并复用，不会重复跑 loader。
+- 失败不抛出：loader 抛错会 `reportError` 并丢弃缓存（不写缓存），下一次导航重新执行 loader；`redirect()` / `notFound()` 结果会缓存并在下次导航时按控制流处理。
+- `invalidate()` / `dispose()` 清空缓存并中止在途 prefetch；带 action 的 `submit` 不使用预取缓存并作废目标条目的缓存。
+- SSR 无操作（仅影响内存缓存）；可用于预取即将进入的链接。
 
 ### head
 
@@ -198,7 +271,10 @@ const router = createRouter({
 
 - 滚动位置按历史条目存储（包装在 history.state 内，对 `location.state` 透明）；
 - 支持坐标（`top` / `left`）、元素（`el`：选择器或引用）与平滑滚动（`behavior`）；
-- 过期的异步结果会被丢弃（快速连续导航不会互相覆盖滚动）。
+- 过期的异步结果会被丢弃（快速连续导航不会互相覆盖滚动）；
+- **hash 自动滚动**：未配置 `scrollBehavior` 且导航目标带 `#id` 时，router 在导航提交后的下一帧
+  查找 `#id` 元素并 `scrollIntoView`；找不到元素时静默忽略，SSR（无 `window`）为无操作。
+  配置了 `scrollBehavior` 时完全由钩子接管，不再自动滚动。
 
 ## SSR（服务端渲染）
 
@@ -210,6 +286,10 @@ const router = createRouter({
   拿不到 router 时输出空（与客户端“无 router 渲染空”语义一致）。
 - **`Link`**：输出静态 `<a href>`（模式 / base 按请求作用域内的 active router 解析）。
 - **`Navigate`**：导航是客户端副作用，SSR 输出为空。
+- **错误 / action 状态**：`await router.ready` 后 `<Outlet>` 会在 loader/action 错误深度渲染
+  `errorComponent`；loader 抛 `notFound()` 仍走 catch-all 并令 `router.ready.status === 404`。
+  服务端可在 ready 后直接 `await router.submit(...)` 执行 action，再渲染页面；
+  `serializeRouterData` 在存在错误 / action 状态时输出可选字段供客户端水合采用。
 
 服务端必须用 **`createMemoryHistory`**（path / hash 两种 history 都会读取
 `window`），并以请求路径为初始路径。解析顺序（组件/hook 隐式拿 router）：
@@ -291,12 +371,12 @@ children 在内层 Router 的渲染帧内求值并精确绑定；函数 children
 
 ## API
 
-- **创建**：`createRouter(options)`（`mode: "path" | "hash" | "memory"`）、`getRouteProps`
+- **创建**：`createRouter(options)`（`mode: "path" | "hash" | "memory"`、`origin?`）、`getRouteProps`、`getRouteErrorProps`
 - **组件**：`Router`、`Link`、`Outlet`、`Navigate`
-- **Hooks**：`useRouter`、`tryUseRouter`、`useRoute`、`useParams`、`useQuery`、`useLocation`、`useIsActive`、`useMatch`、`useLoaderData`、`useNavigate`、`setActiveRouter`（仅客户端 / 测试）
-- **数据**：路由 `loader` / `head`、`useLoaderData`、`notFound`、`router.loaderData` / `head` / `status` / `notFound`、`renderHead`、`serializeRouterData`、`renderRouterDataScript`
-- **导航**：`useNavigate`、`redirect`、`redirectReplace`、`buildPath`
-- **类型**：`defineRoutes`、`RoutePaths`、`RouteRecord`、`RouterPaths`（模块增强）、`RouteMeta`（模块增强）、`ReactiveSnapshot`
+- **Hooks**：`useRouter`、`tryUseRouter`、`useRoute`、`useParams`、`useQuery`、`useLocation`、`useIsActive`、`useMatch`、`useLoaderData`、`useNavigate`、`useNavigation`、`useSubmit`、`useRouteError`、`useActionData`、`useActionError`、`setActiveRouter`（仅客户端 / 测试）
+- **数据**：路由 `loader` / `action` / `errorComponent` / `head`、`useLoaderData`、`useActionData`、`useActionError`、`useRouteError`、`notFound`、`redirect`、`router.loaderData` / `actionData` / `actionError` / `errors` / `navigation` / `head` / `status` / `notFound`、`renderHead`、`serializeRouterData`、`renderRouterDataScript`、`renderRouterDataScriptFromData`
+- **导航**：`useNavigate`、`useSubmit`、`router.navigate` / `submit` / `invalidate` / `prefetch`、`redirect`、`redirectReplace`、`buildPath`
+- **类型**：`defineRoutes`、`RoutePaths`、`RouteRecord`、`RouterPaths`（模块增强）、`RouteMeta`（模块增强）、`ReactiveSnapshot`、`ActionContext`、`RouteAction`、`RouteErrorContext`、`RouteErrorComponent`、`NavigationState`、`SubmitOptions`、`SubmitResult`
 - **守卫**：`createAuthGuard`、`combineGuards`
 - **历史**：`createPathHistory`、`createHashHistory`、`createMemoryHistory`
 - **SSR**：`withSSRRouter`（`@kikojs/router/server`）

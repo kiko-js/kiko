@@ -4,9 +4,10 @@ import { createHashHistory, createMemoryHistory, createPathHistory } from "./his
 import { createMatcher } from "./matcher"
 import { toReactive } from "./reactive"
 import { mergeHeads, normalizeHead } from "./head"
-import { setRouterDataWait } from "./data-state"
+import { getRouterErrorReset, setRouterDataWait, setRouterErrorReset } from "./data-state"
 import { isNotFoundHelper, isRedirectHelper } from "./utils"
 import type {
+  ActionContext,
   EntryScroll,
   HeadDescriptor,
   HeadContext,
@@ -14,9 +15,11 @@ import type {
   HistoryLocation,
   LoaderContext,
   NavigateOptions,
+  NavigationState,
   NotFoundDescriptor,
   RedirectDescriptor,
   RouteComponentProps,
+  RouteErrorContext,
   RouteGuard,
   RouteLocation,
   RouteMode,
@@ -24,11 +27,14 @@ import type {
   RouteQuery,
   RouteMatch,
   RouteLoader,
+  RouteRecord,
   Router,
   RouterHydrationData,
   RouterOptions,
   RouterReadyResult,
   ScrollPosition,
+  SubmitOptions,
+  SubmitResult,
 } from "./types"
 import { claimManualScrollRestoration, releaseManualScrollRestoration } from "./history"
 
@@ -80,6 +86,8 @@ type DataPhase =
       notFound: boolean
       /** 显示链与 path 派生链不同（loader notFound 兜底到 catch-all）时写入 matchedOverride */
       override: RouteMatch[] | null
+      /** 按显示匹配深度的错误（无错为 null）；loader/action 错误不阻断提交 */
+      errors: readonly (unknown | null)[]
     }
   | { kind: "redirect"; redirect: RedirectDescriptor }
   | { kind: "stale" }
@@ -91,6 +99,45 @@ type LoaderResult =
   | { kind: "notFound"; index: number; data: unknown }
   | { kind: "error"; error: unknown }
   | { kind: "aborted" }
+
+/** 一次 commit 的内部选项（重定向递归复用同一 seq） */
+interface CommitOptionsInternal {
+  replace?: boolean
+  state?: unknown
+  redirectDepth?: number
+  seq?: number
+  initial?: boolean
+  skipLeave?: boolean
+  /** 本次提交的 action 载荷；仅首次目标执行，重定向后不再携带 */
+  submit?: SubmitPayload
+  /** 跳过同 URL noop 判定（submit / invalidate 需重跑数据） */
+  force?: boolean
+}
+
+/** 已构造好的 action 提交载荷 */
+interface SubmitPayload {
+  method: string
+  body?: FormData
+  headers?: HeadersInit
+}
+
+/** commit 的完整落定结果 */
+interface CommitOutcome {
+  result: CommitResult
+  actionData?: unknown
+  actionError?: unknown
+}
+
+/** action 错误记录（深度 + 错误） */
+interface ActionErrorInfo {
+  index: number
+  error: unknown
+}
+
+/** prefetch 缓存：一次已完成的 data phase，按目标 fullPath 复用一次 */
+interface PrefetchEntry {
+  phase: DataPhase
+}
 
 const REDIRECT_KEYS = new Set(["path", "replace", "state"])
 
@@ -119,6 +166,91 @@ function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
     value !== null &&
     typeof (value as { then?: unknown }).then === "function"
   )
+}
+
+/** 鸭子类型识别 FormData（兼容跨 realm 的 happy-dom / Node FormData 实例）。 */
+function isFormDataLike(value: unknown): value is FormData {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as FormData).append === "function" &&
+    typeof (value as FormData).get === "function" &&
+    typeof (value as FormData).entries === "function"
+  )
+}
+
+function appendFormValue(fd: FormData, key: string, value: unknown): void {
+  if (value === undefined) return
+  if (Array.isArray(value)) {
+    for (const item of value) appendFormValue(fd, key, item)
+    return
+  }
+  if (value === null) {
+    fd.append(key, "")
+    return
+  }
+  if (typeof value === "string") {
+    fd.append(key, value)
+    return
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    fd.append(key, String(value))
+    return
+  }
+  if (typeof Blob !== "undefined" && value instanceof Blob) {
+    fd.append(key, value)
+    return
+  }
+  // 普通对象/数组以外的值按 JSON 文本提交，避免变成 "[object Object]"。
+  let serialized: string
+  try {
+    serialized = JSON.stringify(value) ?? String(value)
+  } catch {
+    serialized = String(value)
+  }
+  fd.append(key, serialized)
+}
+
+/** 把 submit 选项里的 formData 归一化为 FormData body。 */
+function normalizeSubmitBody(
+  input: FormData | Record<string, unknown> | undefined,
+): FormData | undefined {
+  if (input === undefined) return undefined
+  if (isFormDataLike(input)) return input
+  const fd = new FormData()
+  for (const [key, value] of Object.entries(input)) appendFormValue(fd, key, value)
+  return fd
+}
+
+const BODYLESS_METHODS = new Set(["GET", "HEAD"])
+
+/** 按目标位置构造 action 可读的 Request（客户端与 SSR 共用）。 */
+function createActionRequest(url: string, payload: SubmitPayload): Request {
+  const init: RequestInit = { method: payload.method }
+  if (payload.headers !== undefined) init.headers = payload.headers
+  if (payload.body !== undefined && !BODYLESS_METHODS.has(payload.method)) {
+    init.body = payload.body
+  }
+  return new Request(url, init)
+}
+
+/**
+ * action 返回值分类：只有 helper 构造的 redirect/notFound 才算控制流，普通数据
+ * （即使恰好含有 `path` 字段）仍作为 actionData 提交。
+ */
+function classifyActionValue(value: unknown): LoaderResult {
+  if (isRedirectHelper(value)) return { kind: "redirect", redirect: value }
+  if (isNotFoundHelper(value)) return { kind: "notFound", index: 0, data: value.data }
+  return { kind: "ok", value }
+}
+
+/** action 抛错分类：抛出的控制流描述符（含结构同形）走重定向/404，其余记为 actionError。 */
+function classifyActionError(err: unknown, signal: AbortSignal): LoaderResult {
+  if (isRedirectLike(err)) return { kind: "redirect", redirect: err }
+  if (isNotFoundLike(err)) return { kind: "notFound", index: 0, data: err.data }
+  if (signal.aborted) return { kind: "aborted" }
+  reportError(err)
+  return { kind: "error", error: err }
 }
 
 function matchChainDiffers(a: RouteMatch[], b: RouteMatch[]): boolean {
@@ -370,6 +502,15 @@ export function createRouter(options: RouterOptions): Router {
   // loader 抛出 notFound() 时把叶子替换为 catch-all（路径本身没变，单纯
   // path 派生的 matched 无法表达）。
   const loaderData = createSignal<readonly unknown[]>([])
+  // action 状态：actionData 是最近一次提交的返回数据；actionError 是 action 抛出的
+  // 非控制流错误（无错为 null）。actionErrorIndex 记录错误所在匹配深度，供 reset 清理。
+  const actionData = createSignal<unknown>(undefined)
+  const actionError = createSignal<unknown>(null)
+  let actionErrorIndex = -1
+  // 按匹配深度的错误数组（loader / action 错误；无错为 null）。
+  const errors = createSignal<readonly (unknown | null)[]>([])
+  const navigationState = createSignal<NavigationState>("idle")
+  const navigation = new Signal.Computed(() => navigationState.get())
   const head = createSignal<HeadDescriptor | null>(null)
   const matchedOverride = createSignal<RouteMatch[] | null>(null)
   const notFoundFlag = createSignal(false)
@@ -420,6 +561,45 @@ export function createRouter(options: RouterOptions): Router {
     activeControllers.clear()
   }
 
+  /** action Request 使用的 origin：配置值优先，其次浏览器 location，SSR 回退 localhost。 */
+  function requestOrigin(): string {
+    if (options.origin) return options.origin
+    if (typeof window !== "undefined" && window.location?.origin) return window.location.origin
+    const globalLocation = (globalThis as { location?: { origin?: string } }).location
+    if (globalLocation?.origin) return globalLocation.origin
+    return "http://localhost"
+  }
+
+  /** 按目标位置拼出 logic URL：path/memory 带 base，hash 模式不带。 */
+  function requestUrlFor(to: RouteLocation): string {
+    const prefix = mode === "hash" ? "" : base
+    const full = to.fullPath.startsWith("/") ? to.fullPath : "/" + to.fullPath
+    return requestOrigin() + prefix + full
+  }
+
+  /** 构造本次提交的 action 载荷（含 FormData body）。 */
+  function buildSubmitPayload(options: SubmitOptions | undefined): SubmitPayload {
+    const method = (options?.method ?? "POST").toUpperCase()
+    const payload: SubmitPayload = { method }
+    if (options?.headers !== undefined) payload.headers = options.headers
+    const body = normalizeSubmitBody(options?.formData)
+    if (body !== undefined) payload.body = body
+    return payload
+  }
+
+  // prefetch 缓存：key 为目标 fullPath；consumed once（下一次导航复用后删除）。
+  // invalidate() 递增 epoch 并清空；在途 prefetch 在 epoch 变化后丢弃结果。
+  const prefetchCache = new Map<string, PrefetchEntry>()
+  const prefetchInFlight = new Map<string, { promise: Promise<void> }>()
+  const prefetchControllers = new Set<AbortController>()
+  let prefetchEpoch = 0
+  let invalidateCounter = 0
+
+  function abortPrefetches(): void {
+    for (const controller of prefetchControllers) controller.abort()
+    prefetchControllers.clear()
+  }
+
   /** 匹配链上到第 index 项为止合并后的参数（loader / head 的 ctx.params）。 */
   function paramsUpTo(list: RouteMatch[], index: number): RouteParams {
     const result: RouteParams = {}
@@ -439,8 +619,9 @@ export function createRouter(options: RouterOptions): Router {
     if (isRedirectLike(err)) return { kind: "redirect", redirect: err }
     if (isNotFoundLike(err)) return { kind: "notFound", index, data: err.data }
     if (signal.aborted) return { kind: "aborted" }
+    // 非控制流错误：报告并记录到 errors[index]，但导航仍提交（向后兼容）。
     reportError(err)
-    return { kind: "ok", value: undefined }
+    return { kind: "error", error: err }
   }
 
   function evaluateHeadsSync(list: RouteMatch[]): HeadDescriptor | null {
@@ -507,8 +688,10 @@ export function createRouter(options: RouterOptions): Router {
     cells: Array<LoaderResult | undefined>,
     to: RouteLocation,
     signal: AbortSignal,
+    actionError?: ActionErrorInfo | null,
   ): DataPhase | Promise<DataPhase> {
     const values: unknown[] = new Array(matches.length).fill(undefined)
+    const errs: (unknown | null)[] = new Array(matches.length).fill(null)
     let control:
       | { kind: "redirect"; redirect: RedirectDescriptor }
       | { kind: "notFound"; index: number; data: unknown }
@@ -518,6 +701,8 @@ export function createRouter(options: RouterOptions): Router {
       if (!cell) continue
       if (cell.kind === "ok") {
         values[i] = cell.value
+      } else if (cell.kind === "error") {
+        errs[i] = cell.error
       } else if (cell.kind === "redirect" || cell.kind === "notFound") {
         if (!control) control = cell
       }
@@ -528,6 +713,7 @@ export function createRouter(options: RouterOptions): Router {
 
     let display: RouteMatch[] = matches
     let displayValues: unknown[] = values
+    let displayErrors: (unknown | null)[] = errs
     let notFoundHit = false
     let override: RouteMatch[] | null = null
     if (control?.kind === "notFound") {
@@ -536,17 +722,23 @@ export function createRouter(options: RouterOptions): Router {
       if (fallback) {
         // 布局前缀保留原 loader 值；新换入的 catch-all 叶子取 notFound(data)。
         const mapped: unknown[] = new Array(fallback.length).fill(undefined)
+        const mappedErrors: (unknown | null)[] = new Array(fallback.length).fill(null)
         for (let i = 0; i < fallback.length; i++) {
           const entry = fallback[i]!
           if (i < matches.length && matches[i]!.route === entry.route) {
             mapped[i] = values[i]
+            mappedErrors[i] = errs[i] ?? null
           }
         }
         mapped[fallback.length - 1] = control.data
         display = fallback
         displayValues = mapped
+        displayErrors = mappedErrors
         if (matchChainDiffers(fallback, matches)) override = fallback
       }
+    }
+    if (actionError && actionError.index >= 0 && actionError.index < displayErrors.length) {
+      displayErrors[actionError.index] = actionError.error
     }
 
     const headResult = evaluateHeads(display, displayValues, to, signal)
@@ -557,6 +749,7 @@ export function createRouter(options: RouterOptions): Router {
       head: resolvedHead,
       notFound: notFoundHit,
       override,
+      errors: displayErrors,
     })
     if (isPromiseLike(headResult)) {
       return Promise.resolve(headResult).then(result => build(result ?? null))
@@ -568,6 +761,8 @@ export function createRouter(options: RouterOptions): Router {
     matches: RouteMatch[],
     to: RouteLocation,
     parentSignal: AbortSignal,
+    seed?: { index: number; data: unknown },
+    actionError?: ActionErrorInfo | null,
   ): DataPhase | Promise<DataPhase> {
     // 每个 loader 独立 controller（受导航级 controller 联动）：
     // - redirect：立即中止所有兄弟 loader；
@@ -598,7 +793,17 @@ export function createRouter(options: RouterOptions): Router {
       abortFrom(result.kind === "redirect" ? 0 : index + 1)
       resolveControl?.()
     }
+    // action 返回 notFound()：等价于最深层 loader 抛出 notFound，只跑前缀
+    // 布局 loader，把 notFound(data) 交给 catch-all 叶子。
+    if (seed && seed.index >= 0 && seed.index < matches.length) {
+      const seeded: LoaderResult = { kind: "notFound", index: seed.index, data: seed.data }
+      cells[seed.index] = seeded
+      control = { index: seed.index, result: seeded }
+      abortFrom(seed.index + 1)
+      ;(resolveControl as (() => void) | null)?.()
+    }
     for (let i = 0; i < matches.length; i++) {
+      if (seed && i >= seed.index) break
       const match = matches[i]!
       const loader = match.route.loader as RouteLoader<unknown> | undefined
       if (!loader) continue
@@ -654,7 +859,7 @@ export function createRouter(options: RouterOptions): Router {
 
     const finishWithControl = (): DataPhase | Promise<DataPhase> => {
       const current = control
-      if (!current) return finishDataPhase(matches, cells, to, parentSignal)
+      if (!current) return finishDataPhase(matches, cells, to, parentSignal, actionError)
       if (current.result.kind === "redirect") {
         // 立即改道，不等兄弟 loader。
         return { kind: "redirect", redirect: current.result.redirect }
@@ -664,11 +869,13 @@ export function createRouter(options: RouterOptions): Router {
       for (const [index, task] of taskByIdx) {
         if (index < current.index) prefix.push(task)
       }
-      return Promise.all(prefix).then(() => finishDataPhase(matches, cells, to, parentSignal))
+      return Promise.all(prefix).then(() =>
+        finishDataPhase(matches, cells, to, parentSignal, actionError),
+      )
     }
 
     if (control) return finishWithControl()
-    if (tasks.length === 0) return finishDataPhase(matches, cells, to, parentSignal)
+    if (tasks.length === 0) return finishDataPhase(matches, cells, to, parentSignal, actionError)
     return Promise.race([Promise.all(tasks), controlPromise]).then(finishWithControl)
   }
 
@@ -719,6 +926,23 @@ export function createRouter(options: RouterOptions): Router {
     matchedOverride.set(matchChainDiffers(display, natural) ? display : null)
     notFoundFlag.set(hydration.notFound === true)
     statusFixed.set(hydration.status)
+    // 水合恢复错误/action 状态：服务端 loader 抛出错误并渲染 errorComponent 时，
+    // 客户端不能因为跳过 loader 而把错误分支丢掉（否则水合失配）。
+    const hydratedErrors: (unknown | null)[] = new Array(display.length).fill(null)
+    for (const entry of hydration.errors ?? []) {
+      if (Number.isInteger(entry.index) && entry.index >= 0 && entry.index < display.length) {
+        hydratedErrors[entry.index] = entry.error
+      }
+    }
+    errors.set(hydratedErrors)
+    if (hydration.actionError !== undefined) {
+      actionError.set(hydration.actionError)
+      actionErrorIndex = display.length - 1
+    } else {
+      actionError.set(null)
+      actionErrorIndex = -1
+    }
+    actionData.set(hydration.actionData)
     return true
   }
 
@@ -790,18 +1014,56 @@ export function createRouter(options: RouterOptions): Router {
   // 不匹配时会清除并正常处理，不会像旧计数器那样泄漏。
   let pendingCompensationKey: string | null = null
 
-  async function commit(
-    target: string,
-    opts: NavigateOptions,
-    redirectDepth = 0,
-    seq = ++navigationSeq,
-    initial = false,
-    skipLeave = false,
-  ): Promise<CommitResult> {
+  /** 未配置 scrollBehavior 时的 hash 自动滚动：导航到 #id 后滚到对应元素（SSR 无操作）。 */
+  function applyHashScroll(to: RouteLocation, seq: number): void {
+    if (scrollHandler || disposed || typeof window === "undefined" || !to.hash) return
+    void nextFrame().then(() => {
+      if (disposed || seq !== navigationSeq) return
+      if (typeof document === "undefined") return
+      const hash = to.hash
+      let el: Element | null = null
+      try {
+        el = document.getElementById(hash)
+      } catch {
+        el = null
+      }
+      if (!el) {
+        try {
+          el = document.getElementById(decodeURIComponent(hash))
+        } catch {
+          el = null
+        }
+      }
+      if (!el) {
+        try {
+          const escaped =
+            typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(hash) : hash
+          el = document.querySelector(`#${escaped}`)
+        } catch {
+          el = null
+        }
+      }
+      if (!el) return
+      try {
+        el.scrollIntoView({ block: "start", inline: "nearest" })
+      } catch (err) {
+        reportError(err)
+      }
+    })
+  }
+
+  async function commit(target: string, opts: CommitOptionsInternal): Promise<CommitOutcome> {
+    const {
+      redirectDepth = 0,
+      seq = navigationSeq,
+      initial = false,
+      skipLeave = false,
+      submit,
+    } = opts
     // A disposed router is inert: reject every navigation, including a fresh
     // one started after dispose() (its new sequence id would otherwise pass
     // the stale check and write history / location / afterEach).
-    if (disposed || seq !== navigationSeq) return "stale"
+    if (disposed || seq !== navigationSeq) return { result: "stale" }
     // 新一次导航覆盖旧的在途 loader（守卫阶段也要中止，否则被快速导航
     // 取代的 loader 会继续占用请求；自身重定向递归时上一阶段已移除 controller）。
     abortActiveLoaders()
@@ -814,93 +1076,217 @@ export function createRouter(options: RouterOptions): Router {
     const to = resolveLocation(target, state, nextKey())
     // Avoid duplicate history entries for the same URL (unless explicitly
     // replacing). Query-only and hash-only changes still navigate because
-    // fullPath differs.
-    if (!opts.replace && from && to.fullPath === from.fullPath && to.state === from.state) {
-      return "noop"
+    // fullPath differs. submit 需要重跑 action/loader，用 force 跳过 noop。
+    if (
+      !opts.force &&
+      !opts.replace &&
+      from &&
+      to.fullPath === from.fullPath &&
+      to.state === from.state
+    ) {
+      return { result: "noop" }
     }
     const guardOutcome = await runGuards(to, from, skipLeave)
-    if (seq !== navigationSeq) return "stale"
+    if (seq !== navigationSeq) return { result: "stale" }
     if (guardOutcome === false) {
       // 被守卫阻止，不执行导航
-      return "blocked"
+      return { result: "blocked" }
     }
     if (guardOutcome) {
-      // 重定向时递归处理，避免无限循环由调用方控制
-      return commit(
-        guardOutcome.path,
-        { state: guardOutcome.state, replace: guardOutcome.replace ?? true },
-        redirectDepth + 1,
+      // 重定向时递归处理，避免无限循环由调用方控制；重定向目标不执行原 action。
+      return commit(guardOutcome.path, {
+        state: guardOutcome.state,
+        replace: guardOutcome.replace ?? true,
+        redirectDepth: redirectDepth + 1,
         seq,
         initial,
         // 离开守卫已经为本次导航放行：重定向目标不再重复执行 beforeLeave。
-        true,
-      )
+        skipLeave: true,
+        force: opts.force,
+      })
     }
 
-    if (seq !== navigationSeq) return "stale"
-    // 数据阶段（loader / head）：在提交 location 之前完成，从而"阻塞"导航；
-    // 失败/重定向由数据阶段决定是否提交。无 loader 且无函数 head 时走同步
-    // 快路径，不引入额外微任务。
+    if (seq !== navigationSeq) return { result: "stale" }
     const dataMatches = matcher.matchAll(to.path)
-    let data: DataPhase
-    if (
-      !dataMatches.some(
-        match => match.route.loader !== undefined || typeof match.route.head === "function",
-      )
-    ) {
-      data = {
-        kind: "ok",
-        matches: dataMatches,
-        values: [],
-        head: evaluateHeadsSync(dataMatches),
-        notFound: false,
-        override: null,
-      }
-    } else {
-      abortActiveLoaders()
-      const controller = new AbortController()
-      activeControllers.add(controller)
-      const phase = runDataPhase(dataMatches, to, controller.signal)
-      data = isPromiseLike(phase) ? await phase : phase
-      activeControllers.delete(controller)
-      if (seq !== navigationSeq) return "stale"
-      if (data.kind === "stale") return "stale"
-      if (data.kind === "error") {
-        reportError(data.error)
-        return "blocked"
-      }
-      if (data.kind === "redirect") {
-        return commit(
-          data.redirect.path,
-          { state: data.redirect.state, replace: data.redirect.replace ?? true },
-          redirectDepth + 1,
-          seq,
-          initial,
-          true,
-        )
+
+    // ---- action 阶段：仅 submit 且目标 leaf 路由定义了 action 时执行 ----
+    let actionErrorInfo: ActionErrorInfo | null = null
+    let actionDataValue: unknown = undefined
+    let notFoundSeed: { index: number; data: unknown } | null = null
+    if (submit) {
+      // 提交可能修改数据：目标 URL 的 prefetch 缓存作废（action 提交不复用缓存）。
+      prefetchCache.delete(to.fullPath)
+      const leafIndex = dataMatches.length - 1
+      const leaf = dataMatches[leafIndex]
+      const action = leaf?.route.action
+      if (leaf && action) {
+        abortActiveLoaders()
+        const controller = new AbortController()
+        activeControllers.add(controller)
+        let outcome: LoaderResult
+        try {
+          const request = createActionRequest(requestUrlFor(to), submit)
+          const context: ActionContext = {
+            request,
+            params: paramsUpTo(dataMatches, leafIndex),
+            query: to.query,
+            location: to,
+            route: leaf.route,
+            router,
+            signal: controller.signal,
+          }
+          const raw = action(context)
+          outcome = isPromiseLike(raw) ? classifyActionValue(await raw) : classifyActionValue(raw)
+        } catch (err) {
+          outcome = classifyActionError(err, controller.signal)
+        } finally {
+          activeControllers.delete(controller)
+        }
+        if (seq !== navigationSeq) return { result: "stale" }
+        if (outcome.kind === "redirect") {
+          return commit(outcome.redirect.path, {
+            state: outcome.redirect.state,
+            replace: outcome.redirect.replace ?? true,
+            redirectDepth: redirectDepth + 1,
+            seq,
+            initial,
+            skipLeave: true,
+            force: true,
+          })
+        }
+        if (outcome.kind === "notFound") {
+          notFoundSeed = { index: leafIndex, data: outcome.data }
+        } else if (outcome.kind === "error") {
+          actionErrorInfo = { index: leafIndex, error: outcome.error }
+        } else if (outcome.kind === "ok") {
+          actionDataValue = outcome.value
+        } else {
+          // aborted（dispose / 新导航）且 seq 未变化：丢弃。
+          return { result: "stale" }
+        }
       }
     }
-    if (seq !== navigationSeq) return "stale"
+    if (seq !== navigationSeq) return { result: "stale" }
+
+    // ---- 数据阶段：prefetch 缓存复用（有 action 的提交不复用）→ loader/head ----
+    let data: DataPhase | null = null
+    if (!submit) {
+      const key = to.fullPath
+      const inFlight = prefetchInFlight.get(key)
+      if (inFlight) {
+        await inFlight.promise
+        if (seq !== navigationSeq) return { result: "stale" }
+      }
+      const cached = prefetchCache.get(key)
+      if (cached) {
+        prefetchCache.delete(key)
+        data = cached.phase
+      }
+    }
+    if (data?.kind === "redirect") {
+      return commit(data.redirect.path, {
+        state: data.redirect.state,
+        replace: data.redirect.replace ?? true,
+        redirectDepth: redirectDepth + 1,
+        seq,
+        initial,
+        skipLeave: true,
+        force: true,
+      })
+    }
+    if (!data) {
+      const blocking = chainHasBlockingData(dataMatches)
+      if (!blocking && !notFoundSeed) {
+        const fastErrors: (unknown | null)[] = new Array(dataMatches.length).fill(null)
+        if (
+          actionErrorInfo &&
+          actionErrorInfo.index >= 0 &&
+          actionErrorInfo.index < fastErrors.length
+        ) {
+          fastErrors[actionErrorInfo.index] = actionErrorInfo.error
+        }
+        data = {
+          kind: "ok",
+          matches: dataMatches,
+          values: [],
+          head: evaluateHeadsSync(dataMatches),
+          notFound: false,
+          override: null,
+          errors: fastErrors,
+        }
+      } else {
+        abortActiveLoaders()
+        const controller = new AbortController()
+        activeControllers.add(controller)
+        const phase = runDataPhase(
+          dataMatches,
+          to,
+          controller.signal,
+          notFoundSeed ?? undefined,
+          actionErrorInfo,
+        )
+        data = isPromiseLike(phase) ? await phase : phase
+        activeControllers.delete(controller)
+        if (seq !== navigationSeq) return { result: "stale" }
+        if (data.kind === "stale") return { result: "stale" }
+        if (data.kind === "error") {
+          reportError(data.error)
+          return { result: "blocked" }
+        }
+        if (data.kind === "redirect") {
+          return commit(data.redirect.path, {
+            state: data.redirect.state,
+            replace: data.redirect.replace ?? true,
+            redirectDepth: redirectDepth + 1,
+            seq,
+            initial,
+            skipLeave: true,
+            force: true,
+          })
+        }
+      }
+    }
+    if (seq !== navigationSeq) return { result: "stale" }
+    const okData = data as Extract<DataPhase, { kind: "ok" }>
+    // 同 URL 提交（无 replace）不产生新的历史条目，表单重提不会堆积重复记录。
+    const sameUrlSubmit =
+      submit !== undefined &&
+      !opts.replace &&
+      from !== null &&
+      to.fullPath === from.fullPath &&
+      to.state === from.state
     // 初始管线在没有发生重定向时不需要写 history：location 本来就来自
     // 当前条目，写回会覆盖初始加载期间（守卫 await 期间）已经发生的
     // popstate / 外部导航，并被自写入识别静默吞掉。
     if (!initial || redirectDepth > 0) {
-      // Internal write: the history-location effect must not treat our own
-      // push/replace as an external navigation.
-      saveCurrentScroll()
-      if (opts.replace) {
-        history.replace(target, state)
-      } else {
-        history.push(target, state)
+      if (!sameUrlSubmit) {
+        // Internal write: the history-location effect must not treat our own
+        // push/replace as an external navigation.
+        saveCurrentScroll()
+        if (opts.replace) {
+          history.replace(target, state)
+        } else {
+          history.push(target, state)
+        }
+        const written = history.location.get()
+        if (written !== lastRaw) selfWrites.add(rawKey(written))
       }
-      const written = history.location.get()
-      if (written !== lastRaw) selfWrites.add(rawKey(written))
     }
-    loaderData.set(data.values)
-    head.set(data.head)
-    matchedOverride.set(data.override)
-    notFoundFlag.set(data.notFound)
+    loaderData.set(okData.values)
+    head.set(okData.head)
+    matchedOverride.set(okData.override)
+    notFoundFlag.set(okData.notFound)
     statusFixed.set(null)
+    errors.set(okData.errors)
+    if (submit) {
+      actionData.set(actionDataValue)
+      actionError.set(actionErrorInfo ? actionErrorInfo.error : null)
+      actionErrorIndex = actionErrorInfo ? actionErrorInfo.index : -1
+    } else {
+      actionData.set(undefined)
+      actionError.set(null)
+      actionErrorIndex = -1
+    }
     updateLocation(target, state, to.key)
     // 初始管线不是一次“导航完成”：不触发全局 afterEach（沿用既有语义），
     // 滚动目标由 ready 用条目保存的位置应用（见下方 applyScroll 调用）。
@@ -908,9 +1294,14 @@ export function createRouter(options: RouterOptions): Router {
       for (const hook of [...globalAfter]) {
         hook(to, from)
       }
-      void applyScroll(to, from, null, seq)
+      if (!sameUrlSubmit) void applyScroll(to, from, null, seq)
     }
-    return "committed"
+    if (!sameUrlSubmit) applyHashScroll(to, seq)
+    return {
+      result: "committed",
+      actionData: submit ? actionDataValue : undefined,
+      actionError: submit && actionErrorInfo ? actionErrorInfo.error : undefined,
+    }
   }
 
   function navigate(to: string | number, opts: NavigateOptions = {}): Promise<void> {
@@ -920,9 +1311,197 @@ export function createRouter(options: RouterOptions): Router {
       return Promise.resolve()
     }
     const seq = ++navigationSeq
-    return commit(to, opts, 0, seq).then(() => {})
+    const finishLoading = (): void => {
+      if (seq === navigationSeq && !disposed && navigationState.get() === "loading") {
+        navigationState.set("idle")
+      }
+    }
+    navigationState.set("loading")
+    return commit(to, { state: opts.state, replace: opts.replace, seq }).then(
+      () => {
+        finishLoading()
+      },
+      err => {
+        finishLoading()
+        throw err
+      },
+    )
   }
 
+  async function submit(to: string, options: SubmitOptions = {}): Promise<SubmitResult> {
+    if (disposed) {
+      return { status: "stale", location: location.get(), actionData: undefined, actionError: null }
+    }
+    const seq = ++navigationSeq
+    navigationState.set("submitting")
+    try {
+      const payload = buildSubmitPayload(options)
+      const outcome = await commit(to, {
+        replace: options.replace,
+        state: options.state,
+        seq,
+        submit: payload,
+        force: true,
+      })
+      const status: SubmitResult["status"] =
+        outcome.result === "committed" || outcome.result === "noop"
+          ? "committed"
+          : outcome.result === "blocked"
+            ? "blocked"
+            : "stale"
+      return {
+        status,
+        location: location.get(),
+        actionData: outcome.actionData,
+        actionError: outcome.actionError ?? null,
+      }
+    } finally {
+      if (seq === navigationSeq && !disposed && navigationState.get() === "submitting") {
+        navigationState.set("idle")
+      }
+    }
+  }
+
+  async function invalidate(): Promise<void> {
+    if (disposed) return
+    const seq = navigationSeq
+    const revalidateId = ++invalidateCounter
+    prefetchEpoch++
+    prefetchCache.clear()
+    prefetchInFlight.clear()
+    abortPrefetches()
+    const ownsLoading = navigationState.get() === "idle"
+    if (ownsLoading) navigationState.set("loading")
+    try {
+      const to = location.get()
+      const chain = matcher.matchAll(to.path)
+      if (!chainHasBlockingData(chain)) {
+        if (disposed || seq !== navigationSeq || revalidateId !== invalidateCounter) return
+        loaderData.set([])
+        head.set(evaluateHeadsSync(chain))
+        matchedOverride.set(null)
+        notFoundFlag.set(false)
+        statusFixed.set(null)
+        // 无 loader 可重试：保留 errors / actionError / actionData（reset 会先清除）
+        return
+      }
+      const controller = new AbortController()
+      activeControllers.add(controller)
+      let data: DataPhase
+      try {
+        const phase = runDataPhase(chain, to, controller.signal)
+        data = isPromiseLike(phase) ? await phase : phase
+      } finally {
+        activeControllers.delete(controller)
+      }
+      if (disposed || seq !== navigationSeq || revalidateId !== invalidateCounter) return
+      if (data.kind === "stale") return
+      if (data.kind === "error") {
+        reportError(data.error)
+        return
+      }
+      if (data.kind === "redirect") {
+        await commit(data.redirect.path, {
+          state: data.redirect.state,
+          replace: data.redirect.replace ?? true,
+          seq,
+          skipLeave: true,
+          force: true,
+        })
+        return
+      }
+      // 保留仍存在的 action 错误（reset 会清除 actionError）；loader 结果里
+      // 若同深度为空则把 action 错误补回 errors，避免错误边界在重验证后消失。
+      const mergedErrors = [...data.errors]
+      const currentActionError = actionError.get()
+      if (
+        currentActionError !== null &&
+        actionErrorIndex >= 0 &&
+        actionErrorIndex < mergedErrors.length &&
+        mergedErrors[actionErrorIndex] === null
+      ) {
+        mergedErrors[actionErrorIndex] = currentActionError
+      }
+      loaderData.set(data.values)
+      head.set(data.head)
+      matchedOverride.set(data.override)
+      notFoundFlag.set(data.notFound)
+      statusFixed.set(null)
+      errors.set(mergedErrors)
+    } finally {
+      if (ownsLoading && !disposed && revalidateId === invalidateCounter && seq === navigationSeq) {
+        if (navigationState.get() === "loading") navigationState.set("idle")
+      }
+    }
+  }
+
+  async function resetRouteError(index: number): Promise<void> {
+    if (disposed) return
+    const current = errors.get()
+    let changed = false
+    const next = current.map((err, i) => {
+      if (i >= index && err !== null) {
+        changed = true
+        return null
+      }
+      return err
+    })
+    if (changed) errors.set(next)
+    if (actionError.get() !== null && actionErrorIndex >= index) {
+      actionError.set(null)
+      actionErrorIndex = -1
+    }
+    await invalidate()
+  }
+
+  function prefetch(to: string): Promise<void> {
+    if (disposed) return Promise.resolve()
+    const loc = resolveLocation(to, undefined, nextKey())
+    const key = loc.fullPath
+    const existing = prefetchInFlight.get(key)
+    if (existing) return existing.promise
+    const entry: { promise: Promise<void> } = { promise: Promise.resolve() }
+    const epoch = prefetchEpoch
+    const task = Promise.resolve()
+      .then(async () => {
+        if (disposed || epoch !== prefetchEpoch) return
+        const chain = matcher.matchAll(loc.path)
+        // 没有 loader 的路由链无可预取的数据（函数 head 仍在导航时执行）。
+        if (!chain.some(match => match.route.loader !== undefined)) return
+        const controller = new AbortController()
+        prefetchControllers.add(controller)
+        try {
+          const phase = runDataPhase(chain, loc, controller.signal)
+          const resolved = isPromiseLike(phase) ? await phase : phase
+          if (disposed || controller.signal.aborted || epoch !== prefetchEpoch) return
+          if (resolved.kind === "stale") return
+          if (resolved.kind === "error") {
+            reportError(resolved.error)
+            return
+          }
+          if (resolved.kind === "redirect") {
+            prefetchCache.set(key, { phase: resolved })
+            return
+          }
+          // 任一 loader 失败：错误已由 classifyLoaderError 报告；丢弃不缓存。
+          if (resolved.errors.some(error => error !== null)) return
+          prefetchCache.set(key, { phase: resolved })
+        } catch (err) {
+          if (!disposed) reportError(err)
+        } finally {
+          prefetchControllers.delete(controller)
+        }
+      })
+      .catch(err => {
+        if (!disposed) reportError(err)
+      })
+      .finally(() => {
+        if (prefetchInFlight.get(key) === entry) prefetchInFlight.delete(key)
+      })
+    entry.promise = task
+    prefetchInFlight.set(key, entry)
+    return task
+  }
   function push(to: string, state?: unknown): void {
     void navigate(to, { state }).catch(err => {
       reportError(err)
@@ -977,6 +1556,11 @@ export function createRouter(options: RouterOptions): Router {
     // write, no location update, no afterEach hooks.
     navigationSeq++
     abortActiveLoaders()
+    prefetchEpoch++
+    prefetchCache.clear()
+    prefetchInFlight.clear()
+    abortPrefetches()
+    navigationState.set("idle")
     dataWait.set(false)
     stopObserving()
     detachScrollListener?.()
@@ -1011,6 +1595,7 @@ export function createRouter(options: RouterOptions): Router {
       if (key === expected && location.get().fullPath === key) return
     }
     const seq = ++navigationSeq
+    navigationState.set("loading")
     const from = location.get()
     const to = resolveLocation(
       historyPath(raw) + (raw.hash ? "#" + raw.hash : ""),
@@ -1036,13 +1621,23 @@ export function createRouter(options: RouterOptions): Router {
           // target re-runs guards and redirect chains stay depth-limited —
           // same semantics as programmatic navigation. Leave guards already
           // passed for this navigation, so the redirect target skips them.
-          await commit(outcome.path, { state: outcome.state, replace: true }, 0, seq, false, true)
+          await commit(outcome.path, {
+            state: outcome.state,
+            replace: true,
+            seq,
+            skipLeave: true,
+          })
           return
         }
         await applyExternalData(to, from, seq, savedPosition ?? null)
       })
       .catch(err => {
         reportError(err)
+      })
+      .finally(() => {
+        if (seq === navigationSeq && !disposed && navigationState.get() === "loading") {
+          navigationState.set("idle")
+        }
       })
   })
 
@@ -1061,9 +1656,14 @@ export function createRouter(options: RouterOptions): Router {
       matchedOverride.set(null)
       notFoundFlag.set(false)
       statusFixed.set(null)
+      errors.set(new Array(chain.length).fill(null))
+      actionData.set(undefined)
+      actionError.set(null)
+      actionErrorIndex = -1
       updateLocation(to.fullPath, to.state, to.key)
       for (const hook of [...globalAfter]) hook(to, from)
       void applyScroll(to, from, savedPosition, seq)
+      applyHashScroll(to, seq)
       return
     }
     abortActiveLoaders()
@@ -1078,14 +1678,13 @@ export function createRouter(options: RouterOptions): Router {
       return
     }
     if (resolved.kind === "redirect") {
-      await commit(
-        resolved.redirect.path,
-        { state: resolved.redirect.state, replace: true },
-        0,
+      await commit(resolved.redirect.path, {
+        state: resolved.redirect.state,
+        replace: resolved.redirect.replace ?? true,
         seq,
-        false,
-        true,
-      )
+        skipLeave: true,
+        force: true,
+      })
       return
     }
     loaderData.set(resolved.values)
@@ -1093,11 +1692,15 @@ export function createRouter(options: RouterOptions): Router {
     matchedOverride.set(resolved.override)
     notFoundFlag.set(resolved.notFound)
     statusFixed.set(null)
+    errors.set(resolved.errors)
+    actionData.set(undefined)
+    actionError.set(null)
+    actionErrorIndex = -1
     updateLocation(to.fullPath, to.state, to.key)
     for (const hook of [...globalAfter]) hook(to, from)
     void applyScroll(to, from, savedPosition, seq)
+    applyHashScroll(to, seq)
   }
-
   let ready!: Promise<RouterReadyResult>
   const router: Router = {
     mode,
@@ -1109,6 +1712,10 @@ export function createRouter(options: RouterOptions): Router {
     matched,
     currentRoute,
     loaderData,
+    actionData,
+    actionError,
+    errors,
+    navigation,
     head,
     status,
     notFound,
@@ -1116,6 +1723,9 @@ export function createRouter(options: RouterOptions): Router {
       return ready
     },
     navigate,
+    submit,
+    invalidate,
+    prefetch,
     push,
     replace,
     back,
@@ -1127,6 +1737,7 @@ export function createRouter(options: RouterOptions): Router {
   }
 
   setRouterDataWait(router, dataWait)
+  setRouterErrorReset(router, resetRouteError)
 
   const readyResult = (): RouterReadyResult => ({
     ...location.get(),
@@ -1149,21 +1760,21 @@ export function createRouter(options: RouterOptions): Router {
     // 初始路由自身带 loader / 函数 head 时，Outlet 等到数据落定再渲染组件，
     // 使组件首次执行时数据已就绪（组件函数只执行一次）。
     dataWait.set(chainHasBlockingData(matcher.matchAll(initialLocation.path)))
+    navigationState.set("loading")
     // 受保护内容。`ready` 让服务端能在渲染前 await 这次管线——否则重定向页
     // 会按重定向前的内容输出。初始管线与编程式导航共用 commit 递归：重定向
     // 目标会重新跑守卫（含 beforeEnter / 链式重定向与 MAX_REDIRECT_DEPTH），
     // 而不是只跑一次就 replace。若守卫返回前用户已发起导航，则放弃本次结果，
     // 避免覆盖更新的导航意图。
     const initialSeq = ++navigationSeq
-    ready = commit(
-      initialLocation.fullPath,
-      { replace: true, state: initialRaw.state },
-      0,
-      initialSeq,
-      true,
-    )
-      .then(committed => {
-        if (!disposed && initialSeq === navigationSeq && committed === "committed") {
+    ready = commit(initialLocation.fullPath, {
+      replace: true,
+      state: initialRaw.state,
+      seq: initialSeq,
+      initial: true,
+    })
+      .then(outcome => {
+        if (!disposed && initialSeq === navigationSeq && outcome.result === "committed") {
           // 刷新/重开：恢复该条目上次离开时的滚动位置（scrollRestoration 已是 manual）
           void applyScroll(location.get(), null, history.getEntryScroll() ?? null, initialSeq)
         }
@@ -1175,6 +1786,9 @@ export function createRouter(options: RouterOptions): Router {
       })
       .finally(() => {
         dataWait.set(false)
+        if (initialSeq === navigationSeq && !disposed && navigationState.get() === "loading") {
+          navigationState.set("idle")
+        }
       })
   }
 
@@ -1193,5 +1807,26 @@ export function getRouteProps(router: Router): RouteComponentProps {
     query: toReactive(router.query),
     location: toReactive(router.location),
     router,
+  }
+}
+
+/**
+ * 错误组件 props：error / params / query / location 都是响应式快照（错误更新时
+ * 绑定原地刷新，错误组件函数只执行一次）；reset 清除本层及更深错误并重跑 loader。
+ */
+export function getRouteErrorProps(
+  router: Router,
+  index: number,
+  route: RouteRecord,
+): RouteErrorContext {
+  const resetError = getRouterErrorReset(router)
+  return {
+    error: toReactive(new Signal.Computed(() => router.errors.get()[index] ?? null)),
+    route,
+    params: toReactive(router.params),
+    query: toReactive(router.query),
+    location: toReactive(router.location),
+    router,
+    reset: () => (resetError ? resetError(index) : router.invalidate()),
   }
 }

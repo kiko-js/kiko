@@ -152,6 +152,11 @@ export function installRouterHead(router: Router): () => void {
 }
 
 /** 生成 `RouterHydrationData`（loader 数据 / 状态码 / head）。 */
+function serializeErrorValue(error: unknown): unknown {
+  if (error instanceof Error) return { name: error.name, message: error.message }
+  return error
+}
+
 export function serializeRouterData(router: Router): RouterHydrationData {
   const matched = router.matched.get()
   const loaderData = router.loaderData.get()
@@ -170,6 +175,22 @@ export function serializeRouterData(router: Router): RouterHydrationData {
   const head = router.head.get()
   if (head) result.head = head
   if (router.notFound.get()) result.notFound = true
+  // 错误 / action 状态只在存在时输出，保持既有载荷字段不变（无错时对象完全一致）。
+  const routeErrors = router.errors.get()
+  const errorEntries: NonNullable<RouterHydrationData["errors"]> = []
+  for (let i = 0; i < routeErrors.length; i++) {
+    const value = routeErrors[i]
+    if (value !== null && value !== undefined) {
+      errorEntries.push({ index: i, error: serializeErrorValue(value) })
+    }
+  }
+  if (errorEntries.length > 0) result.errors = errorEntries
+  const actionError = router.actionError.get()
+  if (actionError !== null && actionError !== undefined) {
+    result.actionError = serializeErrorValue(actionError)
+  }
+  const actionData = router.actionData.get()
+  if (actionData !== undefined) result.actionData = actionData
   return result
 }
 

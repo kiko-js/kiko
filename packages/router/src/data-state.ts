@@ -13,3 +13,15 @@ export function setRouterDataWait(router: Router, signal: Signal.State<boolean>)
 export function getRouterDataWait(router: Router): Signal.State<boolean> | null {
   return dataWaitSignals.get(router) ?? null
 }
+
+// 路由错误组件的 reset 回调（清除本层及更深错误并重跑 loader）：由 router
+// 注册，Outlet 通过 getRouteErrorProps 暴露给 errorComponent，逻辑集中在 router。
+const errorResetters = new WeakMap<Router, (index: number) => Promise<void>>()
+
+export function setRouterErrorReset(router: Router, reset: (index: number) => Promise<void>): void {
+  errorResetters.set(router, reset)
+}
+
+export function getRouterErrorReset(router: Router): ((index: number) => Promise<void>) | null {
+  return errorResetters.get(router) ?? null
+}

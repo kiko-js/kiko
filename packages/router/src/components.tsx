@@ -29,10 +29,19 @@ import {
   setActiveRouter,
   withFrame,
 } from "./context"
-import { getRouteProps } from "./router"
+import { getRouteErrorProps, getRouteProps } from "./router"
 import { getRouterDataWait } from "./data-state"
 import { installRouterHead } from "./head"
-import type { KeepAlive, NavPath, RouteMatch, RouteRecord, Router } from "./types"
+import type {
+  KeepAlive,
+  NavPath,
+  RouteComponentProps,
+  RouteErrorComponent,
+  RouteErrorContext,
+  RouteMatch,
+  RouteRecord,
+  Router,
+} from "./types"
 
 interface RouterProps {
   router: Router
@@ -331,7 +340,13 @@ function resolveKeepAlive(
 
 interface OutletSnapshot {
   router: Router | null
-  component: NonNullable<RouteRecord["component"]> | null
+  component: NonNullable<RouteRecord["component"]> | RouteErrorComponent | null
+  /** true 表示当前渲染的是 errorComponent（对应匹配深度存在错误） */
+  error: boolean
+  /** 当前渲染分支对应的匹配深度下标 */
+  index: number
+  /** 当前渲染分支的路由记录（错误组件上下文用） */
+  route: RouteRecord | null
   key: string | null
   keep: ResolvedKeepAlive | null
   /** 渲染该组件时应压入的帧深度（跳过无 component 的布局层级后 +1） */
@@ -339,16 +354,22 @@ interface OutletSnapshot {
 }
 
 /**
- * 找到从 `depth` 起第一个有 component 的匹配项。没有 component 但有 children
- * 的布局路由直接透传：由下一层 Outlet 渲染子路由组件，帧深度按实际索引推进。
+ * 找到从 `depth` 起第一个可渲染的匹配项：该深度存在错误且路由定义了
+ * `errorComponent` 时优先渲染错误组件；否则沿用组件渲染（无 component 的
+ * 布局路由直接透传，由下一层 Outlet 渲染子路由组件）。
  */
 function findRenderable(
   matched: RouteMatch[],
   depth: number,
-): { entry: RouteMatch; index: number } | null {
+  errors?: readonly (unknown | null)[],
+): { entry: RouteMatch; index: number; mode: "route" | "error" } | null {
   for (let i = depth; i < matched.length; i++) {
     const entry = matched[i]!
-    if (entry.route.component) return { entry, index: i }
+    const error = errors?.[i] ?? null
+    if (error !== null && entry.route.errorComponent) {
+      return { entry, index: i, mode: "error" }
+    }
+    if (entry.route.component) return { entry, index: i, mode: "route" }
   }
   return null
 }
@@ -364,11 +385,19 @@ export function Outlet(props: OutletProps): Node {
     // Node 在 SSR 下实际为序列化字符串，空即空串。
     if (!staticRouter) return null as unknown as Node
     if (getRouterDataWait(staticRouter)?.get()) return null as unknown as Node
-    const found = findRenderable(staticRouter.matched.get(), depth)
-    const component = found?.entry.route.component
-    if (!found || !component) return null as unknown as Node
+    const found = findRenderable(staticRouter.matched.get(), depth, staticRouter.errors.get())
+    if (!found) return null as unknown as Node
     pushFrame({ router: staticRouter, depth: found.index + 1 })
     try {
+      if (found.mode === "error") {
+        const errorComponent = found.entry.route.errorComponent
+        if (!errorComponent) return null as unknown as Node
+        return errorComponent(
+          getRouteErrorProps(staticRouter, found.index, found.entry.route),
+        ) as unknown as Node
+      }
+      const component = found.entry.route.component
+      if (!component) return null as unknown as Node
       return component(getRouteProps(staticRouter)) as unknown as Node
     } finally {
       popFrame()
@@ -386,16 +415,25 @@ export function Outlet(props: OutletProps): Node {
     return hydratePendingGroup(() => {
       const router = resolve()
       if (!router) return []
-      const found = findRenderable(router.matched.get(), depth)
-      const component = found?.entry.route.component
-      if (!found || !component) return []
+      const found = findRenderable(router.matched.get(), depth, router.errors.get())
+      if (!found) return []
       let adopted: Node[]
       let ownerDispose: (() => void) | null = null
       pushFrame({ router, depth: found.index + 1 })
       try {
-        // 路由组件体建立 owner（水合期同样）：组件返回 null/空内容时
+        // 路由组件体（或错误组件）建立 owner（水合期同样）：返回 null/空内容时
         // 没有节点可挂，owner 由 Outlet 循环按分支持有。
-        const result = runWithOwner(() => hydrateValue(component(getRouteProps(router))))
+        const result = runWithOwner(() =>
+          hydrateValue(
+            found.mode === "error"
+              ? (found.entry.route.errorComponent as RouteErrorComponent)(
+                  getRouteErrorProps(router, found.index, found.entry.route),
+                )
+              : (found.entry.route.component as NonNullable<RouteRecord["component"]>)(
+                  getRouteProps(router),
+                ),
+          ),
+        )
         adopted = result.value
         ownerDispose = result.dispose
       } finally {
@@ -463,24 +501,64 @@ function attachOutletLoop(
   const snapshot = computed<OutletSnapshot>(() => {
     const router = resolve()
     if (!router)
-      return { router: null, component: null, key: null, keep: null, frameDepth: depth + 1 }
+      return {
+        router: null,
+        component: null,
+        error: false,
+        index: 0,
+        route: null,
+        key: null,
+        keep: null,
+        frameDepth: depth + 1,
+      }
     if (getRouterDataWait(router)?.get()) {
-      return { router, component: null, key: null, keep: null, frameDepth: depth + 1 }
+      return {
+        router,
+        component: null,
+        error: false,
+        index: 0,
+        route: null,
+        key: null,
+        keep: null,
+        frameDepth: depth + 1,
+      }
     }
     const matched = router.matched.get()
-    const found = findRenderable(matched, depth)
+    const found = findRenderable(matched, depth, router.errors.get())
     const entry = found?.entry
     const route = entry?.route
-    const component = route?.component ?? null
+    const isError = found?.mode === "error"
+    const component = isError ? (route?.errorComponent ?? null) : (route?.component ?? null)
     const keep = resolveKeepAlive(matched, depth, props.keepAlive)
-    if (!found || !entry || !component) {
-      return { router, component: null, key: null, keep, frameDepth: depth + 1 }
+    if (!found || !entry || !component || !route) {
+      return {
+        router,
+        component: null,
+        error: false,
+        index: 0,
+        route: null,
+        key: null,
+        keep,
+        frameDepth: depth + 1,
+      }
     }
     // 稳定键：默认只有路由身份（route.path）。params/query 都是“数据”，
     // query/hash/参数变化都不重建组件——页面通过 useParams/useQuery 等
-    // hook 响应式消费；需要按参数区分实例时用 Outlet 的 keyBy。
-    const key = props.keyBy ? String(props.keyBy(entry, router)) : entry.route.path
-    return { router, component, key, keep, frameDepth: found.index + 1 }
+    // hook 响应式消费；需要按参数区分实例时用 Outlet 的 keyBy。错误分支
+    // 用独立后缀：错误出现/清除时与正常组件分支互换，错误更新本身走
+    // 响应式 error 快照不重建错误组件。
+    const baseKey = props.keyBy ? String(props.keyBy(entry, router)) : entry.route.path
+    const key = isError ? `${baseKey}::error` : baseKey
+    return {
+      router,
+      component,
+      error: isError,
+      index: found.index,
+      route,
+      key,
+      keep,
+      frameDepth: found.index + 1,
+    }
   })
 
   const evict = (max: number): void => {
@@ -555,17 +633,25 @@ function attachOutletLoop(
     const next: Node[] = []
     let nextOwnerDispose: (() => void) | null = null
     const component = snap.component
+    const isError = snap.error
+    const errorRoute = snap.route
     try {
       // untrack：props 快照一次性读取，不让 Outlet 订阅 params/query/location
-      const routeProps = untrack(() => getRouteProps(router))
+      const routeProps = isError
+        ? getRouteErrorProps(router, snap.index, errorRoute as RouteRecord)
+        : untrack(() => getRouteProps(router))
       pushFrame({ router, depth: snap.frameDepth })
       try {
-        // 路由组件体建立 owner：组件内 effect/createResource/onCleanup 在
-        // 路由切走（或 keepAlive 淘汰 / Outlet 卸载）时随分支一起释放。
+        // 路由组件体（或错误组件）建立 owner：组件内 effect/createResource/
+        // onCleanup 在路由切走（或 keepAlive 淘汰 / Outlet 卸载）时随分支一起释放。
         // toNodes 也在 owner 内执行：返回的嵌套组件（惰性占位）物化时能
         // 挂到同一 owner，组件返回 null/空的子组件也不会遗漏释放。
         const { value: nodes, dispose: disposeOwner } = runWithOwner(() => {
-          const node = component(routeProps)
+          const node = isError
+            ? (component as RouteErrorComponent)(routeProps as RouteErrorContext)
+            : (component as NonNullable<RouteRecord["component"]>)(
+                routeProps as RouteComponentProps,
+              )
           if (
             node !== null &&
             (typeof node === "object" || typeof node === "function") &&

@@ -1,4 +1,4 @@
-export { createRouter, getRouteProps } from "./router"
+export { createRouter, getRouteProps, getRouteErrorProps } from "./router"
 export { Router, Link, Outlet, Navigate } from "./components"
 export {
   useRouter,
@@ -11,6 +11,11 @@ export {
   useIsActive,
   useMatch,
   useLoaderData,
+  useNavigation,
+  useSubmit,
+  useRouteError,
+  useActionData,
+  useActionError,
   setActiveRouter,
   type ReactiveSnapshot,
 } from "./hooks"
@@ -59,6 +64,13 @@ export type {
   HeadContext,
   RouteLoader,
   LoaderContext,
+  ActionContext,
+  RouteAction,
+  RouteErrorContext,
+  RouteErrorComponent,
+  NavigationState,
+  SubmitOptions,
+  SubmitResult,
   NotFoundDescriptor,
   RouterHydrationData,
   RouterReadyResult,
