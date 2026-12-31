@@ -405,4 +405,23 @@ describe("auto-changeset (temp git repos)", () => {
       await removeTempDir(root)
     }
   })
+
+  it("does not treat a commit that merely mentions a release in its body as the anchor", async () => {
+    const { root } = await createRepo([
+      DOM_FEAT,
+      {
+        message: "ci(release): tweak workflow",
+        body: "The workflow used to skip creating the new chore: release PR.",
+        files: { ".github/workflows/release-pr.yml": "name: Release PR\n" },
+      },
+    ])
+    try {
+      const result = runChangeset(root, ["--dry-run"])
+      expect(result.status, result.stderr).toBe(0)
+      expect(result.stdout).toContain('"@kikojs/dom": minor')
+      expect(result.stdout).toContain("add cache busting")
+    } finally {
+      await removeTempDir(root)
+    }
+  })
 })

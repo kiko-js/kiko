@@ -65,11 +65,18 @@ function getSinceRef(): string {
   }
   // 发布提交（changesets action 的 version PR commit）之后的提交才需要生成 changeset；
   // 否则旧时代的 v* tag / 无 tag 会把已发布的提交全部重扫一遍
-  const releaseCommit = execSync(
-    `git log -1 --no-merges --fixed-strings --format=%H --grep="chore: release"`,
-  )
-    .toString()
-    .trim()
+  // Match the release commit's SUBJECT only. `git log --grep` also matches
+  // commit bodies, so an ordinary commit that merely mentions `chore: release`
+  // would otherwise move the anchor and hide pending changes.
+  const log = execSync("git log --no-merges --format=%H%x00%s").toString()
+  let releaseCommit = ""
+  for (const line of log.split("\n")) {
+    const [hash, subject] = line.split("\0")
+    if (subject && /^chore: release\b/.test(subject)) {
+      releaseCommit = hash ?? ""
+      break
+    }
+  }
   if (releaseCommit) {
     return releaseCommit
   }
