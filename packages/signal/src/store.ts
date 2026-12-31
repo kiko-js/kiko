@@ -363,6 +363,86 @@ function formatStorePath(path: readonly PathKey[]): string {
   return out
 }
 
+/** Human-readable runtime kind for diagnostics (Map/Set/Date/ClassName). */
+function terminalKind(value: unknown): string {
+  if (value instanceof Map) return "Map"
+  if (value instanceof Set) return "Set"
+  if (value instanceof Date) return "Date"
+  if (value !== null && typeof value === "object") {
+    const ctor = (value as { constructor?: { name?: unknown } }).constructor
+    if (typeof ctor === "function" && typeof ctor.name === "string" && ctor.name !== "") {
+      return ctor.name
+    }
+  }
+  return typeof value
+}
+
+/**
+ * True when the path terminates at an opaque terminal (Map/Set/Date/class
+ * instance, ref or anything below a ref). These nodes are not traversable
+ * containers: their children are raw property reads, so keyed `.get(key)` /
+ * multi-argument `.set(key, value)` calls must be rejected instead of being
+ * silently treated as snapshot / whole-value replacement.
+ */
+function terminalAtPath(
+  context: StoreContext,
+  path: PathKey[],
+): { terminal: boolean; value: unknown } {
+  const { value, isRef: atRef, underRef } = readPath(context.root, path)
+  const opaque =
+    value !== null && typeof value === "object" && !isPlainObject(value) && !isRef(value)
+  return { terminal: atRef || underRef || opaque, value }
+}
+
+function keyedGetError(path: PathKey[], value: unknown): TypeError {
+  const pathText = formatStorePath(path)
+  const kind = terminalKind(value)
+  const methodExample =
+    value instanceof Map
+      ? `${pathText}.get().get(key)`
+      : value instanceof Set
+        ? `${pathText}.get().has(value)`
+        : `${pathText}.get()`
+  return new TypeError(
+    `[kiko store] ${pathText}.get(key) is not supported: ${pathText} is an opaque ${kind} terminal, not a ` +
+      `store container. Call ${pathText}.get() first to take a snapshot, then use the collection's own ` +
+      `methods (e.g. ${methodExample}), or replace the whole value with ` +
+      `${pathText}.set(new ${kind}(...)).`,
+  )
+}
+
+function keyedSetError(path: PathKey[], value: unknown): TypeError {
+  const pathText = formatStorePath(path)
+  const kind = terminalKind(value)
+  const example =
+    value instanceof Map
+      ? `const next = new Map(${pathText}.get()); next.set(key, value); ${pathText}.set(next).`
+      : value instanceof Set
+        ? `const next = new Set(${pathText}.get()); next.add(value); ${pathText}.set(next).`
+        : `const next = derive(${pathText}.get()); ${pathText}.set(next).`
+  return new TypeError(
+    `[kiko store] ${pathText}.set(key, value) is not supported on an opaque ${kind} terminal; ` +
+      `${pathText}.set(next) replaces the whole value. Snapshot first and set the updated value: ${example}`,
+  )
+}
+
+function getArgsError(path: PathKey[]): TypeError {
+  const pathText = formatStorePath(path)
+  return new TypeError(
+    `[kiko store] ${pathText}.get() takes no arguments; it returns the whole snapshot. ` +
+      `Read a child with ${pathText}.<field>.get(), or take the snapshot first and access it ` +
+      `(e.g. ${pathText}.get()[0]).`,
+  )
+}
+
+function setArityError(path: PathKey[]): TypeError {
+  const pathText = formatStorePath(path)
+  return new TypeError(
+    `[kiko store] ${pathText}.set(value) takes exactly one argument (whole-value replacement); ` +
+      `to update a nested field use ${pathText}.<field>.set(value).`,
+  )
+}
+
 function createProxyNode<T>(context: StoreContext, path: PathKey[]): Store<T> {
   const trieNode = getTrieNode(context.signals, path, true)
   if (trieNode.proxy) return trieNode.proxy as Store<T>
@@ -411,13 +491,25 @@ function createProxyNode<T>(context: StoreContext, path: PathKey[]): Store<T> {
         return context.root
       }
       if (prop === "get") {
-        return (): T => readSnapshot() as T
+        return (...args: unknown[]): T => {
+          if (args.length > 0) {
+            const { terminal, value } = terminalAtPath(context, path)
+            if (terminal) throw keyedGetError(path, value)
+            throw getArgsError(path)
+          }
+          return readSnapshot() as T
+        }
       }
       if (prop === "set") {
-        return (value: T): void => {
+        return (...args: unknown[]): void => {
+          if (args.length > 1) {
+            const { terminal, value } = terminalAtPath(context, path)
+            if (terminal) throw keyedSetError(path, value)
+            throw setArityError(path)
+          }
           const { underRef } = readPath(context.root, path)
           if (underRef) return
-          setNodeValue(context, path, value)
+          setNodeValue(context, path, args[0])
         }
       }
       if (prop === "signal") {
@@ -499,6 +591,16 @@ function createProxyNode<T>(context: StoreContext, path: PathKey[]): Store<T> {
       throw new TypeError(
         `[kiko store] cannot assign directly to ${pathText}; ` +
           `use ${pathText}.set(value) or ${pathText}.signal.set(value) instead`,
+      )
+    },
+    deleteProperty(_target, prop) {
+      const targetText = formatStorePath([...path, prop])
+      const parentText = formatStorePath(path)
+      throw new TypeError(
+        `[kiko store] delete ${targetText} is not supported; the store is immutable. ` +
+          `Replace the parent value without that key instead: ${parentText}.set({ ...${parentText}.get() }) ` +
+          `(for arrays use ${parentText}.set(${parentText}.get().filter(...))); for Map/Set take ` +
+          `${parentText}.get() and pass the updated value to ${parentText}.set(new Map(...)) / set(new Set(...)).`,
       )
     },
     apply() {
