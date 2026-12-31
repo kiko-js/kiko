@@ -29,6 +29,7 @@ isSignal(count) // true；同时识别 State、Computed 与 kiko 响应式节点
 ```
 
 - `@kikojs/signal` 与 `@kikojs/dom` 的 `createSignal` 行为一致：都返回标准 `Signal.State`，并在加载了 `@kikojs/dom` 运行时后通过 `kiko:signal-hooks` 参与 **SSR 信号捕获/恢复** 与 **HMR 状态复用**；没有这些钩子时就是普通 `State`。
+- SSR 恢复到 async / 乱序场景可传 `createSignal(initial, { key: "stable-id" })`（两端同一 key）：服务端记录 key，客户端按键恢复，未 key 信号维持位置恢复；key 在每次捕获/页面内唯一。
 - `isSignal` 识别：带 `Symbol.for("kiko.reactive-node")` 品牌的响应式节点（store 节点、`For` 访问器、路由快照）、polyfill 的 `State`/`Computed`、跨副本的同名构造，以及 get+set 鸭子类型对象；`Map` / `Set` / `Headers` / `URLSearchParams` 等集合对象被显式排除。
 
 ## 派生：computed

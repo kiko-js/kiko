@@ -81,7 +81,7 @@ const dispose = render(<App />, document.getElementById("app")!)
 
 `{count}` drops a `Signal.State` straight into the children — kiko creates a watcher for that binding, so clicking updates only that text node.
 
-`createSignal` behaves identically in `@kikojs/signal` and `@kikojs/dom`: both participate in SSR signal capture/restore and HMR reuse, so components whose state comes from `@kikojs/signal` are serialized by SSR and restored on hydration too.
+`createSignal` behaves identically in `@kikojs/signal` and `@kikojs/dom`: both participate in SSR signal capture/restore and HMR reuse, so components whose state comes from `@kikojs/signal` are serialized by SSR and restored on hydration too. Signals created across async boundaries or in a different order can pass `createSignal(initial, { key })` for a stable restore identity (see [async restore design](./docs/design/signal-restore-async.md)).
 
 ### Full-stack apps (CLI + SSR + SSG)
 

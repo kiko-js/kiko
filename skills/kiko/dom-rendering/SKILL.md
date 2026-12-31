@@ -137,7 +137,7 @@ async function AsyncCard() {
 
 - 没有活跃 owner（模块顶层）时返回的执行器直接调用 `fn`。
 - owner 已释放后重新进入创建的资源会被立即回收（与 `owner.add` 的已释放语义一致）。
-- 仅解决副作用归属，不改变信号恢复契约（`Suspend` 内 `await` 之后创建的 signal 仍不会被同步恢复窗口捕获）。
+- 仅解决副作用归属。信号恢复另由 `createSignal(initial, { key })` 处理：两端传同一 key 时，`await` 之后创建的 signal 也能在同步恢复窗口关闭后按 key 迟到恢复；未 key 的 async 信号仍不恢复。
 
 ## 惰性物化与 children 检查
 

@@ -81,7 +81,7 @@ const dispose = render(<App />, document.getElementById("app")!)
 
 `{count}` 直接把 `Signal.State` 放进子节点——kiko 为这个绑定建 watcher，点击后只更新该文本节点。
 
-`@kikojs/signal` 与 `@kikojs/dom` 的 `createSignal` 行为一致：都参与 SSR 信号捕获/恢复与 HMR 复用，所以用 `@kikojs/signal` 创建状态的组件同样能被 SSR 序列化，并在水合时恢复。
+`@kikojs/signal` 与 `@kikojs/dom` 的 `createSignal` 行为一致：都参与 SSR 信号捕获/恢复与 HMR 复用，所以用 `@kikojs/signal` 创建状态的组件同样能被 SSR 序列化，并在水合时恢复。跨 async / 乱序创建的信号可传 `createSignal(initial, { key })` 获得稳定恢复身份（见[异步恢复设计](./docs/design/signal-restore-async.md)）。
 
 ### 全栈应用（CLI + SSR + SSG）
 

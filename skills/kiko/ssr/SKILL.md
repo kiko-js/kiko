@@ -128,12 +128,13 @@ hydrate(() => <App />, document.getElementById("root")!)
 
 按端拆分的底层 API：
 
-- server 入口：`startSignalCapture()` / `stopSignalCapture()` / `serializeSignals()`（envelope `{"v":1,"s":[...]}`）/ `signalStateScript()` / `setSignalStateCodec()`
+- server 入口：`startSignalCapture()` / `stopSignalCapture()` / `serializeSignals()`（envelope `{"v":1,"s":[...],"k"?:[...],"l"?:[...]}`；`k` 仅在有 keyed 信号时输出）/ `signalStateScript()` / `setSignalStateCodec()`
 - 主入口（客户端）：`restoreSignals(state)` / `stopSignalRestore()` / `setSignalStateCodec()`；`hydrate(root, el, { state })` 可显式传入 envelope 或 JSON 字符串
 
 限制与注意：
 
-- 仅捕获**捕获窗口内**经 `createSignal` 创建的信号（下标 = 创建顺序）；`@kikojs/signal` 与 `@kikojs/dom` 的 `createSignal` **都**参与（`@kikojs/signal` 通过 `kiko:signal-hooks` 全局钩子接入，需在渲染前加载 `@kikojs/dom` 或其 server 入口）。`computed` 不捕获；模块级 signal（窗口外）不捕获；`<Suspend>` 内 await 之后创建的信号不恢复。`createStore` 不参与信号捕获。
+- 仅捕获**捕获窗口内**经 `createSignal` 创建的信号（下标 = 创建顺序）；`@kikojs/signal` 与 `@kikojs/dom` 的 `createSignal` **都**参与（`@kikojs/signal` 通过 `kiko:signal-hooks` 全局钩子接入，需在渲染前加载 `@kikojs/dom` 或其 server 入口）。`computed` 不捕获；模块级 signal（窗口外）不捕获；`createStore` 不参与信号捕获。
+- **异步/乱序恢复用 key**：两端 `createSignal(initial, { key: "unique-key" })`——服务端把 key 写入 envelope 的 `k` 表，客户端按 key 优先恢复，未 key 信号仍按位置恢复并跳过已消费槽位；`await` 之后创建的 keyed 信号可在同步窗口关闭后迟到恢复。key 必须在一次捕获/页面内唯一；重复 key、重复消费 fail-fast；旧载荷（无 `k`）行为不变。未 key 的 async 信号仍无法恢复。
 - **SSR 渲染窗口内 `effect`、`createResource` 自动拉取与 `onMount` 不执行**（`effect` 返回 no-op disposer）。需要服务端数据时在渲染前用 `createResource({ manual: true })` 显式 `load()` 并等待 `ready`，或使用路由 loader。
 - 默认 JSON 语义：不支持 undefined/Date/Map/Set/类实例/循环引用（开发模式会 `console.error` 并在 envelope 标记）。需要类型保真时两端各注册一半 codec：
 

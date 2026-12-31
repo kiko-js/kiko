@@ -158,6 +158,11 @@ route, router, signal }`，`formData` 支持 `FormData` / 普通对象）、`rou
   否则 `reportError` 并保留 fallback；已 resolve 的异步组件缓存复用；`ErrorBoundary` 捕获
   suspend / async 路径错误并可 `reset` 重试；`captureOwner()` 让 async 组件在 `await` 后
   显式回到捕获的 owner 创建 effect；水合端用异步探针延迟整段 children 的采纳以对齐嵌套异步。
+- **Keyed 信号恢复**（细节见 [`signal-restore-async.md`](./signal-restore-async.md)）：
+  `createSignal(initial, { key })`（`@kikojs/dom` 与 `@kikojs/signal` 一致）；服务端在
+  envelope 附加与 `s` 对齐的可选 `k` 表，客户端按键优先恢复、未 key 信号按位置恢复并跳过
+  已消费槽位；旧载荷（无 `k`）行为不变；`await` 之后创建的 keyed 信号可在同步恢复窗口关闭后
+  迟到恢复；重复 key / 重复消费 fail-fast；`l` 有损 gate 与类型失配按原始 index 诊断。
 - **HMR**：保持既有 Bun / Vite / Node 接入与状态保留；CLI `kiko dev` 的整页 reload 与
   `@kikojs/hmr` 的组件级 HMR 是两条独立路径，文档 / skills 明确说明。
 
@@ -224,8 +229,9 @@ route, router, signal }`，`formData` 支持 `FormData` / 普通对象）、`rou
 - 路由：action 只取 leaf；没有 `useBlocker` / `router.block`（用守卫）；prefetch 不预热组件、
   缓存按 fullPath 消耗式；`errorComponent` 不存在时仍渲染路由组件而非兜底。
 - store：不提供 draft / `produce` 批量写；不透明终结点不能按路径下钻。
-- 信号恢复：`Suspend` 内 `await` 之后创建的 signal 仍不在同步恢复窗口内（见
-  `signal-restore-async.md`）；使用 `captureOwner()` 解决 effect 归属，不改变信号序列化契约。
+- 信号恢复：`await` 之后创建的 **keyed** 信号可迟到恢复（`createSignal(initial, { key })`）；
+  未 key 的 async 信号仍无法恢复，需两端传同一 key（见 `signal-restore-async.md`）。
+  `captureOwner()` 解决 effect 归属；key 需在一次捕获/页面内唯一。
 - devtools：无鉴权、无持久化/权限模型，不用于生产；MCP 无 SSE 流与 stdio 桥；
   overlay 只有固定浮层与最近 6 条记录。
 - check：纯 AST 启发式，不做类型分析、不自动修复、不覆盖跨文件别名；自定义组件若把函数

@@ -113,7 +113,7 @@ render(app, document.getElementById("app")!)
 ## 跨包关键概念
 
 - **组件体惰性物化**：无 re-render 循环。`function App() { return <div>{x}</div> }` 只跑一次；`jsx(组件)` 返回待物化占位，组件体在消费点（render / 父元素 children / 控制流分支 / 水合采纳）执行。未展示分支不执行。`realize(lazy)` 显式物化且**按占位对象缓存**（同一占位重复 realize 返回同一批节点，组件体不会跑第二次）。
-- **`Signal.State` 是标准接口**：`s.get()` 读、`s.set(v)` 写；**不支持函数式更新**——`s.set(v => v + 1)` 会把函数本身存进信号。基于旧值更新请写 `s.set(s.get() + 1)`，派生值用 `computed`。`computed(fn)` 返回只读 `Signal.Computed`（内部写信号会抛错）。`createSignal` 在 `@kikojs/signal` 与 `@kikojs/dom` 行为一致，都参与 SSR 信号捕获/恢复与 HMR 复用。
+- **`Signal.State` 是标准接口**：`s.get()` 读、`s.set(v)` 写；**不支持函数式更新**——`s.set(v => v + 1)` 会把函数本身存进信号。基于旧值更新请写 `s.set(s.get() + 1)`，派生值用 `computed`。`computed(fn)` 返回只读 `Signal.Computed`（内部写信号会抛错）。`createSignal` 在 `@kikojs/signal` 与 `@kikojs/dom` 行为一致，都参与 SSR 信号捕获/恢复与 HMR 复用；跨 async / 乱序恢复传 `createSignal(initial, { key })`（key 在一次捕获/页面内唯一）。
 - **`render()` / `hydrate()` 返回 `dispose`**：root 可接受节点、片段、数组、信号、响应式节点或 thunk（`() => <App />`）。`render` 卸载时清理 watcher、事件监听与清理回调；重复挂载到同一容器会先拆除旧树；`render` 会清空整个 `container.innerHTML`。`hydrate` 不清空 `innerHTML`。
 - **生命周期归属**：组件体内直接创建的 `effect` / `createResource` / `onCleanup` / `onMount` 归当前组件 owner；`render`/`hydrate` 卸载、`For` 条目移除、`Show` 函数分支换出、路由切换时自动释放。异步回调（`await` 之后、事件处理器）里创建的副作用不在 owner 内，需自行 `dispose()`；要在 `await` 后归属原组件，先用 `captureOwner()` 捕获 owner，再在续体里通过返回的执行器运行。
 - **一次性取值 vs 响应式绑定**：放进 JSX / 传给 `Show`/`For` / 在 `computed`/`effect` 内读取才建立订阅；`.get()` 出现在组件体顶层、`if` 条件或普通表达式里都只是一次快照（组件不会再跑）。路由快照的字段访问（`useParams().id`）同样是时点快照，需用 `computed(() => useParams().id)` 才响应式。
