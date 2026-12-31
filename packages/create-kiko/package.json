@@ -1,0 +1,31 @@
+{
+  "name": "create-kiko",
+  "version": "0.1.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kiko-js/kiko.git"
+  },
+  "bin": {
+    "create-kiko": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "templates"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "scripts": {
+    "build": "bun build.ts",
+    "test": "bun test --isolate",
+    "prepublishOnly": "bun ../../scripts/check-publish.ts && bun ../../scripts/prebuild-deps.ts && bun run build && bun run test",
+    "prepack": "bun ../../scripts/prebuild-deps.ts && bun run build"
+  },
+  "engines": {
+    "bun": ">=1.2.4",
+    "node": ">=18"
+  }
+}

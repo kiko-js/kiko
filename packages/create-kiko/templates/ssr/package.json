@@ -1,0 +1,22 @@
+{
+  "name": "kiko-app",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "kiko dev",
+    "build": "kiko build",
+    "start": "kiko start",
+    "generate": "kiko build && kiko generate",
+    "preview": "kiko preview",
+    "check": "kiko check"
+  },
+  "dependencies": {
+    "@kikojs/app": "^0.1.0",
+    "@kikojs/cli": "^0.1.0",
+    "@kikojs/dom": "^0.7.0",
+    "@kikojs/router": "^0.6.1",
+    "@kikojs/signal": "^0.3.0",
+    "signal-polyfill": "^0.2.0"
+  }
+}
