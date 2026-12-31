@@ -69,7 +69,10 @@ jobs:
           git add -A
           git commit -m "chore: release"
           git push -u origin "$BRANCH" --force-with-lease
-          if gh pr view "$BRANCH" --json number -q .number >/dev/null 2>&1; then
+          # Only an OPEN PR for this branch counts: the branch keeps its name
+          # across releases, and `gh pr view <branch>` also finds the previous
+          # merged release PR, which would make us skip creating the new one.
+          if [ -n "$(gh pr list --head "$BRANCH" --state open --json number -q '.[0].number')" ]; then
             echo "Version PR already open — pushed an update."
           else
             gh pr create \
