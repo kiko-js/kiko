@@ -21,9 +21,15 @@ import { resolve } from "node:path"
 const pkgPath = resolve(process.cwd(), "package.json")
 const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as {
   name: string
+  private?: boolean
   dependencies?: Record<string, string>
   peerDependencies?: Record<string, string>
   optionalDependencies?: Record<string, string>
+}
+
+if (pkg.private === true) {
+  console.log(`[kiko] publish guard ok: ${pkg.name} (private, not published)`)
+  process.exit(0)
 }
 
 const bad: string[] = []

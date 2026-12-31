@@ -75,4 +75,13 @@ describe("publish guard", () => {
     const result = await runGuard({})
     expect(result.status).toBe(0)
   })
+
+  it("skips private workspace packages that are never published", async () => {
+    const result = await runGuard({
+      private: true,
+      dependencies: { "@kikojs/signal": "workspace:*" },
+    })
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain("publish guard ok: fixture-pkg (private, not published)")
+  })
 })
