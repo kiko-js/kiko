@@ -1,4 +1,5 @@
 import { isLazy, KikoLazy } from "./lazy-node"
+import { assertRenderableValue, isReactiveNode } from "./reactive"
 
 /**
  * 检查型 children 工具：父组件在**不执行子组件体**的前提下检查/筛选 children。
@@ -9,12 +10,57 @@ import { isLazy, KikoLazy } from "./lazy-node"
  * 子组件体永不执行（不建信号、不挂 watcher）。
  */
 
-/** 展平 children：递归展开数组，丢弃 null/undefined/布尔值。占位与信号保持不透明（不求值）。 */
+/**
+ * True for a renderable iterable child (Set, generator, NodeList, custom
+ * iterable, ...). Strings are deliberately excluded (they render as text) and
+ * branded reactive nodes stay opaque values, not iterables.
+ */
+export function isIterableChild(value: unknown): value is Iterable<unknown> {
+  if (value === null || typeof value === "string") return false
+  if (typeof value !== "object" && typeof value !== "function") return false
+  if (isReactiveNode(value)) return false
+  const iterator = (value as { [Symbol.iterator]?: unknown })[Symbol.iterator]
+  return typeof iterator === "function"
+}
+
+/**
+ * Final guard for a value about to be rendered as child content: reject plain
+ * functions (only control-flow thunks accept them) and objects whose string
+ * form is the unhelpful `[object Object]` (plain data objects), instead of
+ * leaking that text into the DOM. Objects with a custom `toString` (e.g.
+ * `{ toString: () => "custom" }`) keep rendering as text.
+ */
+export function assertRenderableChild(value: unknown, context = "children"): void {
+  assertRenderableValue(value, context)
+  if (value !== null && typeof value === "object" && !isReactiveNode(value)) {
+    let text: string
+    try {
+      text = String(value)
+    } catch {
+      throw new TypeError(
+        `[kiko] ${context}: cannot render a plain object (it has no usable string representation). ` +
+          `Render a Node, signal, string, number, array, or iterable instead, or pass the data via props.`,
+      )
+    }
+    if (text === "[object Object]") {
+      throw new TypeError(
+        `[kiko] ${context}: cannot render a plain object (it would stringify to "[object Object]"). ` +
+          `Render a Node, signal, string, number, array, or iterable instead, or pass the data via props.`,
+      )
+    }
+  }
+}
+
+/** 展平 children：递归展开数组与可迭代对象，丢弃 null/undefined/布尔值。占位与信号保持不透明（不求值）。 */
 export function toArray(children: unknown): unknown[] {
   const out: unknown[] = []
   const walk = (value: unknown): void => {
     if (value == null || value === false || value === true) return
     if (Array.isArray(value)) {
+      for (const item of value) walk(item)
+      return
+    }
+    if (isIterableChild(value)) {
       for (const item of value) walk(item)
       return
     }

@@ -44,6 +44,7 @@ import {
   suspendFallbackStartMarker,
 } from "./markers"
 import { RAW_TEXT_ELEMENTS, VOID_ELEMENTS, guardRawText, serializeAttrs, toRawText } from "./ssr"
+import { hasInnerHTMLProp, innerHTMLContent } from "./props"
 import { KikoLazy } from "./lazy-node"
 import type { AsyncComponent, Component, Props, StyleProps } from "./jsx-runtime"
 
@@ -68,6 +69,16 @@ function streamJsx(
 
   if (VOID_ELEMENTS.has(tag)) {
     return sync(`<${tag}${serializeAttrs(p, tag)}>`)
+  }
+
+  // innerHTML owns the content slot (same contract as ssrJsx / client):
+  // emit raw content, ignore children, never serialize an attribute.
+  if (hasInnerHTMLProp(p)) {
+    const content = innerHTMLContent(p.innerHTML)
+    if (RAW_TEXT_ELEMENTS.has(tag)) {
+      return sync(`<${tag}${serializeAttrs(p, tag)}>${guardRawText(content, tag)}</${tag}>`)
+    }
+    return sync(`<${tag}${serializeAttrs(p, tag)}>${content}</${tag}>`)
   }
 
   if (RAW_TEXT_ELEMENTS.has(tag)) {
@@ -121,7 +132,10 @@ export const ssrStreamRuntime: SSRRuntime = {
   show: props => controlShow(props as Parameters<typeof controlShow>[0]) as unknown,
   for: props => controlFor(props as Parameters<typeof controlFor>[0]) as unknown,
   errorBoundary: props =>
-    controlErrorBoundary(props as Parameters<typeof controlErrorBoundary>[0]) as unknown,
+    controlErrorBoundary(props as Parameters<typeof controlErrorBoundary>[0], {
+      reenterRuntime: () => useSSRRuntime(ssrStreamRuntime),
+      streamSuspense: true,
+    }) as unknown,
   suspend: props =>
     controlSuspend(props as Parameters<typeof controlSuspend>[0], {
       reenterRuntime: () => useSSRRuntime(ssrStreamRuntime),

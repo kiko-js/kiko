@@ -2,6 +2,12 @@ import { attachOwnerCleanup, getCurrentOwner, runWithOwner } from "./owner"
 import { trackCleanup } from "./cleanup-registry"
 import type { ComponentOwner } from "./owner"
 import { getSSRRuntime, getSSRRealizeCache } from "./ssr-mode"
+import {
+  collectAsyncAnchor,
+  getActiveAsyncCollection,
+  getSettledPromise,
+  isPromiseLike,
+} from "./shared"
 
 /**
  * 惰性 JSX:组件体不再在 JSX 构造点执行,而是返回 `KikoLazy` 占位,在消费点
@@ -53,6 +59,65 @@ export function isLazy(value: unknown): value is KikoLazy {
 }
 
 const realized = new WeakMap<KikoLazy, unknown>()
+// 由 KikoLazy 物化产生的 promise（异步组件 / lazy loader）。appendChild 用
+// 它区分「嵌套 async 组件的 promise」与用户在元素里直接写的原始 promise：
+// 前者可在急切 JSX 构建时先挂占位锚点、等外层 Suspend 接管；后者仍立即报错。
+const lazyPromises = new WeakSet<object>()
+// lazy 物化出 promise 时，其组件体 owner 暂存在这里（或挂在父 owner 上作为
+// 早期兜底）；外层 Suspend 接管该 promise 时把所有权转给代际 owner，这样
+// 急切 JSX 先构建嵌套 async 组件时，同步 effect 仍随 Suspense 代际释放。
+interface PendingPromiseOwner {
+  dispose: () => void
+  transferred: boolean
+  released: boolean
+}
+const pendingPromiseOwners = new WeakMap<PromiseLike<unknown>, PendingPromiseOwner[]>()
+
+function holdPromiseOwner(
+  promise: PromiseLike<unknown>,
+  dispose: () => void,
+  parentOwner: ComponentOwner | null,
+): void {
+  const record: PendingPromiseOwner = { dispose, transferred: false, released: false }
+  const release = (): void => {
+    if (record.released || record.transferred) return
+    record.released = true
+    dispose()
+  }
+  const list = pendingPromiseOwners.get(promise)
+  if (list) list.push(record)
+  else pendingPromiseOwners.set(promise, [record])
+  parentOwner?.add(release)
+}
+
+/** Suspend 接管 promise 时，把其 Lazy 组件体的 owner 释放权转给代际 owner。 */
+export function adoptPendingPromiseOwners(
+  promise: PromiseLike<unknown>,
+  owner: ComponentOwner | null,
+): void {
+  const list = pendingPromiseOwners.get(promise)
+  if (!list) return
+  pendingPromiseOwners.delete(promise)
+  for (const record of list) {
+    if (record.released || record.transferred) continue
+    record.transferred = true
+    if (owner) owner.add(record.dispose)
+    else record.dispose()
+  }
+}
+
+function markLazyPromise(promise: PromiseLike<unknown>): void {
+  if (typeof promise === "object" || typeof promise === "function") {
+    lazyPromises.add(promise as object)
+  }
+}
+
+export function isLazyPromise(promise: PromiseLike<unknown>): boolean {
+  return (
+    (typeof promise === "object" || typeof promise === "function") &&
+    lazyPromises.has(promise as object)
+  )
+}
 
 /**
  * 水合期组件产出 PendingNode（尚无真实节点）：owner 释放函数先登记在
@@ -150,7 +215,10 @@ function realizeOne(value: KikoLazy): unknown {
     return result
   }
   const cached = realized.get(value)
-  if (cached !== undefined) return cached
+  if (cached !== undefined) {
+    if (isPromiseLike(cached)) return realizePromise(value, cached)
+    return cached
+  }
   // 构造点捕获的 owner 优先：同一条 Lazy 可能被控制流反复换入（静态分支
   // 缓存、ErrorBoundary 重试等），它的生命周期应当跟随创建它的父组件，而
   // 不是某一次渲染建立的临时分支 owner（否则换入复用节点时会被误释放）。
@@ -171,6 +239,20 @@ function realizeOne(value: KikoLazy): unknown {
     return result
   })
   realized.set(value, built)
+  if (isPromiseLike(built)) {
+    markLazyPromise(built)
+    // 异步组件/loader 的 promise：在 Suspend 收集窗口内返回占位锚点并登记
+    // promise；已 settle 的直接用缓存，已 reject 的丢弃本 Lazy 缓存以允许
+    // ErrorBoundary reset 后重试。窗口外先暂存 owner，等待 Suspend 接管或微任务回收。
+    const collection = getActiveAsyncCollection()
+    if (collection?.createAnchor) {
+      if (parentOwner) parentOwner.add(dispose)
+      else dispose()
+    } else {
+      holdPromiseOwner(built, dispose, parentOwner)
+    }
+    return realizePromise(value, built)
+  }
   // 组件返回 null/文本等没有可挂载节点的情况：把清理交给上层 owner。
   // 最外层没有 owner 时（直接 realize 且无渲染根），由调用方负责——
   // render/hydrate/Outlet 都会建立自己的根 owner 兜底。
@@ -188,6 +270,155 @@ function realizeOne(value: KikoLazy): unknown {
     }
   }
   return built
+}
+
+/**
+ * 处理 Lazy 物化出的 promise：命中已 settle 缓存则直接复用结果（不重跑）；
+ * 已 reject 则清掉 Lazy 缓存以便下次重试；仍在途时在 Suspend 收集窗口内转为
+ * 占位锚点（由 Suspend 原位替换），窗口外保持返回 promise（由调用方报错）。
+ */
+function realizePromise(value: KikoLazy, promise: PromiseLike<unknown>): unknown {
+  const settled = getSettledPromise(promise)
+  if (settled?.status === "fulfilled") return settled.value
+  if (settled?.status === "rejected") {
+    realized.delete(value)
+    return promise
+  }
+  const anchor = collectAsyncAnchor(promise)
+  if (anchor !== null) return anchor
+  return promise
+}
+
+// ---------------------------------------------------------------------------
+// 尚未进入 Suspend 收集窗口的 lazy promise 占位锚点
+// ---------------------------------------------------------------------------
+//
+// 急切 JSX 会在 <Suspend> 自身求值之前就构建嵌套元素：<Suspend><div><Async/></div></Suspend>
+// 里 <div> 的构建先于 Suspend 调用，此时还没有收集窗口。appendChild 对异步
+// 组件产出的 promise 不立即抛错，而是挂一个空注释锚点并登记 promise；随后
+// Suspend 求值 children 时把这些锚点迁移进自己的收集窗口（原位替换）。
+// 如果这样的元素在 Suspend 之外被消费（render / toNodes / appendChild），
+// 守卫函数会抛出与原来一致的「Promise rendered outside <Suspend>」错误。
+
+const pendingAnchors = new WeakMap<Node, PromiseLike<unknown>>()
+const pendingContainers = new WeakMap<Node, Set<Node>>()
+
+function addPendingToContainer(container: Node, anchor: Node): void {
+  let set = pendingContainers.get(container)
+  if (!set) {
+    set = new Set()
+    pendingContainers.set(container, set)
+  }
+  set.add(anchor)
+}
+
+/** 在 parent 内登记一个待 Suspend 接管的 promise 锚点（返回锚点注释节点）。 */
+export function createPendingAnchor(parent: Node, promise: PromiseLike<unknown>): Node {
+  const anchor = document.createComment("")
+  pendingAnchors.set(anchor, promise)
+  addPendingToContainer(parent, anchor)
+  // 锚点被宿主清理而始终没被 Suspend 接管时释放暂存的组件体 owner，
+  // 避免无人接管的同步 effect 泄漏。
+  const owners = pendingPromiseOwners.get(promise)
+  if (owners) {
+    for (const record of owners) {
+      trackCleanup(anchor, () => {
+        if (record.released || record.transferred) return
+        record.released = true
+        record.dispose()
+      })
+    }
+  }
+  return anchor
+}
+
+/** 子节点追加到 parent 时，把其子树里的待处理锚点向上传播，便于整树接管/守卫。 */
+export function propagatePendingAnchors(parent: Node, child: Node): void {
+  if (pendingAnchors.has(child)) addPendingToContainer(parent, child)
+  const set = pendingContainers.get(child)
+  if (set) {
+    for (const anchor of set) {
+      addPendingToContainer(parent, anchor)
+    }
+    // 节点已从 fragment 移入 parent：清掉旧容器登记，避免 fragment 残留
+    // pending 标记让已接管的子树在后续 toNodes 里被误判。
+    if (child.nodeType === Node.DOCUMENT_FRAGMENT_NODE) pendingContainers.delete(child)
+  }
+}
+
+/** value（节点/数组）是否仍含未被 Suspend 接管的 promise 锚点。 */
+export function hasPendingAnchors(value: unknown): boolean {
+  if (typeof Node === "undefined") return false
+  if (value instanceof Node) {
+    return pendingAnchors.has(value) || pendingContainers.has(value)
+  }
+  if (Array.isArray(value)) return value.some(item => hasPendingAnchors(item))
+  return false
+}
+
+export interface PendingAnchor {
+  anchor: Node
+  promise: PromiseLike<unknown>
+}
+
+/** 取出并注销 value 中所有待接管的 promise 锚点（Suspend 求值开始时调用）。 */
+export function takePendingAnchors(value: unknown): PendingAnchor[] {
+  if (typeof Node === "undefined") return []
+  const out: PendingAnchor[] = []
+  const takeAnchor = (anchor: Node): void => {
+    const promise = pendingAnchors.get(anchor)
+    if (!promise) return
+    pendingAnchors.delete(anchor)
+    let parent: Node | null = anchor.parentNode
+    while (parent) {
+      const set = pendingContainers.get(parent)
+      if (set) {
+        set.delete(anchor)
+        if (set.size === 0) pendingContainers.delete(parent)
+      }
+      parent = parent.parentNode
+    }
+    out.push({ anchor, promise })
+  }
+  const visit = (v: unknown): void => {
+    if (typeof Node === "undefined") return
+    if (v instanceof Node) {
+      if (pendingAnchors.has(v)) {
+        takeAnchor(v)
+        return
+      }
+      const set = pendingContainers.get(v)
+      if (!set) return
+      const anchors = Array.from(set)
+      pendingContainers.delete(v)
+      for (const anchor of anchors) takeAnchor(anchor)
+      return
+    }
+    if (Array.isArray(v)) for (const item of v) visit(item)
+  }
+  visit(value)
+  return out
+}
+
+/**
+ * 消费点守卫：节点/数组仍含未被接管的 lazy promise 锚点时——
+ * 处于 Suspend 收集窗口则迁移进当前收集集合（Suspend 会原位替换）；
+ * 否则视为 Promise 渲染在 <Suspend> 之外，保持原有报错。
+ */
+export function adoptOrRejectPendingAnchors(value: unknown): void {
+  if (!hasPendingAnchors(value)) return
+  const collection = getActiveAsyncCollection()
+  if (!collection) {
+    // 消费点明确报错前，释放这些锚点暂存的组件体 owner。
+    for (const { promise } of takePendingAnchors(value)) {
+      adoptPendingPromiseOwners(promise, null)
+    }
+    throw new Error("Promise rendered outside <Suspend> — wrap async components in <Suspend>")
+  }
+  for (const { anchor, promise } of takePendingAnchors(value)) {
+    adoptPendingPromiseOwners(promise, getCurrentOwner())
+    collection.collect(promise, anchor)
+  }
 }
 
 /**

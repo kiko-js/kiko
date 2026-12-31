@@ -1,5 +1,6 @@
 import { KikoLazy, isLazy, realizeLazy } from "./lazy-node"
-import { assertRenderableValue } from "./reactive"
+import { assertRenderableChild, isIterableChild } from "./children"
+import { hasInnerHTMLProp, innerHTMLContent, normalizeClassValue } from "./props"
 import { isSignal } from "./signal"
 import type { WatchableSignal } from "./signal"
 import { createScopeAttr, rewriteScopedCss } from "./style"
@@ -144,9 +145,18 @@ export function toRawText(value: unknown): unknown {
     }
     return (parts as string[]).join("")
   }
+  if (isIterableChild(value)) {
+    const parts: unknown[] = []
+    for (const item of value) parts.push(toRawText(item))
+    if (parts.some(isPromiseLike)) {
+      return Promise.all(parts).then(joined => (joined as string[]).join(""))
+    }
+    return (parts as string[]).join("")
+  }
   // Raw-text children are a value slot: a bare function is not text. Reject it
-  // rather than stringifying the function source into the document.
-  assertRenderableValue(value, "<raw-text> children")
+  // rather than stringifying the function source, and reject plain data
+  // objects instead of writing "[object Object]" into the raw-text payload.
+  assertRenderableChild(value, "<raw-text> children")
   return String(value)
 }
 
@@ -162,11 +172,21 @@ export function guardRawText(text: string, tag: string): string {
 const ATTR_NAME_PATTERN = /^[a-zA-Z_:@][a-zA-Z0-9_:.-]*$/
 
 function serializeAttr(key: string, value: unknown, namespace: "html" | "svg"): string {
+  // innerHTML is a content slot, never an attribute. serializeAttrs also skips
+  // it; keep this guard for callers that reach serializeAttr directly.
+  if (key === "innerHTML") return ""
   key = attrNameFor(key, namespace)
   if (value == null || value === false) return ""
   if (!ATTR_NAME_PATTERN.test(key)) {
     console.warn(`[kiko ssr] dropped invalid attribute name ${JSON.stringify(key)}`)
     return ""
+  }
+  // `class` / `className` share the client normalization: strings, nested
+  // arrays and truthy-key objects become one space-separated string. An empty
+  // result omits the attribute, matching the client's removeAttribute.
+  if (key === "class") {
+    const cls = normalizeClassValue(value)
+    return cls === "" ? "" : ` class="${escapeAttr(cls)}"`
   }
   // `style` accepts a css string or a style object (camelCase / --custom keys
   // normalized like the client); other shapes are ignored, matching applyStyle.
@@ -207,7 +227,7 @@ export function serializeAttrs(props: Record<string, unknown>, tag?: string): st
   const namespace = tag !== undefined && SVG_TAGS.has(tag) ? "svg" : "html"
   let out = ""
   for (const key of Object.keys(props)) {
-    if (key === "children" || key === "key" || key === "ref") continue
+    if (key === "children" || key === "key" || key === "ref" || key === "innerHTML") continue
     if (key.startsWith("on")) continue // 事件处理器无法序列化，丢弃
     const attrValue = props[key]
     if (isSignal(attrValue)) {
@@ -240,10 +260,16 @@ export function ssrJsx(
     return new SSRElement(`<${tag}${serializeAttrs(p, tag)}>`)
   }
 
+  // innerHTML owns the content slot: when declared (even as null/undefined) it
+  // is emitted verbatim as raw element content and children are ignored. The
+  // client mirrors this with IDL assignment and skipping appendChild, so both
+  // sides agree on the content slot. Nullish/false becomes empty content.
+  const rawHTML = hasInnerHTMLProp(p) ? innerHTMLContent(p.innerHTML) : null
+
   // RAW TEXT 元素：内容不转义（见 toRawText），只防结束标签注入。
   if (RAW_TEXT_ELEMENTS.has(tag)) {
     const close = `</${tag}>`
-    const content = toRawText(p.children)
+    const content = rawHTML !== null ? rawHTML : toRawText(p.children)
     if (isPromiseLike(content)) {
       return Promise.resolve(content).then(
         c =>
@@ -255,6 +281,12 @@ export function ssrJsx(
     return new SSRElement(
       `<${tag}${serializeAttrs(p, tag)}>${guardRawText(content as string, tag)}${close}`,
     )
+  }
+
+  if (rawHTML !== null) {
+    // Trusted raw HTML: emit as-is (not escaped). It is the user's explicit
+    // trust boundary / XSS surface — see README.
+    return new SSRElement(`<${tag}${serializeAttrs(p, tag)}>${rawHTML}</${tag}>`)
   }
 
   // children 先序列化：其中 <Style> 的 scope 标记由当前元素提取并挂到自身 attrs

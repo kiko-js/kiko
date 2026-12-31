@@ -27,9 +27,23 @@ import {
   trackWatcher,
   untrackSnapshot,
 } from "./jsx-runtime"
-import { createOwner, runInOwner, runWithOwner } from "./owner"
-import type { ComponentOwner } from "./owner"
-import { extractCssText, isPromiseLike, isTruthy, unwrap, settleChildren } from "./shared"
+import {
+  createOwner,
+  getOwnerErrorBoundary,
+  runInOwner,
+  runWithOwner,
+  setOwnerErrorBoundary,
+} from "./owner"
+import type { AsyncErrorHandler, ComponentOwner } from "./owner"
+import {
+  extractCssText,
+  isPromiseLike,
+  isTruthy,
+  resolveSettledValue,
+  unwrap,
+  withAsyncCollection,
+} from "./shared"
+import type { AsyncCollection } from "./shared"
 import { createForCore } from "./for-engine"
 import { createBranchManager } from "./branch-engine"
 import { ErrorBoundary, For, NoSSR, Show, Suspend } from "./flow"
@@ -53,6 +67,7 @@ import {
   isSuspendFallbackStartMarker,
 } from "./markers"
 import { reserveDocumentScopeIds, reserveScopeIds } from "./style"
+import { hasInnerHTMLProp } from "./props"
 import type { AsyncComponent, Component, Props, Renderable, StyleProps } from "./jsx-runtime"
 
 /**
@@ -72,6 +87,10 @@ let hydrateDepth = 0
 // 客户端重建（失配恢复）期间临时把 isHydrating() 置为 false：重建走客户端
 // 物化路径，避免 jsx()/Show/For 等又产出 PendingNode 造成递归 PendingNode。
 let clientBuildDepth = 0
+
+// ErrorBoundary 内部 error 信号读取不登记为外层计算依赖（嵌套边界异步错误
+// 时避免外层 children thunk 被内层 error.set 反复失效重建）。
+const untrack: <U>(fn: () => U) => U = Signal.subtle["untrack"]
 
 export function isHydrating(): boolean {
   return hydrateDepth > 0 && clientBuildDepth === 0
@@ -241,6 +260,12 @@ class PendingNode {
     readonly rebuild?: () => Node,
     /** 期望的元素标签（hydration 对齐校验用；group 节点为空） */
     readonly tag?: string,
+    /**
+     * 元素/fragment 的 children 原值（hydrateSuspend 的异步探针遍历用；
+     * 控制流 PendingNode 缺省，由各自的水合分支处理）。innerHTML 接管
+     * 内容槽的元素不提供（children 被忽略）。
+     */
+    readonly probeChildren?: unknown,
   ) {
     this.ctx = currentContext()
   }
@@ -314,6 +339,7 @@ export function hydratePendingElement(tag: string, props: Props, post?: (el: Nod
     },
     () => jsx(tag, props),
     tag,
+    hasInnerHTMLProp(props) ? undefined : props.children,
   ) as unknown as Node
 }
 /**
@@ -596,6 +622,10 @@ function isMarker(node: Node | undefined, expected: string): node is Comment {
 /** 元素：采纳 el，重放 props（挂监听 / 信号 / 属性），递归采纳子节点 */
 function hydrateElement(el: Node, tag: string, props: Props): void {
   const ctx = requireContext()
+  // innerHTML 声明（即使 null/undefined）即接管内容槽：SSR 输出原始内容并
+  // 忽略 children；水合时跳过 children 采纳与 extra 判定，避免把 innerHTML
+  // 产生的子节点误报为多余节点。signal innerHTML 的绑定由 setProp 建立。
+  const innerHTMLOwned = hasInnerHTMLProp(props)
   for (const key of Object.keys(props)) {
     if (key === "children") continue
     setProp(el as Parameters<typeof setProp>[0], key, props[key])
@@ -607,8 +637,8 @@ function hydrateElement(el: Node, tag: string, props: Props): void {
   ctx.cursorParents.push(el)
   ctx.adoptPath.push(tag)
   try {
-    hydrateValue(props.children)
-    if (ctx.cursorPos < ctx.cursor.length) {
+    if (!innerHTMLOwned) hydrateValue(props.children)
+    if (!innerHTMLOwned && ctx.cursorPos < ctx.cursor.length) {
       const leftover = ctx.cursor.slice(ctx.cursorPos)
       const extra: Node[] = []
       for (const n of leftover) {
@@ -674,6 +704,7 @@ export function hydrateJsx(
     },
     () => jsx(tag, p),
     tag,
+    hasInnerHTMLProp(p) ? undefined : p.children,
   )
 }
 
@@ -685,6 +716,8 @@ export function hydrateFragment(children: unknown): PendingNode {
     // rebuild 时 toNodes 会把 PendingNode 兜底成 "[object Object]" 文本——与
     // hydrateStyle 同理。重建产出 DocumentFragment,由 toNodes 展平为子节点。
     () => Fragment({ children }),
+    undefined,
+    children,
   )
 }
 
@@ -1018,6 +1051,7 @@ export function hydrateErrorBoundary(props: {
       const branches = createBranchManager(marker)
       let fallbackNodes: Node[] | null = null
       let currentIsFallback = false
+      let active = true
       // 与客户端 ErrorBoundary 相同的驱动信号：children 在 computed 内求值，
       // 信号变化 / reset 都能重渲染——修复水合后完全失去响应性的问题。
       const reset = props.resetSignal ?? new Signal.State<unknown>(undefined)
@@ -1043,13 +1077,37 @@ export function hydrateErrorBoundary(props: {
         return { nodes: fallbackNodes }
       }
 
+      const fail = (e: unknown): void => {
+        error.set(e)
+        try {
+          props.onError?.(e)
+        } catch {
+          // onError 是用户代码，不能破坏错误边界
+        }
+        const { nodes, dispose } = renderFallback(e)
+        branches.swap(nodes, currentIsFallback, dispose)
+        currentIsFallback = !isRenderThunk(props.fallback)
+      }
+
+      // 异步错误（Suspend reject / 晚到解析抛错）沿 owner 链找到本边界
+      const boundaryHandler: AsyncErrorHandler = {
+        handle(e) {
+          if (!active || untrack(() => error.get()) !== null) return false
+          fail(e)
+          return true
+        },
+      }
+
       // 初次水合：通过 childrenComputed 采纳（依赖在水合期就建立，
       // 信号变化才能驱动后续重渲染）；抛错采纳 fallback
+      const initialOwner = createOwner()
+      setOwnerErrorBoundary(initialOwner, boundaryHandler)
       try {
-        const { value: nodes, dispose } = runWithOwner(() => hydrateValue(childrenComputed.get()))
-        branches.adopt(nodes, dispose)
+        const nodes = runInOwner(initialOwner, () => hydrateValue(childrenComputed.get()))
+        branches.adopt(nodes, initialOwner.dispose)
         currentIsFallback = false
       } catch (e) {
+        initialOwner.dispose()
         error.set(e)
         try {
           props.onError?.(e)
@@ -1070,36 +1128,32 @@ export function hydrateErrorBoundary(props: {
       }
 
       const render = (): void => {
-        if (error.get() !== null) {
-          const { nodes, dispose } = renderFallback(error.get())
+        const currentError = untrack(() => error.get())
+        if (currentError !== null) {
+          const { nodes, dispose } = renderFallback(currentError)
           branches.swap(nodes, currentIsFallback, dispose)
           currentIsFallback = !isRenderThunk(props.fallback)
           return
         }
+        const owner = createOwner()
+        setOwnerErrorBoundary(owner, boundaryHandler)
         try {
-          const { value: nodes, dispose } = runWithOwner(() => toNodes(childrenComputed.get()))
-          branches.swap(nodes, currentIsFallback, dispose)
+          const nodes = runInOwner(owner, () => toNodes(childrenComputed.get()))
+          branches.swap(nodes, currentIsFallback, owner.dispose)
           currentIsFallback = false
         } catch (e) {
-          error.set(e)
-          try {
-            props.onError?.(e)
-          } catch {
-            // onError 是用户代码，不能破坏错误边界
-          }
-          const { nodes, dispose } = renderFallback(e)
-          branches.swap(nodes, currentIsFallback, dispose)
-          currentIsFallback = !isRenderThunk(props.fallback)
+          owner.dispose()
+          fail(e)
         }
       }
 
       const watcher = watchSignal(childrenComputed, () => {
-        if (error.get() === null) render()
+        if (untrack(() => error.get()) === null) render()
       })
       trackWatcher(marker, watcher)
 
       const resetWatcher = watchSignal(reset, () => {
-        if (error.get() === null) return
+        if (untrack(() => error.get()) === null) return
         reset.get()
         error.set(null)
         render()
@@ -1109,6 +1163,7 @@ export function hydrateErrorBoundary(props: {
       trackWatcher(marker, resetWatcher)
 
       trackCleanup(marker, () => {
+        active = false
         branches.cleanup()
         fallbackNodes = null
       })
@@ -1140,6 +1195,45 @@ function hydrateResolvedContent(value: unknown, adopted: Node[]): Node[] {
   } finally {
     ctx.cursor = savedCursor
     ctx.cursorPos = savedPos
+  }
+}
+
+/**
+ * 水合期异步探针：遍历 children 值树，执行惰性组件体（与 SSR 文档序一致，
+ * 同时预热 Lazy 缓存），把遇到的 promise 收集进 probe 集合。只下钻元素 /
+ * fragment 的 children（控制流 PendingNode 由各自的水合分支处理），不消费
+ * 水合游标、不创建 DOM。探针发现 pending 时 Suspend 延迟整段 children 的
+ * 采纳，待 promise 落地后再用已解析的缓存值水合。
+ */
+function probeSuspendValue(value: unknown, collection: AsyncCollection, seen: Set<object>): void {
+  if (value == null || typeof value === "boolean") return
+  if (typeof value === "string" || typeof value === "number") return
+  if (isPromiseLike(value)) {
+    collection.collect(value)
+    return
+  }
+  if (isLazy(value)) {
+    if (seen.has(value as object)) return
+    seen.add(value as object)
+    probeSuspendValue(realizeLazy(value), collection, seen)
+    return
+  }
+  if (isSignal(value)) {
+    if (seen.has(value as object)) return
+    seen.add(value as object)
+    probeSuspendValue((value as WatchableSignal<unknown>).get(), collection, seen)
+    return
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) probeSuspendValue(item, collection, seen)
+    return
+  }
+  if (value instanceof PendingNode) {
+    if (seen.has(value as object)) return
+    seen.add(value as object)
+    if (value.probeChildren !== undefined) {
+      probeSuspendValue(value.probeChildren, collection, seen)
+    }
   }
 }
 
@@ -1212,10 +1306,6 @@ export function hydrateSuspend(props: { fallback?: unknown; children: unknown })
         currentIsFallback = true
       }
 
-      const discard = (value: unknown): void => {
-        for (const n of toNodes(value)) cleanupWatchers(n)
-      }
-
       // children 读取（与客户端 Suspend 的 readChildren 一致）：纯函数是渲染
       // thunk（每代在 owner 内调用一次），其他 reactive source 解包当前值；
       // 品牌 accessor 仍是响应式源，不能被当 thunk 调用。
@@ -1229,19 +1319,61 @@ export function hydrateSuspend(props: { fallback?: unknown; children: unknown })
         activeOwner?.dispose()
         activeOwner = null
         const owner = createOwner()
+        const boundary = getOwnerErrorBoundary(owner)
         let realized: unknown
+        let probe: AsyncCollection
         try {
-          realized = runInOwner(owner, () => realizeLazy(readChildren()))
+          const result = runInOwner(owner, () =>
+            withAsyncCollection(collection => {
+              const value = realizeLazy(readChildren())
+              probeSuspendValue(value, collection, new Set())
+              return value
+            }),
+          )
+          realized = result.value
+          probe = result.collection
         } catch (err) {
           owner.dispose()
           throw err
         }
         activeOwner = owner
-        settleChildren(realized, {
-          isStale: () => mySeq !== seq,
-          onPending: showFallback ? () => runInOwner(owner, renderFallback) : () => {},
-          onSuperseded: resolved => runInOwner(owner, () => discard(resolved)),
-          onResolved: resolved =>
+        let fallbackShown = false
+        const isStale = (): boolean => mySeq !== seq
+        const showFallbackNow = (): void => {
+          if (showFallback && !fallbackShown) {
+            fallbackShown = true
+            runInOwner(owner, renderFallback)
+          }
+        }
+        const rejectGeneration = (err: unknown): void => {
+          if (isStale()) return
+          activeOwner = null
+          owner.dispose()
+          if (boundary?.handle(err)) return
+          reportError(err)
+        }
+        const resolve = (): void => {
+          try {
+            while (true) {
+              if (isStale()) return
+              if (probe.pendingCount > 0) {
+                showFallbackNow()
+                probe.onSettled(
+                  () => resolve(),
+                  err => rejectGeneration(err),
+                )
+                return
+              }
+              if (isStale()) return
+              const rejection = probe.firstRejection()
+              if (rejection) {
+                showFallbackNow()
+                rejectGeneration(rejection.error)
+                return
+              }
+              break
+            }
+            const resolved = resolveSettledValue(realized)
             runInOwner(owner, () =>
               withContext(suspendCtx, () =>
                 branches.swap(
@@ -1250,9 +1382,14 @@ export function hydrateSuspend(props: { fallback?: unknown; children: unknown })
                   owner.dispose,
                 ),
               ),
-            ),
-          onRejected: reportError,
-        })
+            )
+            currentIsFallback = false
+            activeOwner = owner
+          } catch (err) {
+            rejectGeneration(err)
+          }
+        }
+        resolve()
       }
 
       start(false)

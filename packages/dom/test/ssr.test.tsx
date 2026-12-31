@@ -1,5 +1,6 @@
 /** @jsxImportSource @kikojs/dom */
 import { describe, it, expect, beforeAll, afterAll } from "bun:test"
+import { Signal } from "signal-polyfill"
 import { jsx, Fragment, Style } from "../src/jsx-runtime"
 import { Show, For, ErrorBoundary, Suspend, NoSSR } from "../src/flow"
 import { lazy } from "../src/lazy"
@@ -1205,5 +1206,104 @@ describe("renderToFragment — D3 control-flow accessors and diagnostics", () =>
     await expect(
       renderToFragment(() => jsx("script", { children: (() => "x") as never })),
     ).rejects.toThrow(/plain function was passed where a node\/value is rendered/)
+  })
+})
+
+describe("renderToFragment — 异步 ErrorBoundary 与嵌套异步", () => {
+  it("resolves an async component nested in an element under Suspend", async () => {
+    const Async: AsyncComponent = async () => jsx("span", { children: "nested" })
+    const html = await renderToFragment(() =>
+      Suspend({
+        fallback: "loading",
+        children: jsx("div", { children: jsx(Async, {}) }),
+      }),
+    )
+    expect(html).toBe("<!--suspend--><div><span>nested</span></div><!--/suspend-->")
+  })
+
+  it("routes an async Suspend rejection to the nearest ErrorBoundary", async () => {
+    const reported: unknown[] = []
+    const original = globalThis.reportError
+    // @ts-ignore
+    globalThis.reportError = (e: unknown) => reported.push(e)
+    try {
+      const { promise, reject } = Promise.withResolvers<Node>()
+      const Async: AsyncComponent = async () => promise
+      const errorSignal = new Signal.State<unknown>(null)
+      let seen: unknown
+      const htmlPromise = renderToFragment(() =>
+        ErrorBoundary({
+          fallback: "boundary-fb",
+          errorSignal,
+          onError: (e: unknown) => {
+            seen = e
+          },
+          children: () =>
+            Suspend({
+              fallback: "loading",
+              children: jsx("div", { children: jsx(Async, {}) }),
+            }),
+        }),
+      )
+      reject(new Error("ssr async boom"))
+      expect(await htmlPromise).toBe("<!--error-boundary-->boundary-fb")
+      expect((seen as Error).message).toBe("ssr async boom")
+      expect((errorSignal.get() as Error).message).toBe("ssr async boom")
+      expect(reported).toEqual([])
+    } finally {
+      // @ts-ignore
+      globalThis.reportError = original
+    }
+  })
+
+  it("catches a direct async child rejection in ErrorBoundary", async () => {
+    const { promise, reject } = Promise.withResolvers<Node>()
+    const Async: AsyncComponent = async () => promise
+    const htmlPromise = renderToFragment(() =>
+      ErrorBoundary({
+        fallback: "boundary-fb",
+        children: () => jsx(Async, {}),
+      }),
+    )
+    reject(new Error("direct boom"))
+    expect(await htmlPromise).toBe("<!--error-boundary-->boundary-fb")
+  })
+
+  it("isolates async errors to the nearest nested ErrorBoundary", async () => {
+    const { promise, reject } = Promise.withResolvers<Node>()
+    const Async: AsyncComponent = async () => promise
+    let outer = 0
+    let inner = 0
+    const htmlPromise = renderToFragment(() =>
+      ErrorBoundary({
+        fallback: "outer-fb",
+        onError: () => {
+          outer++
+        },
+        children: () =>
+          ErrorBoundary({
+            fallback: "inner-fb",
+            onError: () => {
+              inner++
+            },
+            children: () =>
+              Suspend({
+                fallback: "loading",
+                children: jsx("div", { children: jsx(Async, {}) }),
+              }),
+          }),
+      }),
+    )
+    reject(new Error("inner boom"))
+    expect(await htmlPromise).toBe("<!--error-boundary--><!--error-boundary-->inner-fb")
+    expect(inner).toBe(1)
+    expect(outer).toBe(0)
+  })
+
+  it("emits innerHTML raw content and ignores children", async () => {
+    const html = await renderToFragment(() =>
+      jsx("div", { innerHTML: "<b>raw</b>", children: "ignored" }),
+    )
+    expect(html).toBe("<div><b>raw</b></div>")
   })
 })

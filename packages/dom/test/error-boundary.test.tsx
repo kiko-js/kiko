@@ -1,7 +1,7 @@
 /** @jsxImportSource @kikojs/dom */
 import { describe, it, expect, beforeAll } from "bun:test"
 import { jsx } from "../src/jsx-runtime"
-import { ErrorBoundary } from "../src/flow"
+import { ErrorBoundary, Suspend } from "../src/flow"
 import { createSignal } from "../src/signal"
 import { Signal } from "signal-polyfill"
 import { effect } from "@kikojs/signal"
@@ -354,5 +354,139 @@ describe("ErrorBoundary — errorSignal and retries", () => {
     count.set(1)
     await flush()
     expect(runs).toBe(1)
+  })
+})
+
+describe("ErrorBoundary — async errors", () => {
+  it("routes an async Suspend rejection to the nearest ErrorBoundary", async () => {
+    const reported: unknown[] = []
+    const original = globalThis.reportError
+    // @ts-ignore
+    globalThis.reportError = (e: unknown) => reported.push(e)
+    try {
+      const { promise, reject } = Promise.withResolvers<Node>()
+      const Async = async (): Promise<Node> => promise
+      const errorSignal = new Signal.State<unknown>(null)
+      let seen: unknown
+      const el = jsx("div", {
+        children: ErrorBoundary({
+          fallback: (e: unknown) => jsx("span", { children: `err:${(e as Error).message}` }),
+          errorSignal,
+          onError: (e: unknown) => {
+            seen = e
+          },
+          children: () =>
+            Suspend({
+              fallback: "loading",
+              children: jsx("div", { children: jsx(Async, {}) }),
+            }),
+        }),
+      }) as HTMLElement
+      expect(el.textContent).toBe("loading")
+      reject(new Error("async boom"))
+      await promise.catch(() => {})
+      await flush()
+      await flush()
+      expect(el.textContent).toBe("err:async boom")
+      expect((seen as Error).message).toBe("async boom")
+      expect((errorSignal.get() as Error).message).toBe("async boom")
+      expect(reported).toEqual([])
+    } finally {
+      // @ts-ignore
+      globalThis.reportError = original
+    }
+  })
+
+  it("retries async children after reset clears the error", async () => {
+    let fail = true
+    let attempts = 0
+    const reset = new Signal.State<unknown>(0)
+    const errorSignal = new Signal.State<unknown>(null)
+    const Async = async (): Promise<Node> => {
+      attempts++
+      if (fail) throw new Error("boom")
+      return jsx("span", { children: "recovered" }) as Node
+    }
+    const el = jsx("div", {
+      children: ErrorBoundary({
+        fallback: "fb",
+        resetSignal: reset,
+        errorSignal,
+        children: () =>
+          Suspend({
+            fallback: "loading",
+            children: jsx("div", { children: jsx(Async, {}) }),
+          }),
+      }),
+    }) as HTMLElement
+    await flush()
+    await flush()
+    await flush()
+    expect(el.textContent).toBe("fb")
+    expect((errorSignal.get() as Error).message).toBe("boom")
+    expect(attempts).toBe(1)
+    fail = false
+    reset.set(1)
+    await flush()
+    await flush()
+    await flush()
+    await flush()
+    expect(el.textContent).toBe("recovered")
+    expect(errorSignal.get()).toBeNull()
+    expect(attempts).toBe(2)
+  })
+
+  it("isolates async errors to the nearest nested ErrorBoundary", async () => {
+    const outerSeen: unknown[] = []
+    const innerSeen: unknown[] = []
+    const Async = async (): Promise<Node> => {
+      throw new Error("inner boom")
+    }
+    const el = jsx("div", {
+      children: ErrorBoundary({
+        fallback: "outer-fb",
+        onError: (e: unknown) => outerSeen.push(e),
+        children: () =>
+          ErrorBoundary({
+            fallback: "inner-fb",
+            onError: (e: unknown) => innerSeen.push(e),
+            children: () => Suspend({ fallback: "loading", children: jsx(Async, {}) }),
+          }),
+      }),
+    }) as HTMLElement
+    expect(el.textContent).toBe("loading")
+    await flush()
+    await flush()
+    await flush()
+    expect(el.textContent).toBe("inner-fb")
+    expect(innerSeen.length).toBe(1)
+    expect(outerSeen).toEqual([])
+  })
+
+  it("routes an error thrown while materializing resolved async content to the boundary", async () => {
+    const Boom = (): Node => {
+      throw new Error("resolved boom")
+    }
+    // 延迟到 Suspend 物化解析值时再执行（构造 resolved 值时不能先跑组件体）。
+    const LazyBoom = (): Node => jsx(Boom, {}) as Node
+    const { promise, resolve } = Promise.withResolvers<Node>()
+    const Async = async (): Promise<Node> => promise
+    let seen: unknown
+    const el = jsx("div", {
+      children: ErrorBoundary({
+        fallback: "fb",
+        onError: (e: unknown) => {
+          seen = e
+        },
+        children: () => Suspend({ fallback: "loading", children: jsx(Async, {}) }),
+      }),
+    }) as HTMLElement
+    expect(el.textContent).toBe("loading")
+    resolve(jsx(LazyBoom, {}) as Node)
+    await promise
+    await flush()
+    await flush()
+    expect(el.textContent).toBe("fb")
+    expect((seen as Error).message).toBe("resolved boom")
   })
 })

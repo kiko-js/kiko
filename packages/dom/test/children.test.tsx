@@ -116,6 +116,20 @@ describe("children inspection tools — edge cases", () => {
     expect(out).toEqual([a, b])
   })
 
+  it("expands iterable children (Set / generator) but keeps strings and reactive nodes opaque", () => {
+    const a = jsx("span", { children: "a" })
+    const b = jsx("span", { children: "b" })
+    expect(childrenToArray(new Set([a, null, b]))).toEqual([a, b])
+    function* gen(): Generator<unknown> {
+      yield "x"
+      yield [a, b]
+    }
+    expect(childrenToArray(gen())).toEqual(["x", a, b])
+    const signal = createSignal(1)
+    expect(childrenToArray(new Set([signal]))).toEqual([signal])
+    expect(childrenToArray("abc")).toEqual(["abc"])
+  })
+
   it("childProps omits ref (ref is a jsx-layer prop, not passed to the component)", () => {
     const Card = (props: { title: string }): Node => jsx("span", { children: props.title })
     const lazy = jsx(Card, { title: "t", ref: () => {} })

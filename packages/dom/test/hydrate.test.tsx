@@ -40,6 +40,16 @@ async function ssrThenHydrate(root: () => Renderable, container: Element): Promi
   return hydrate(root, container)
 }
 
+/** SSR 字符串渲染（只用于异步 / innerHTML 水合测试）。 */
+async function renderSSR(root: () => Renderable): Promise<string> {
+  setSSRRuntime(ssrRuntime)
+  try {
+    return await renderToFragment(root)
+  } finally {
+    setSSRRuntime(null)
+  }
+}
+
 describe("hydrate", () => {
   it("adopts SSR html and attaches event listeners", async () => {
     const container = document.createElement("div")
@@ -2266,5 +2276,153 @@ describe("hydrate — D2/D3 root args and control-flow alignment", () => {
     count.set(1)
     await flush()
     expect(runs).toBe(1)
+  })
+})
+
+describe("hydrate — 嵌套异步与 innerHTML 契约", () => {
+  it("hydrates nested Suspend and swaps in client pending async content on settle", async () => {
+    const container = document.createElement("div")
+    const ServerAsync = async (): Promise<Node> => jsx("span", { children: "server" }) as Node
+    container.innerHTML = await renderSSR(() =>
+      jsx("div", {
+        children: Suspend({
+          fallback: "loading",
+          children: jsx("div", { children: jsx(ServerAsync, {}) }),
+        }),
+      }),
+    )
+    expect(container.textContent).toBe("server")
+    const { promise, resolve } = Promise.withResolvers<Node>()
+    const ClientAsync = async (): Promise<Node> => promise
+    const app = () =>
+      jsx("div", {
+        children: Suspend({
+          fallback: "loading",
+          children: jsx("div", { children: jsx(ClientAsync, {}) }),
+        }),
+      })
+    const dispose = hydrate(app, container)
+    expect(container.textContent).toBe("server")
+    resolve(jsx("b", { children: "client" }) as Node)
+    await promise
+    await flush()
+    await flush()
+    await flush()
+    expect(container.textContent).toBe("client")
+    expect(container.querySelector("div b")?.textContent).toBe("client")
+    dispose()
+  })
+
+  it("hydrated ErrorBoundary catches an async Suspend rejection and retries via reset", async () => {
+    const container = document.createElement("div")
+    const ServerAsync = async (): Promise<Node> => jsx("span", { children: "server" }) as Node
+    container.innerHTML = await renderSSR(() =>
+      ErrorBoundary({
+        fallback: "boundary-fb",
+        children: () =>
+          jsx("div", {
+            children: Suspend({
+              fallback: "loading",
+              children: jsx("div", { children: jsx(ServerAsync, {}) }),
+            }),
+          }),
+      }),
+    )
+    expect(container.textContent).toBe("server")
+    let fail = true
+    let attempts = 0
+    let onErrorCount = 0
+    const errorSignal = new Signal.State<unknown>(null)
+    const reset = new Signal.State<unknown>(0)
+    const Async = async (): Promise<Node> => {
+      attempts++
+      if (fail) throw new Error("boom")
+      return jsx("i", { children: "ok" }) as Node
+    }
+    const app = () =>
+      ErrorBoundary({
+        fallback: "client-fb",
+        errorSignal,
+        resetSignal: reset,
+        onError: () => {
+          onErrorCount++
+        },
+        children: () =>
+          jsx("div", {
+            children: Suspend({
+              fallback: "loading",
+              children: jsx("div", { children: jsx(Async, {}) }),
+            }),
+          }),
+      })
+    const dispose = hydrate(app, container)
+    expect(container.textContent).toBe("server")
+    await flush()
+    await flush()
+    await flush()
+    await flush()
+    expect(container.textContent).toBe("client-fb")
+    expect(onErrorCount).toBe(1)
+    expect((errorSignal.get() as Error).message).toBe("boom")
+    expect(attempts).toBe(1)
+    fail = false
+    reset.set(1)
+    await flush()
+    await flush()
+    await flush()
+    await flush()
+    await flush()
+    expect(container.textContent).toBe("ok")
+    expect(errorSignal.get()).toBeNull()
+    expect(attempts).toBe(2)
+    dispose()
+  })
+
+  it("hydrates innerHTML-controlled elements without mismatch and ignores children", async () => {
+    const container = document.createElement("div")
+    const html = await renderSSR(() => jsx("div", { innerHTML: "<b>raw</b>", children: "ignored" }))
+    expect(html).toBe("<div><b>raw</b></div>")
+    container.innerHTML = html
+    const content = createSignal("<b>raw</b>")
+    const mismatches: unknown[] = []
+    const dispose = hydrate(
+      () => jsx("div", { innerHTML: content, children: "ignored" }),
+      container,
+      { strict: true, onMismatch: m => mismatches.push(m) },
+    )
+    expect(container.innerHTML).toBe("<div><b>raw</b></div>")
+    expect(mismatches).toEqual([])
+    content.set("<i>two</i>")
+    await flush()
+    expect(container.innerHTML).toBe("<div><i>two</i></div>")
+    dispose()
+  })
+
+  it("treats declared null innerHTML as owning the content slot", async () => {
+    const container = document.createElement("div")
+    container.innerHTML = await renderSSR(() =>
+      jsx("section", {
+        children: [
+          jsx("p", { innerHTML: null, children: "ignored" }),
+          jsx("span", { children: "after" }),
+        ],
+      }),
+    )
+    expect(container.innerHTML).toBe("<section><p></p><span>after</span></section>")
+    const mismatches: unknown[] = []
+    const dispose = hydrate(
+      () =>
+        jsx("section", {
+          children: [
+            jsx("p", { innerHTML: null, children: jsx("b", { children: "ignored" }) }),
+            jsx("span", { children: "after" }),
+          ],
+        }),
+      container,
+      { strict: true, onMismatch: m => mismatches.push(m) },
+    )
+    expect(container.textContent).toBe("after")
+    expect(mismatches).toEqual([])
+    dispose()
   })
 })

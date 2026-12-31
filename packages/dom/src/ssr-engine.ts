@@ -32,12 +32,12 @@ import { isPromiseLike, isTruthy, unwrap } from "./shared"
 import { isLazy, realizeLazy } from "./lazy-node"
 import {
   assertReactiveSource,
-  assertRenderableValue,
   assertUniqueForKeys,
   createStaticReactiveAccessor,
   isReactiveNode,
 } from "./reactive"
 import type { ReactiveAccessor } from "./reactive"
+import { assertRenderableChild, isIterableChild } from "./children"
 
 /**
  * 控制流 children/fallback 的渲染 thunk：只有普通函数才是 thunk；带品牌标记的
@@ -161,9 +161,6 @@ export function streamValue(value: unknown): StreamChunk {
       chunks: [sync(SIGNAL_MARKER_HTML), streamValue((value as WatchableSignal<unknown>).get())],
     }
   }
-  // 普通函数不是可渲染值：控制流 thunk 只存在于 Show/For/ErrorBoundary/
-  // NoSSR/Suspend 的插槽里。这里 fail-fast，避免把函数源码 String() 进 HTML。
-  assertRenderableValue(value, "SSR children")
   if (isPromiseLike(value)) {
     return { kind: "async", promise: Promise.resolve(value).then(resolved => chunkify(resolved)) }
   }
@@ -173,6 +170,17 @@ export function streamValue(value: unknown): StreamChunk {
     for (const item of value) chunks.push(streamValue(item))
     return { kind: "sequence", chunks }
   }
+  // Iterable children (Set / generator / custom iterable, strings excluded)
+  // expand in order, mirroring the client's appendChild/toNodes.
+  if (isIterableChild(value)) {
+    const chunks: StreamChunk[] = []
+    for (const item of value) chunks.push(streamValue(item))
+    return { kind: "sequence", chunks }
+  }
+  // 普通函数不是可渲染值：控制流 thunk 只存在于 Show/For/ErrorBoundary/
+  // NoSSR/Suspend 的插槽里；普通对象也不能渲染成 "[object Object]"。
+  // 这里 fail-fast，避免把函数源码/无意义文本 String() 进 HTML。
+  assertRenderableChild(value, "SSR children")
   return sync(escapeText(String(value)))
 }
 
@@ -180,6 +188,11 @@ export function streamValue(value: unknown): StreamChunk {
 function chunkify(value: unknown): StreamChunk[] {
   if (value == null || value === false || value === true) return []
   if (Array.isArray(value)) {
+    const chunks: StreamChunk[] = []
+    for (const item of value) chunks.push(streamValue(item))
+    return chunks
+  }
+  if (isIterableChild(value)) {
     const chunks: StreamChunk[] = []
     for (const item of value) chunks.push(streamValue(item))
     return chunks
@@ -200,6 +213,83 @@ export interface ControlFlowHooks {
    * 迟到内容在流末尾原位替换）；字符串模式不设该标记，保持整树 await。
    */
   streamSuspense?: boolean
+}
+
+// 字符串模式异步 ErrorBoundary 的捕获上下文栈。controlErrorBoundary 在求值
+// children 期间压栈；controlSuspend 在字符串模式下看到最近边界时把 reject
+// 继续向上抛（而不是自己 reportError + 渲染 Suspend fallback），由边界统一
+// 渲染 boundary fallback / 调 onError。流式模式不入栈（无法安全回滚已刷出内容）。
+const asyncBoundaryStack: Array<{ stringMode: boolean }> = []
+
+function hasStringAsyncBoundary(): boolean {
+  for (let i = asyncBoundaryStack.length - 1; i >= 0; i--) {
+    if (asyncBoundaryStack[i]?.stringMode) return true
+  }
+  return false
+}
+
+function hasAsyncChunk(chunk: StreamChunk): boolean {
+  switch (chunk.kind) {
+    case "async":
+    case "suspense":
+      return true
+    case "sequence":
+      return chunk.chunks.some(hasAsyncChunk)
+    default:
+      return false
+  }
+}
+
+/**
+ * 流式模式：块树里是否存在需要外层 Suspense 等待的 async 叶。嵌套
+ * Suspense 自带自己的 fallback/迟到协议，外层不需要再包一层 fallback，
+ * 因此这里不把 SuspenseChunk 当成阻塞项。
+ */
+function hasBlockingAsyncChunk(chunk: StreamChunk): boolean {
+  switch (chunk.kind) {
+    case "async":
+      return true
+    case "suspense":
+      return false
+    case "sequence":
+      return chunk.chunks.some(hasBlockingAsyncChunk)
+    default:
+      return false
+  }
+}
+
+/**
+ * 展开块树中的全部异步 promise，返回等价的（已 resolve 的）块树；仅用于
+ * 字符串模式的 ErrorBoundary 捕获包装（保留 scope 属性等结构化通道）。
+ * 任一 promise reject 时整体拒绝，由 ErrorBoundary 的 catch 渲染 fallback。
+ */
+async function resolveChunkTree(
+  chunk: StreamChunk,
+  hooks?: ControlFlowHooks,
+): Promise<StreamChunk> {
+  switch (chunk.kind) {
+    case "async": {
+      const restored = await chunk.promise
+      const restore = hooks?.reenterRuntime?.()
+      try {
+        const chunks = await Promise.all(restored.map(child => resolveChunkTree(child, hooks)))
+        return { kind: "sequence", chunks }
+      } finally {
+        restore?.()
+      }
+    }
+    case "suspense": {
+      const restored = await chunk.content
+      const chunks = await Promise.all(restored.map(child => resolveChunkTree(child, hooks)))
+      return { kind: "sequence", chunks }
+    }
+    case "sequence": {
+      const chunks = await Promise.all(chunk.chunks.map(child => resolveChunkTree(child, hooks)))
+      return { kind: "sequence", chunks }
+    }
+    default:
+      return chunk
+  }
 }
 
 export function controlShow(props: {
@@ -243,29 +333,68 @@ export function controlFor(props: {
   return { kind: "sequence", chunks }
 }
 
-export function controlErrorBoundary(props: {
-  fallback?: unknown | ((error: unknown) => unknown)
-  onError?: (error: unknown) => void
-  children: () => unknown
-}): StreamChunk {
-  try {
-    return {
-      kind: "sequence",
-      chunks: [sync(markerHtml(ERROR_BOUNDARY_MARKER)), streamValue(props.children())],
-    }
-  } catch (e) {
+export function controlErrorBoundary(
+  props: {
+    fallback?: unknown | ((error: unknown) => unknown)
+    onError?: (error: unknown) => void
+    /** 可选：异步/同步错误发生时写入（SSR 侧与客户端 ErrorBoundary 的 errorSignal 对齐） */
+    errorSignal?: { set(value: unknown): void }
+    children: () => unknown
+  },
+  hooks?: ControlFlowHooks,
+): StreamChunk {
+  const streamMode = hooks?.streamSuspense === true
+  const marker = sync(markerHtml(ERROR_BOUNDARY_MARKER))
+  const fail = (e: unknown): StreamChunk[] => {
     try {
       props.onError?.(e)
     } catch {
       // onError 是用户代码，不能破坏错误边界
     }
+    try {
+      props.errorSignal?.set(e)
+    } catch {
+      // 信号写入失败不能破坏 fallback 渲染
+    }
     const fb = isRenderThunk(props.fallback)
       ? (props.fallback as (error: unknown) => unknown)(e)
       : props.fallback
+    return [streamValue(fb)]
+  }
+  asyncBoundaryStack.push({ stringMode: !streamMode })
+  let content: StreamChunk | undefined
+  let syncError: unknown
+  let hasSyncError = false
+  try {
+    content = streamValue(props.children())
+  } catch (e) {
+    syncError = e
+    hasSyncError = true
+  } finally {
+    asyncBoundaryStack.pop()
+  }
+  if (hasSyncError || content === undefined) {
     return {
       kind: "sequence",
-      chunks: [sync(markerHtml(ERROR_BOUNDARY_MARKER)), streamValue(fb)],
+      chunks: [marker, ...fail(syncError)],
     }
+  }
+  if (!streamMode && hasAsyncChunk(content)) {
+    // 字符串模式：把整个子树收进一个 async chunk，任一异步 promise reject
+    // 都在边界位置换成 boundary fallback（marker 仍只有一份）；流式模式不
+    // 走此分支（无法撤回已 flush 内容），保留现有流式行为。
+    const promise = resolveChunkTree(content, hooks).then(
+      resolved => [resolved],
+      rejected => fail(rejected),
+    )
+    return {
+      kind: "sequence",
+      chunks: [marker, { kind: "async", promise }],
+    }
+  }
+  return {
+    kind: "sequence",
+    chunks: [marker, content],
   }
 }
 
@@ -324,8 +453,14 @@ export function controlSuspend(
         restore?.()
       }
     })
+  // 在 controlSuspend 求值时（尚处于 ErrorBoundary 的 children 求值栈内）
+  // 捕获是否由最近的字符串 ErrorBoundary 接管；reject 回调发生在栈弹出之后。
+  const propagateToBoundary = !hooks?.streamSuspense && hasStringAsyncBoundary()
   const resolveWithFallback = (value: unknown): Promise<StreamChunk[]> =>
     resolveAsync(value).catch(rejected => {
+      // 字符串模式且位于 ErrorBoundary 内：把 rejection 交给边界统一处理
+      //（onError / errorSignal / boundary fallback），不在 Suspend 自己吞掉。
+      if (propagateToBoundary) throw rejected
       reportError(rejected)
       return resolveAsync(getFallback())
     })
@@ -335,6 +470,27 @@ export function controlSuspend(
       ? { promise: resolveWithFallback(Promise.all(children)) }
       : null
 
+  // 流式模式：children 已由块树表示（元素/数组内嵌 async chunk），顶层不是
+  // promise 时也要识别块树里的异步叶，才能像字符串模式一样把 Suspend 当作
+  // 挂起（先输出 fallback + 迟到内容原位替换）；reject 同样回退 fallback。
+  const nestedStreamPending =
+    hooks?.streamSuspense === true &&
+    pending === null &&
+    hasBlockingAsyncChunk(streamValue(children))
+
+  if (nestedStreamPending) {
+    // 流式协议：fallback 立即输出（低 TTFB、可见骨架），迟到内容在流末尾
+    // 由内联脚本替换 fallback 区段。嵌套 async 的 reject 同样上报并回退 fallback。
+    const contentChunk = streamValue(children)
+    const content = resolveChunkTree(contentChunk, hooks).then(
+      resolved => [resolved],
+      rejected => {
+        reportError(rejected)
+        return resolveChunkTree(streamValue(getFallback()), hooks).then(resolved => [resolved])
+      },
+    )
+    return { kind: "suspense", fallback: streamValue(getFallback()), content }
+  }
   if (pending) {
     if (hooks?.streamSuspense) {
       // 流式协议：fallback 立即输出（低 TTFB、可见骨架），迟到内容在流末尾

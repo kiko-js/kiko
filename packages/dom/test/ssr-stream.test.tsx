@@ -834,3 +834,108 @@ describe("renderToStream — D3 control-flow thunks and accessors", () => {
     expect(html).toBe(`<!--show--><i>off:false</i>`)
   })
 })
+
+describe("renderToStream — 嵌套 async 与流式 ErrorBoundary 限制", () => {
+  it("flushes fallback for an async component nested in an element under Suspend", async () => {
+    const gate = deferred<Node>()
+    const Async = async (): Promise<Node> => gate.promise
+    const stream = renderToStream(() =>
+      jsx("div", {
+        children: [
+          jsx("h1", { children: "Sync Header" }),
+          jsx(Suspend, {
+            fallback: jsx("p", { children: "nested-fb" }),
+            children: jsx("div", { children: jsx(Async, {}) }),
+          }),
+        ],
+      }),
+    )
+    const reader = stream.getReader()
+    let skeleton = ""
+    while (!skeleton.includes("<!--/suspend--></div>")) {
+      const chunk = await readBuffered(reader, "nested async fallback skeleton")
+      if (chunk.done) break
+      skeleton += chunk.value
+    }
+    expect(skeleton).toContain("<div><h1>Sync Header</h1><!--suspend--><!--suspend-fallback:")
+    expect(skeleton).toContain("<p>nested-fb</p><!--/suspend-fallback--><!--/suspend--></div>")
+    expect(skeleton).not.toContain("<span>nested</span>")
+    gate.resolve(jsx("span", { children: "nested" }))
+    let rest = ""
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      rest += value
+    }
+    expect(rest).toContain("<template data-kiko-suspend=")
+    expect(rest).toContain("<div><span>nested</span></div></template>")
+  })
+
+  it("renders fallback when a nested async component rejects", async () => {
+    const reported: unknown[] = []
+    const original = globalThis.reportError
+    // @ts-ignore
+    globalThis.reportError = (e: unknown) => reported.push(e)
+    try {
+      const gate = deferred<Node>()
+      const Async = async (): Promise<Node> => gate.promise
+      const pending = streamToString(
+        renderToStream(() =>
+          jsx(Suspend, {
+            fallback: "nested-fb",
+            children: jsx("div", { children: jsx(Async, {}) }),
+          }),
+        ),
+      )
+      gate.reject(new Error("nested boom"))
+      const html = await pending
+      expect(html).toContain("nested-fb<!--/suspend-fallback-->")
+      expect(html).toContain("<template data-kiko-suspend=")
+      expect(html).toContain("nested-fb</template>")
+      expect(reported.length).toBe(1)
+      expect((reported[0] as Error).message).toBe("nested boom")
+    } finally {
+      // @ts-ignore
+      globalThis.reportError = original
+    }
+  })
+
+  it("keeps the Suspend fallback for an async error inside ErrorBoundary (streaming limitation)", async () => {
+    // 流式内容已 flush 后无法回滚到 boundary fallback；保留 Suspend fallback 并
+    // 上报错误（字符串模式会走 ErrorBoundary fallback，见 ssr.test.tsx）。
+    const reported: unknown[] = []
+    const original = globalThis.reportError
+    // @ts-ignore
+    globalThis.reportError = (e: unknown) => reported.push(e)
+    try {
+      let boundaryErrors = 0
+      const gate = deferred<Node>()
+      const Async = async (): Promise<Node> => gate.promise
+      const pending = streamToString(
+        renderToStream(() =>
+          jsx(ErrorBoundary, {
+            fallback: "boundary-fb",
+            onError: () => {
+              boundaryErrors++
+            },
+            children: () =>
+              jsx(Suspend, {
+                fallback: "nested-fb",
+                children: jsx("div", { children: jsx(Async, {}) }),
+              }),
+          }),
+        ),
+      )
+      gate.reject(new Error("stream boom"))
+      const html = await pending
+      expect(html).toContain("nested-fb<!--/suspend-fallback-->")
+      expect(html).not.toContain("boundary-fb")
+      expect(boundaryErrors).toBe(0)
+      expect(reported.length).toBe(1)
+      expect((reported[0] as Error).message).toBe("stream boom")
+    } finally {
+      // @ts-ignore
+      globalThis.reportError = original
+    }
+  })
+})

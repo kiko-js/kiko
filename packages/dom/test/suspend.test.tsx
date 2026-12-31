@@ -5,6 +5,7 @@ import { Suspend } from "../src/flow"
 import { createSignal } from "../src/signal"
 import { render } from "../src/render"
 import { lazy } from "../src/lazy"
+import { captureOwner } from "../src/owner"
 import { effect } from "@kikojs/signal"
 
 beforeAll(async () => {
@@ -398,7 +399,50 @@ describe("Suspend — stale results and ownership", () => {
   // an async component that creates effects AFTER `await` resumes outside any
   // owner scope, so those effects are not disposed with the host. Synchronous
   // lazy-resolved effects are covered by the test above.
-  it.todo("cleans up effects created after an await inside an async component", () => {})
+  it("cleans up effects created after an await when the continuation re-enters the captured owner", async () => {
+    // 浏览器没有 async context：await 之后的续体不会自动带回 owner。显式用
+    // captureOwner() 捕获当前 owner，并在 await 后用返回的执行器创建 effect，
+    // effect 才能随宿主/挂起分支回收（限制与方案见 packages/dom/README.md）。
+    const count = createSignal(0)
+    let runs = 0
+    const { promise, resolve } = Promise.withResolvers<Node>()
+    const Async = async (): Promise<Node> => {
+      const inOwner = captureOwner()
+      const result = await promise
+      inOwner(() => {
+        effect(() => {
+          count.get()
+          runs++
+        })
+      })
+      return result
+    }
+    const container = document.createElement("div")
+    const dispose = render(
+      jsx("div", {
+        children: Suspend({
+          fallback: jsx("span", { children: "loading" }),
+          // children thunk 在代际 owner 内构建 <div><Async/></div>，使 Async 体
+          // 运行时的 owner 归当前 Suspend 代际。
+          children: () => jsx("div", { children: jsx(Async, {}) }),
+        }),
+      }) as Node,
+      container,
+    )
+    resolve(jsx("span", { children: "done" }) as Node)
+    await promise
+    await flush()
+    await flush()
+    expect(container.textContent).toBe("done")
+    expect(runs).toBe(1)
+    count.set(1)
+    await flush()
+    expect(runs).toBe(2)
+    dispose()
+    count.set(2)
+    await flush()
+    expect(runs).toBe(2)
+  })
 
   it("a resolved promise's effect is disposed when the branch is superseded", async () => {
     const { promise: first, resolve: resolveFirst } = Promise.withResolvers<Node>()
@@ -595,5 +639,209 @@ describe("Suspend — D3 render thunks", () => {
     await flush()
     expect(el.textContent).toBe("second")
     expect(calls).toBe(0)
+  })
+})
+
+describe("Suspend — nested async components", () => {
+  it("resolves an async component nested inside an element in place", async () => {
+    const { promise, resolve } = Promise.withResolvers<Node>()
+    const Async = async (): Promise<Node> => promise
+    const el = jsx("div", {
+      children: Suspend({
+        fallback: jsx("span", { children: "loading" }),
+        children: jsx("section", { children: jsx(Async, {}) }),
+      }),
+    }) as HTMLElement
+    expect(el.textContent).toBe("loading")
+    resolve(jsx("b", { children: "nested" }) as Node)
+    await promise
+    await flush()
+    await flush()
+    expect(el.textContent).toBe("nested")
+    expect(el.querySelector("section")?.textContent).toBe("nested")
+    // 占位锚点已被真实节点原位替换，DOM 里不残留多余注释。
+    expect(el.innerHTML).toBe("<!--suspend--><section><b>nested</b></section>")
+  })
+
+  it("waits for every nested async component (elements, arrays) before swapping", async () => {
+    const a = Promise.withResolvers<Node>()
+    const b = Promise.withResolvers<Node>()
+    const A = async (): Promise<Node> => a.promise
+    const B = async (): Promise<Node> => b.promise
+    const el = jsx("div", {
+      children: Suspend({
+        fallback: "loading",
+        children: jsx("div", {
+          children: [jsx("span", { children: "x" }), jsx(A, {}), [jsx(B, {})]],
+        }),
+      }),
+    }) as HTMLElement
+    expect(el.textContent).toBe("loading")
+    a.resolve(jsx("b", { children: "A" }) as Node)
+    await a.promise
+    await flush()
+    await flush()
+    expect(el.textContent).toBe("loading")
+    b.resolve(jsx("i", { children: "B" }) as Node)
+    await b.promise
+    await flush()
+    await flush()
+    expect(el.textContent).toBe("xAB")
+  })
+
+  it("reports a nested async rejection and keeps fallback without an ErrorBoundary", async () => {
+    const reported: unknown[] = []
+    const original = globalThis.reportError
+    // @ts-ignore
+    globalThis.reportError = (e: unknown) => reported.push(e)
+    try {
+      const { promise, reject } = Promise.withResolvers<Node>()
+      const Async = async (): Promise<Node> => promise
+      const el = jsx("div", {
+        children: Suspend({
+          fallback: "loading",
+          children: jsx("div", { children: jsx(Async, {}) }),
+        }),
+      }) as HTMLElement
+      expect(el.textContent).toBe("loading")
+      reject(new Error("nested boom"))
+      await promise.catch(() => {})
+      await flush()
+      await flush()
+      expect(el.textContent).toBe("loading")
+      expect(reported.length).toBe(1)
+      expect((reported[0] as Error).message).toBe("nested boom")
+    } finally {
+      // @ts-ignore
+      globalThis.reportError = original
+    }
+  })
+
+  it("supersedes nested async generations and disposes the previous generation's effects", async () => {
+    const count = createSignal(0)
+    let runs = 0
+    const first = Promise.withResolvers<Node>()
+    const second = Promise.withResolvers<Node>()
+    const Async1 = async (): Promise<Node> => {
+      effect(() => {
+        count.get()
+        runs++
+      })
+      return first.promise
+    }
+    const Async2 = async (): Promise<Node> => {
+      effect(() => {
+        count.get()
+        runs++
+      })
+      return second.promise
+    }
+    const state = createSignal<unknown>(jsx("div", { children: jsx(Async1, {}) }))
+    const el = jsx("div", {
+      children: Suspend({ fallback: "loading", children: state }),
+    }) as HTMLElement
+    expect(el.textContent).toBe("loading")
+    expect(runs).toBe(1)
+    state.set(jsx("div", { children: jsx(Async2, {}) }))
+    await flush()
+    await flush()
+    await flush()
+    expect(runs).toBe(2)
+    // 旧代际 owner 已释放：只有新代际的 effect 响应 count。
+    count.set(1)
+    await flush()
+    expect(runs).toBe(3)
+    first.resolve(jsx("span", { children: "stale" }) as Node)
+    await first.promise
+    await flush()
+    await flush()
+    expect(el.textContent).toBe("loading")
+    second.resolve(jsx("span", { children: "fresh" }) as Node)
+    await second.promise
+    await flush()
+    await flush()
+    expect(el.textContent).toBe("fresh")
+    expect(runs).toBe(3)
+  })
+
+  it("disposes a nested async component's effects when the host is disposed", async () => {
+    const count = createSignal(0)
+    let runs = 0
+    const { promise, resolve } = Promise.withResolvers<Node>()
+    const Async = async (): Promise<Node> => {
+      effect(() => {
+        count.get()
+        runs++
+      })
+      return promise
+    }
+    const container = document.createElement("div")
+    const dispose = render(
+      jsx("div", {
+        children: Suspend({
+          fallback: "loading",
+          children: jsx("div", { children: jsx(Async, {}) }),
+        }),
+      }) as Node,
+      container,
+    )
+    expect(container.textContent).toBe("loading")
+    expect(runs).toBe(1)
+    resolve(jsx("span", { children: "done" }) as Node)
+    await promise
+    await flush()
+    await flush()
+    expect(container.textContent).toBe("done")
+    dispose()
+    count.set(1)
+    await flush()
+    expect(runs).toBe(1)
+  })
+
+  it("reuses an already-resolved async component without rerunning it", async () => {
+    let runs = 0
+    const { promise, resolve } = Promise.withResolvers<Node>()
+    const Async = async (): Promise<Node> => {
+      runs++
+      return promise
+    }
+    const tree = jsx("div", { children: jsx(Async, {}) })
+    const firstSuspend = jsx("div", {
+      children: Suspend({ fallback: "loading", children: tree }),
+    }) as HTMLElement
+    expect(firstSuspend.textContent).toBe("loading")
+    resolve(jsx("span", { children: "cached" }) as Node)
+    await promise
+    await flush()
+    await flush()
+    expect(firstSuspend.textContent).toBe("cached")
+    expect(runs).toBe(1)
+    // 复用已解析的同一棵树：同步换入，不重新执行组件，也不显示 fallback。
+    const secondSuspend = jsx("div", {
+      children: Suspend({ fallback: "loading", children: tree }),
+    }) as HTMLElement
+    expect(secondSuspend.textContent).toBe("cached")
+    expect(runs).toBe(1)
+  })
+
+  it("still rejects a nested async component consumed outside Suspend", () => {
+    const Async = async (): Promise<Node> => jsx("span", { children: "x" }) as Node
+    const tree = jsx("div", { children: jsx(Async, {}) })
+    expect(() => toNodes(tree)).toThrow(/outside <Suspend>/)
+  })
+
+  it("resolves a lazy() module nested inside an element under Suspend", async () => {
+    const Card = (): Node => jsx("span", { children: "lazy-nested" }) as Node
+    const LazyCard = lazy(async () => Card)
+    const el = jsx("div", {
+      children: Suspend({
+        fallback: "loading",
+        children: jsx("div", { children: jsx(LazyCard, {}) }),
+      }),
+    }) as HTMLElement
+    expect(el.textContent).toBe("loading")
+    for (let i = 0; i < 6; i++) await flush()
+    expect(el.textContent).toBe("lazy-nested")
+    expect(el.innerHTML).toBe("<!--suspend--><div><span>lazy-nested</span></div>")
   })
 })

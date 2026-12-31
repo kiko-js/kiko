@@ -63,8 +63,8 @@ render(<Card ref={node => console.log(node)} />, container)
 
 - `Show`：条件渲染。`when` 必须是值或信号 / 响应式节点（传 getter 函数抛 `TypeError`）；静态 children / fallback 换出期间保留绑定、换回复用，函数 children / fallback 是渲染 thunk，每次通知重跑并在换出时释放（函数 fallback 收到当前假值）。
 - `For`：列表渲染。无 `getKey` 时按条目身份（SameValueZero）复用节点，`index` 是响应式访问器、重排时就地更新；重复条目回退整表重建。显式 `getKey` 时按 key 复用，`item` 与 `index` 都是响应式访问器（可调用 / `.get()` / 直接 `{item}` 绑定），重复 key 在客户端、水合与 SSR 均抛 `TypeError`。
-- `ErrorBoundary`：渲染错误隔离。`children` 传函数是渲染 thunk，会被放进 `Signal.Computed`：thunk 内读取的 signal 是依赖，变化时 thunk 重跑并重建子树（因此直接传组件函数 `children: Comp` 且组件体读取 signal 时，组件函数也会重跑）。要保持「组件只执行一次」，用 JSX 占位写法 `<ErrorBoundary><Comp /></ErrorBoundary>`——组件体在 computed 之外物化并缓存，signal 只驱动其内部绑定；重试时也默认只重新挂载缓存节点。需要「重试即重新创建」时才把 `children` 写成函数。
-- `Suspend` / `lazy`：异步组件与代码分割；`children` / `fallback` 都支持渲染 thunk，信号值变化时重新挂起并丢弃迟到的旧结果。
+- `ErrorBoundary`：渲染与异步错误隔离。`children` 传函数是渲染 thunk，会被放进 `Signal.Computed`：thunk 内读取的 signal 是依赖，变化时 thunk 重跑并重建子树（因此直接传组件函数 `children: Comp` 且组件体读取 signal 时，组件函数也会重跑）。要保持「组件只执行一次」，用 JSX 占位写法 `<ErrorBoundary><Comp /></ErrorBoundary>`——组件体在 computed 之外物化并缓存，signal 只驱动其内部绑定；重试时也默认只重新挂载缓存节点。需要「重试即重新创建」时才把 `children` 写成函数。**异步 reject**（`Suspend` 内 promise/async 组件 reject 或解析内容求值抛错）会沿 owner 链进入最近的 `ErrorBoundary`：调用 `onError`、写入 `errorSignal`、显示 `fallback`，写 `resetSignal` 可重试并清空错误；无边界时才走 `reportError` 并保留 `Suspend` fallback。需要 `resetSignal` 重试异步 children 时，请把 `ErrorBoundary` 的 `children` 写成函数（渲染 thunk，每次 reset 重新创建 Suspend 代际）；裸 JSX 子组件按「组件只执行一次」复用缓存节点，不会重跑 `Suspend` 组件体。
+- `Suspend` / `lazy`：异步组件与代码分割；`children` / `fallback` 都支持渲染 thunk，信号值变化时重新挂起并丢弃迟到的旧结果。**嵌套异步**：元素/数组内嵌套的 async 组件 promise 也在同一收集窗口内等待（fallback 保持到全部 settle，再原位替换锚点）；已解析 promise 结果会缓存（复用同一棵已解析树/同一组件不重跑、同步换入），已拒绝的 `lazy` 缓存会清除以允许重试。没有 `Suspend` 包裹的异步值在消费点仍抛 `Promise rendered outside <Suspend>`。
 - `Style`：作用域 CSS
 - `hydrate`：服务端 HTML 水合（配合 `@kikojs/dom/server` 的 `renderToFragment`）
 - `createPortal`：渲染到其他容器
@@ -76,9 +76,26 @@ render(<Card ref={node => console.log(node)} />, container)
 - **`Show` 的 children**：函数 children / fallback 是渲染 thunk，在每次 `when` 通知时重跑（函数 fallback 收到当前假值）；静态 children / fallback 是同一批节点，切换分支时保留内部绑定与副作用，换回时复用，真值不变时不重插 DOM。
 - **函数不是普通值**：普通元素 / Fragment / `<style>` 的 children 槽位传普通函数会抛 `TypeError`；只有控制流组件接受渲染 thunk，事件处理器 / `ref` / `getKey` 等 prop 仍接受函数。
 - **props 与 `key`**：`style` 支持 camelCase 与 `--custom-properties` 并在更新时移除旧键；`dataset` 映射 `data-*` 并移除消失的键；`checked` / `selected` 走 IDL 属性并同步属性；`key` 已从 JSX 类型移除（kiko 不做 reconciliation，运行时忽略），列表复用请用 `For` 的 `getKey`。
+- **class / className**：接受字符串、数字、嵌套数组、以 truthy 值为准的对象（`{ active: true, off: false }`）以及 `null` / `undefined` / `false`；运行时归一化为单个空格分隔字符串（折叠空白），空结果省略/移除 `class` 属性。客户端与 SSR（含 SVG、流式 SSR、signal 绑定）输出同一字符串。
+- **children 与可迭代对象**：数组之外的 `Set`、Generator、其他可迭代对象（字符串除外）与数组一样递归展开为子节点/值，客户端与 SSR 行为一致；`null` / `undefined` / 布尔值跳过；普通对象 child 不再渲染成 `[object Object]`，而是抛 `TypeError`（提示不能渲染普通对象）；带自定义 `toString()` 的对象保持按文本渲染。控制流 thunk 仅由 `Show` / `For` / `ErrorBoundary` / `NoSSR` / `Suspend` 接受。
+- **innerHTML 契约**：`innerHTML` 是原始 HTML 内容槽，**不是属性**——SSR 不输出 `inner-h-t-m-l` 属性，而是把值原样输出为元素内容；客户端通过 IDL `innerHTML` 赋值。只要声明了该 prop（即使值为 `null` / `undefined` / `false`，此时内容为空），该元素就由 `innerHTML` 接管内容槽并**忽略 `children`**；客户端、字符串 SSR（`renderToFragment`）与流式 SSR（`renderToStream`）输出一致。signal 形式的 `innerHTML` 客户端会响应式重写，SSR 取当前快照且不加信号 marker。raw-text 元素（`script` 等）上的 `innerHTML` 仍按 raw text 处理并防御结束标签注入（`</script` 转义）。**信任边界 / XSS**：`innerHTML` 内容不做转义，等价于直接写 `el.innerHTML`；绝不要把未净化的用户输入传给它（普通 children 文本仍会 HTML 转义）。水合时元素声明了 `innerHTML` 应以该 prop 接管内容槽（不按 `children` 对齐，也不把其原始子节点报为多余节点）。
+- **自定义事件**：`on*` 事件名对内置事件归一化为小写（`onClick` → `click`、`onDblClick` → `dblclick`），其余保留大小写（`onMyEvent` → 监听 `"MyEvent"`，可用 `CustomEvent("MyEvent")` 触发）；`onMyEventCapture` 同样保留大小写并走捕获阶段。事件委托只用于已知内置冒泡事件；自定义事件始终是直连监听（裸 `jsx` 元素也生效）。
+- **JSX 类型扩展**：`form` / `input` / `textarea` / `select` / `option` / `button` / `img` 与常见全局属性（`inert` / `slot` / `part` / `accessKey` / `autoCapitalize` / `enterKeyHint` / `inputMode` / `translate` / `spellCheck` 等）已补全；没有宽泛的 `[key: string]: unknown` 索引签名（`key` 仍被拒绝），自定义标签/属性请用模块声明合并扩展 `HTMLAttributes` / `HTMLIntrinsicElements`。自定义 `onMyEvent` 由受约束的 `on*` 索引接受，已知事件签名保持严格；`Renderable` 包含可迭代对象。
 - **生命周期归属**：组件体内直接创建的 `effect` / `createResource` / `onCleanup` 归当前组件 owner，`render` / `hydrate` 卸载、For 条目移除、Show 函数分支换出或路由切换时自动释放；`onMount(fn)` 在渲染/插入栈之后的微任务运行，回调重新进入所属 owner；`ref` 在子节点追加后、文档连接前触发，对象 ref 卸载时清回 `null`。
 - **根与挂载**：`render(root, container)` / `hydrate(root, container, opts?)` 的 `root` 可传节点、片段、数组、信号、响应式节点或 thunk（`() => <App />`）；`render` 会清空容器，`hydrate` 不清空；SSR 渲染窗口内 `effect`、`createResource` 自动拉取与 `onMount` 不执行。
 - **`Suspend` 的 SSR 产物结构**：字符串模式（`renderToFragment` / `renderToPage`）等待整棵树后输出 `<!--suspend-->…<!--/suspend-->`，未决 promise 时中间是 fallback 内容。流式模式（`renderToStream` / `renderToStreamPage`）的 pending 边界先输出 fallback 区段 `<!--suspend--><!--suspend-fallback[:id]-->…fallback…<!--/suspend-fallback--><!--/suspend-->`（骨架立即可见、不阻塞后续同步内容），迟到内容在流末尾以 `<template data-kiko-suspend="id">…</template>` + 内联替换脚本追加，浏览器按 id 原位替换 fallback；reject 时同样落入 fallback。水合端采纳 fallback 区段内容（剥离区段标记，传输模板与替换脚本不计为多余节点），随后由客户端 `Suspend` 逻辑换入真实内容。
+- **异步错误的 SSR 对齐**：字符串模式（`renderToFragment` / `renderToPage`）下，`Suspend` 内或 `ErrorBoundary` 下直接异步子组件的 reject 会进入最近的 `ErrorBoundary`（`onError` / `errorSignal` / boundary fallback），无边界时 `Suspend` 上报错误并渲染自身 fallback；嵌套 `ErrorBoundary` 只由最近一层接管。流式模式已对**嵌套在元素内的 async chunk** 补齐 fallback-first + 迟到模板/reject fallback；但流式 `ErrorBoundary` 无法撤回已 flush 的内容，异步错误仍保留 `Suspend` fallback 并走 `reportError`（不会切换成 boundary fallback）——需要异步错误显示 boundary fallback 时请用字符串 SSR 或客户端水合。
+- **async 续体的 owner 归属（限制与 `captureOwner`）**：浏览器没有 async context，async 组件在 `await` 之后创建的 `effect` / `createResource` / `onCleanup` 不会自动归回任何 owner（自动追溯不可实现）。需要随挂起分支/宿主释放时，在 `await` 前用 `captureOwner()` 捕获当前 owner（公开导出），然后在续体里执行 `inOwner(() => effect(...))`：
+  ```ts
+  const AsyncCard = async () => {
+    const inOwner = captureOwner()
+    const data = await load()
+    inOwner(() => effect(() => render(data)))
+    return jsx("div", null)
+  }
+  ```
+  未使用显式机制时，`await` 之后的副作用需由调用方自行清理；`await` 之前创建（以及 `Suspend` 解析结果物化时创建）的 effect 已正常归属当前代际 owner。
+- **水合嵌套异步**：`hydrateSuspend` 在同步水合栈内探测元素/数组 children 的 async promise（预热 Lazy 缓存、不消费游标）；有 pending 时保留 SSR 采纳内容，全部 settle 后以缓存值水合/换入。hydrated `ErrorBoundary` 同样接管异步 reject 并支持 `resetSignal` 重试；`hydrateElement` 遇到声明了 `innerHTML` 的元素会跳过 children 采纳与多余节点判定（`innerHTML` 产生的子节点不计失配），signal 形式 `innerHTML` 水合后照常响应更新。
 - **`hydrate()` 的前提**：两端组件树一致、`createSignal` 创建顺序一致（数量失配会 `console.error` 报出两端计数）。服务端嵌入了信号状态（`script#kiko-state`，`renderToPage` 默认嵌入）会被自动恢复；也可以显式传 `hydrate(root, el, { state })`。
 - **水合失配与恢复**：错位（tag/节点类型/文本/注释标记/多余节点）默认 `console.error`（带采纳路径与位置）；`opts.onMismatch(mismatch)` 每次失配都会收到结构化诊断（`kind` / `message` / `path` / `position` / `expected` / `found` / `recovered` / `strict`）。`opts.recover` 选择策略：`"warn"` 只报告并保持既有对齐行为，`"client"` 用客户端重建/回填替换错位节点（DOM 以客户端为准），`true`/`false` 是 `"client"`/`"warn"` 的别名。默认开发/测试为 `"warn"`，**生产环境默认 `"client"` 且已恢复的失配静默**（`onMismatch` 仍会调用，便于埋点）；显式 `recover: "warn"` 可在生产保留告警。`opts.strict: true` 始终优先抛错（`onMismatch` 先于 throw 调用）。
 - **多根 / 嵌套水合**：每个 `hydrate()` 根持有独立的 `HydrateContext`——游标、`onHydrateCleanup` 登记、`strict`/`recover`/`onMismatch` 都按根归属，顺序水合多个 Islands 不会互相串扰，disposer 只清理自己根。根内再调用 `hydrate()` 时复用什么由内层 `state` 决定：不传 `state` 复用外层恢复窗口，显式传 `state` 则用独立槽位。每次 `hydrate()` 仍必须在单个同步栈内完成，不能并发（异步边界后的恢复见 `docs/design/signal-restore-async.md`）。
@@ -94,10 +111,11 @@ render(<Card ref={node => console.log(node)} />, container)
 - `dispose()` 后该挂载点彻底停止观测。
 - **不要把 `createPortal` 的目标设为另一个 app 的 `render` 容器**：`render` 的清理会清空整个容器（`innerHTML = ""`），寄居其中的 portal 节点会被一并移除，事件随之失效。portal 目标应使用独立容器（如 `document.body`），或由持有它的 app 全权管理其生命周期。
 - 未经 `render` / `hydrate` / `createPortal` 挂载的元素（裸 `jsx` 创建后手动插入 DOM）没有委托根，冒泡事件 handler 不会触发；非冒泡事件（focus、blur 等）始终为直连监听，不受影响。
+- 内置事件（click / input / change / keydown / submit 等）走委托；自定义事件（如 `onMyEvent`）不属于已知内置事件，始终走直连监听，因此在裸 `jsx` 元素上也能触发；`...Capture` 变体与自定义事件的捕获/冒泡顺序与原生 DOM 一致。
 
 ## 子路径导出
 
-- `@kikojs/dom`：客户端运行时（JSX 工厂、render、控制流）
+- `@kikojs/dom`：客户端运行时（JSX 工厂、render、控制流；`captureOwner` 用于 async 续体重新进入 owner）
 - `@kikojs/dom/hydrate`：水合入口（`hydrate`、`isHydrating` 等）
 - `@kikojs/dom/hmr`：HMR 的 DOM 接线层（注入适配器并安装全局注册表）
 - `@kikojs/dom/server`：SSR 运行时（`renderToFragment`、`renderToStream`、

@@ -16,6 +16,7 @@ export {
 } from "./jsx-runtime"
 export { render } from "./render"
 export { onMount } from "./lifecycle"
+export { captureOwner } from "./owner"
 export type { MaybeSignal, ReactiveAccessor } from "./reactive"
 export type { Renderable } from "./jsx-types"
 export { hydrate, isHydrating } from "./hydrate"

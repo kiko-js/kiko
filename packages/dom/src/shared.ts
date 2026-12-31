@@ -376,6 +376,234 @@ export interface SettleHandlers {
   onSuperseded?: (resolved: unknown) => void
 }
 
+// ---------------------------------------------------------------------------
+// Suspend 异步收集与 settle 结果缓存
+// ---------------------------------------------------------------------------
+
+/** 单条异步收集记录：一个 promise 在一次 Suspend 代际中的落地状态。 */
+export interface AsyncEntry {
+  readonly promise: PromiseLike<unknown>
+  status: "pending" | "fulfilled" | "rejected"
+  value?: unknown
+  error?: unknown
+  /** DOM 层为嵌套 promise 创建的占位锚点（客户端 Suspend 使用）。 */
+  anchor?: unknown
+  /** 该 promise 落地后 resolve（永不 reject；错误看 status/error）。 */
+  readonly settled: Promise<void>
+}
+
+export interface AsyncCollectionOptions {
+  /**
+   * 客户端/hydrate 的 DOM 占位锚点工厂；缺省时只做收集（探针），
+   * lazy-node 不会把 async 组件的 promise 转成占位锚点。
+   */
+  createAnchor?: () => unknown
+}
+
+/** 一次 Suspend 求值窗口内收集到的 promise 集合。 */
+export interface AsyncCollection {
+  readonly entries: AsyncEntry[]
+  /** 尚未 settle 的条目数。 */
+  readonly pendingCount: number
+  readonly createAnchor?: () => unknown
+  /** 收集一个 promise（每次调用生成独立条目：同一 promise 出现两次需要两个锚点）。 */
+  collect(promise: PromiseLike<unknown>, anchor?: unknown): AsyncEntry
+  /** 第一个 reject 的条目（按收集顺序）；没有则返回 null。 */
+  firstRejection(): { error: unknown } | null
+  /**
+   * 在当前条目全部 settle 时回调（不额外引入微任务：单 promise 直接在
+   * 其 then 反应里触发；任一 reject 立即回调 onRejected）。条目已 settle
+   * 时同步回调。调用方在回调里继续同步解析/换入 DOM。
+   */
+  onSettled(onFulfilled: () => void, onRejected: (error: unknown) => void): void
+  /** 等待当前条目的全部 promise settle；任一 reject 立即以该错误 reject。 */
+  whenSettled(): Promise<void>
+}
+
+type SettledPromiseResult =
+  | { status: "fulfilled"; value: unknown }
+  | { status: "rejected"; error: unknown }
+
+const settledPromises = new WeakMap<object, SettledPromiseResult>()
+const collectionStack: AsyncCollection[] = []
+
+function promiseObjectKey(value: PromiseLike<unknown>): object | null {
+  return typeof value === "object" || typeof value === "function" ? (value as object) : null
+}
+
+/**
+ * 已 settle 的 promise 结果缓存。缓存按 promise 身份（WeakMap）记录：
+ * 同一 promise 被多次物化时不再挂起/重跑，已解析的值可直接同步复用；
+ * 已拒绝的 promise 由 lazy-node 识别后丢弃其 Lazy 缓存以允许 reset 重试。
+ */
+export function getSettledPromise(promise: PromiseLike<unknown>): SettledPromiseResult | null {
+  const key = promiseObjectKey(promise)
+  return key ? (settledPromises.get(key) ?? null) : null
+}
+
+function recordPromiseFulfilled(promise: PromiseLike<unknown>, value: unknown): void {
+  const key = promiseObjectKey(promise)
+  if (key && !settledPromises.has(key)) settledPromises.set(key, { status: "fulfilled", value })
+}
+
+function recordPromiseRejected(promise: PromiseLike<unknown>, error: unknown): void {
+  const key = promiseObjectKey(promise)
+  if (key && !settledPromises.has(key)) settledPromises.set(key, { status: "rejected", error })
+}
+
+function makeCollection(options?: AsyncCollectionOptions): AsyncCollection {
+  const entries: AsyncEntry[] = []
+  interface SettleWaiter {
+    remaining: number
+    done: boolean
+    onFulfilled: () => void
+    onRejected: (error: unknown) => void
+  }
+  const waiters = new Set<SettleWaiter>()
+  const notify = (entry: AsyncEntry): void => {
+    for (const waiter of Array.from(waiters)) {
+      if (waiter.done) continue
+      if (entry.status === "rejected") {
+        waiter.done = true
+        waiters.delete(waiter)
+        waiter.onRejected(entry.error)
+        continue
+      }
+      waiter.remaining--
+      if (waiter.remaining <= 0) {
+        waiter.done = true
+        waiters.delete(waiter)
+        waiter.onFulfilled()
+      }
+    }
+  }
+  const collection: AsyncCollection = {
+    entries,
+    get pendingCount() {
+      let pending = 0
+      for (const entry of entries) if (entry.status === "pending") pending++
+      return pending
+    },
+    createAnchor: options?.createAnchor,
+    collect(promise, anchor) {
+      const key = promiseObjectKey(promise)
+      const cached = key ? settledPromises.get(key) : undefined
+      let resolveSettled!: () => void
+      const settled = new Promise<void>(resolve => {
+        resolveSettled = resolve
+      })
+      const entry: AsyncEntry = {
+        promise,
+        status: cached?.status ?? "pending",
+        anchor,
+        settled,
+      }
+      if (cached?.status === "fulfilled") entry.value = cached.value
+      if (cached?.status === "rejected") entry.error = cached.error
+      entries.push(entry)
+      if (cached) {
+        resolveSettled()
+      } else {
+        Promise.resolve(promise).then(
+          value => {
+            entry.status = "fulfilled"
+            entry.value = value
+            recordPromiseFulfilled(promise, value)
+            resolveSettled()
+            notify(entry)
+          },
+          error => {
+            entry.status = "rejected"
+            entry.error = error
+            recordPromiseRejected(promise, error)
+            resolveSettled()
+            notify(entry)
+          },
+        )
+      }
+      return entry
+    },
+    firstRejection() {
+      for (const entry of entries) {
+        if (entry.status === "rejected") return { error: entry.error }
+      }
+      return null
+    },
+    onSettled(onFulfilled, onRejected) {
+      for (const entry of entries) {
+        if (entry.status === "rejected") {
+          onRejected(entry.error)
+          return
+        }
+      }
+      let pending = 0
+      for (const entry of entries) if (entry.status === "pending") pending++
+      if (pending === 0) {
+        onFulfilled()
+        return
+      }
+      waiters.add({ remaining: pending, done: false, onFulfilled, onRejected })
+    },
+    whenSettled() {
+      return new Promise<void>((resolve, reject) => {
+        collection.onSettled(resolve, reject)
+      })
+    },
+  }
+  return collection
+}
+
+/** 当前活跃的异步收集窗口；不在 Suspend 求值窗口内时为 null。 */
+export function getActiveAsyncCollection(): AsyncCollection | null {
+  return collectionStack[collectionStack.length - 1] ?? null
+}
+
+/** 在新建的异步收集窗口内同步执行 fn（嵌套 Suspend 各用各的窗口）。 */
+export function withAsyncCollection<T>(
+  fn: (collection: AsyncCollection) => T,
+  options?: AsyncCollectionOptions,
+): { value: T; collection: AsyncCollection } {
+  const collection = makeCollection(options)
+  collectionStack.push(collection)
+  try {
+    return { value: fn(collection), collection }
+  } finally {
+    collectionStack.pop()
+  }
+}
+
+/**
+ * 供 jsx-runtime / lazy-node 在遇到 promise 时调用：若处于客户端 Suspend
+ * 收集窗口，创建占位注释锚点并登记 promise，返回锚点；否则返回 null
+ * （调用方保持原有「Promise rendered outside <Suspend>」报错）。
+ */
+export function collectAsyncAnchor(promise: PromiseLike<unknown>): unknown | null {
+  const collection = getActiveAsyncCollection()
+  if (!collection?.createAnchor) return null
+  const anchor = collection.createAnchor()
+  collection.collect(promise, anchor)
+  return anchor
+}
+
+/**
+ * hydration 用：在异步探针确认全部 promise 已 settle 后，把值树里已解析的
+ * promise 换成缓存值并解包 Lazy（不创建 DOM、不等待未决 promise）。
+ * 未决/已拒绝且未缓存的值原样返回。
+ */
+export function resolveSettledValue(value: unknown): unknown {
+  if (isLazy(value)) {
+    const realized = realizeLazy(value)
+    return realized === value ? value : resolveSettledValue(realized)
+  }
+  if (isPromiseLike(value)) {
+    const settled = getSettledPromise(value)
+    if (settled?.status === "fulfilled") return resolveSettledValue(settled.value)
+    return value
+  }
+  if (Array.isArray(value)) return value.map(resolveSettledValue)
+  return value
+}
+
 /**
  * Suspend 的 promise 收集(flow.ts 与 hydrate.ts 共用,语义与客户端路径一致):
  * children 为单个 promise 或「含 promise 的数组」时挂起,全部 settle 后以
@@ -386,20 +614,58 @@ export function settleChildren(value: unknown, h: SettleHandlers): void {
   let v = value
   if (Array.isArray(v)) v = v.map(item => (isLazy(item) ? realizeLazy(item) : item))
   if (isPromiseLike(v)) {
+    const cached = getSettledPromise(v)
+    if (cached?.status === "fulfilled") {
+      h.onResolved(cached.value)
+      return
+    }
     h.onPending()
     Promise.resolve(v).then(
-      r => (h.isStale() ? h.onSuperseded?.(r) : h.onResolved(r)),
+      r => {
+        recordPromiseFulfilled(v, r)
+        if (h.isStale()) h.onSuperseded?.(r)
+        else h.onResolved(r)
+      },
       e => {
+        recordPromiseRejected(v, e)
         if (!h.isStale()) h.onRejected(e)
       },
     )
     return
   }
   if (Array.isArray(v) && v.some(isPromiseLike)) {
+    const cachedValues: unknown[] = []
+    let allCached = true
+    for (const item of v) {
+      if (!isPromiseLike(item)) {
+        cachedValues.push(item)
+        continue
+      }
+      const cached = getSettledPromise(item)
+      if (cached?.status !== "fulfilled") {
+        allCached = false
+        break
+      }
+      cachedValues.push(cached.value)
+    }
+    if (allCached) {
+      h.onResolved(cachedValues)
+      return
+    }
     h.onPending()
     Promise.all(v).then(
-      r => (h.isStale() ? h.onSuperseded?.(r) : h.onResolved(r)),
+      r => {
+        for (let i = 0; i < v.length; i++) {
+          const item = v[i]
+          if (item !== undefined && isPromiseLike(item)) recordPromiseFulfilled(item, r[i])
+        }
+        if (h.isStale()) h.onSuperseded?.(r)
+        else h.onResolved(r)
+      },
       e => {
+        for (const item of v) {
+          if (isPromiseLike(item)) recordPromiseRejected(item, e)
+        }
         if (!h.isStale()) h.onRejected(e)
       },
     )

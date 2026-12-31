@@ -1,11 +1,26 @@
 import { Signal } from "signal-polyfill"
-import { realizeLazy } from "./lazy-node"
-import { createOwner, runInOwner, runWithOwner } from "./owner"
-import type { ComponentOwner } from "./owner"
+import { adoptPendingPromiseOwners, isLazy, realizeLazy, takePendingAnchors } from "./lazy-node"
+import {
+  createOwner,
+  getCurrentOwner,
+  getOwnerErrorBoundary,
+  runInOwner,
+  runWithOwner,
+  setOwnerErrorBoundary,
+} from "./owner"
+import type { AsyncErrorHandler, ComponentOwner } from "./owner"
 import { isSignal, reportError, watchSignal } from "./signal"
 import type { WatchableSignal } from "./signal"
-import { cleanupWatchers, toNodes, trackCleanup, trackWatcher } from "./jsx-runtime"
-import { isTruthy, unwrap, settleChildren } from "./shared"
+import {
+  applyScopeRoots,
+  cleanupWatchers,
+  syncSnapshots,
+  toNodes,
+  trackCleanup,
+  trackWatcher,
+} from "./jsx-runtime"
+import { isPromiseLike, isTruthy, unwrap, withAsyncCollection } from "./shared"
+import type { AsyncCollection, AsyncEntry } from "./shared"
 import { assertReactiveSource, isReactiveNode } from "./reactive"
 import type { MaybeSignal, ReactiveAccessor } from "./reactive"
 import { getSSRRuntime } from "./ssr-mode"
@@ -44,6 +59,97 @@ import {
  */
 function isRenderThunk(value: unknown): value is () => unknown {
   return typeof value === "function" && !isReactiveNode(value)
+}
+
+// 读取 ErrorBoundary 内部信号时不把它登记为外层计算（如嵌套 ErrorBoundary
+// 在外层 children thunk 里求值时）的依赖；否则内层 error.set 会让外层重跑
+// thunk、重建内层边界，异步错误场景会形成无限重渲染。
+const untrack: <U>(fn: () => U) => U = Signal.subtle["untrack"]
+
+/**
+ * Suspend 求值准备：把值树里（顶层 / 数组内 / 惰性组件）尚未 settle 的
+ * promise 换成注释占位锚点并登记进当前异步收集窗口。元素内部嵌套的
+ * promise 由 jsx-runtime / lazy-node 在同一窗口内登记并产出锚点。
+ * 已 settle 的 promise 仍走 collect（同步命中缓存），由后续物化阶段替换。
+ */
+function prepareSuspendValue(value: unknown, collection: AsyncCollection): unknown {
+  if (isLazy(value)) return prepareSuspendValue(realizeLazy(value), collection)
+  if (isPromiseLike(value)) {
+    const anchor = document.createComment("")
+    collection.collect(value, anchor)
+    return anchor
+  }
+  if (value instanceof Node) {
+    // 急切 JSX 在 Suspend 求值前构建的嵌套元素里可能已有 lazy promise 占位
+    // 锚点：迁入本代收集窗口，后面与收集到的 promise 一起原位替换。
+    for (const { anchor, promise } of takePendingAnchors(value)) {
+      adoptPendingPromiseOwners(promise, getCurrentOwner())
+      collection.collect(promise, anchor)
+    }
+    return value
+  }
+  if (Array.isArray(value)) return value.map(item => prepareSuspendValue(item, collection))
+  return value
+}
+
+/**
+ * 原位替换占位锚点：把解析出的节点插到锚点位置，移除锚点，并补丁所有
+ * 持有该锚点的宿主快照（signal 子节点 / 嵌套控制流分支），否则后续换出
+ * 会漏掉新节点或对已移除锚点做 removeChild。
+ */
+function replaceAnchorNode(anchor: Node, replacement: Node[]): void {
+  const parent = anchor.parentNode
+  if (!parent) {
+    syncSnapshots([anchor], replacement)
+    cleanupWatchers(anchor)
+    return
+  }
+  const ref = anchor.nextSibling
+  for (const node of replacement) {
+    applyScopeRoots(node, parent)
+    parent.insertBefore(node, ref)
+  }
+  syncSnapshots([anchor], replacement)
+  cleanupWatchers(anchor)
+  parent.removeChild(anchor)
+}
+
+/**
+ * 把一批异步条目解析出的节点应用到本代节点树：嵌套锚点原位替换，顶层
+ * 根节点数组里的锚点按位置展开。返回新的根节点数组（没有根锚点时原数组）。
+ */
+function applyAnchorReplacements(
+  nodes: Node[],
+  entries: readonly AsyncEntry[],
+  replacements: Map<AsyncEntry, Node[]>,
+): Node[] {
+  const rootSet = new Set(nodes)
+  const rootAnchors = new Map<Node, Node[]>()
+  const nestedAnchors: Array<[Node, Node[]]> = []
+  for (const entry of entries) {
+    const anchor = entry.anchor
+    if (!(anchor instanceof Node)) continue
+    const replacement = replacements.get(entry) ?? []
+    if (rootSet.has(anchor) || anchor.parentNode === null) rootAnchors.set(anchor, replacement)
+    else nestedAnchors.push([anchor, replacement])
+  }
+  for (const [anchor, replacement] of nestedAnchors) replaceAnchorNode(anchor, replacement)
+  if (rootAnchors.size === 0) return nodes
+  let changed = false
+  const next: Node[] = []
+  for (const node of nodes) {
+    const replacement = rootAnchors.get(node)
+    if (replacement === undefined) {
+      next.push(node)
+      continue
+    }
+    changed = true
+    if (node.parentNode) node.parentNode.removeChild(node)
+    syncSnapshots([node], replacement)
+    cleanupWatchers(node)
+    next.push(...replacement)
+  }
+  return changed ? next : nodes
 }
 
 /**
@@ -272,9 +378,12 @@ export function For<T>(props: {
  * returns the mounted `DocumentFragment` so it composes like `Show`/`For`.
  *
  * Scope: catches synchronous errors thrown while evaluating the children
- * (initial mount + signal-driven re-renders). Errors thrown inside event
- * handlers or other async callbacks outside the render path are NOT caught —
- * those surface via the host `reportError` hook, matching SolidJS semantics.
+ * (initial mount + signal-driven re-renders) AND async errors reported along
+ * the owner chain — a `Suspend` promise rejection or a throw while
+ * materializing resolved async content enters the nearest active boundary
+ * (onError / errorSignal / fallback, retry via resetSignal). Errors thrown
+ * inside event handlers or unrelated async callbacks are NOT caught — those
+ * surface via the host `reportError` hook.
  *
  * `children` semantics (documented contract):
  * - A **function** passed as `children` is a render thunk, not a component
@@ -335,6 +444,8 @@ export function ErrorBoundary(props: {
   // fallback 为 eager 值时是同一批节点：换出保留 watcher，换回后绑定存活
   let fallbackNodes: Node[] | null = null
   let currentIsFallback = false
+  // 节点被宿主清理后边界不再接管异步错误（Suspend 的 reject 回退 reportError）
+  let active = true
 
   // Caller-owned signals, when given, are the source of truth so the caller
   // can drive retry/reset. Local fallbacks keep the boundary usable without them.
@@ -364,25 +475,45 @@ export function ErrorBoundary(props: {
     }
   }
 
+  const fail = (e: unknown): void => {
+    error.set(e)
+    try {
+      props.onError?.(e)
+    } catch {
+      // onError is user code; never let it break the boundary.
+    }
+    // Mount fallback synchronously so the DOM never briefly reflects a
+    // half-rendered throwing subtree.
+    mountFallback(e)
+  }
+
+  // 异步错误（Suspend reject / resolved 内容求值抛错）沿 owner 链找到本边界：
+  // 仍挂载且未处于错误态时接管（onError + errorSignal + fallback）。
+  const boundaryHandler: AsyncErrorHandler = {
+    handle(e) {
+      if (!active || untrack(() => error.get()) !== null) return false
+      fail(e)
+      return true
+    },
+  }
+
   const render = (): void => {
-    if (error.get() !== null) {
-      mountFallback(error.get())
+    const currentError = untrack(() => error.get())
+    if (currentError !== null) {
+      mountFallback(currentError)
       return
     }
+    // 每次 children 求值建立独立 owner 并把本边界登记到 owner 链上，
+    // Suspend / 晚到的异步物化沿父链即可找到最近的 ErrorBoundary。
+    const owner = createOwner()
+    setOwnerErrorBoundary(owner, boundaryHandler)
     try {
-      const { value: nodes, dispose } = runWithOwner(() => toNodes(childrenComputed.get()))
-      branches.swap(nodes, currentIsFallback, dispose)
+      const nodes = runInOwner(owner, () => toNodes(childrenComputed.get()))
+      branches.swap(nodes, currentIsFallback, owner.dispose)
       currentIsFallback = false
     } catch (e) {
-      error.set(e)
-      try {
-        props.onError?.(e)
-      } catch {
-        // onError is user code; never let it break the boundary.
-      }
-      // Mount fallback synchronously so the DOM never briefly reflects a
-      // half-rendered throwing subtree.
-      mountFallback(e)
+      owner.dispose()
+      fail(e)
     }
   }
 
@@ -395,7 +526,7 @@ export function ErrorBoundary(props: {
   const watcher = watchSignal(childrenComputed, () => {
     // While in error state, ignore children notifications so a still-throwing
     // children does not loop. `resetWatcher` handles retry.
-    if (error.get() === null) render()
+    if (untrack(() => error.get()) === null) render()
   })
   trackWatcher(marker, watcher)
 
@@ -406,7 +537,7 @@ export function ErrorBoundary(props: {
   const resetWatcher = watchSignal(reset, () => {
     // Only react to an explicit `reset.set()` write, not unrelated invalidation.
     // Consume by re-reading; if the caller wrote reset, the watcher fired.
-    if (error.get() === null) return
+    if (untrack(() => error.get()) === null) return
     reset.get()
     error.set(null)
     render()
@@ -417,6 +548,7 @@ export function ErrorBoundary(props: {
   trackWatcher(marker, resetWatcher)
 
   trackCleanup(marker, () => {
+    active = false
     branches.cleanup()
     fallbackNodes = null
   })
@@ -439,12 +571,19 @@ export function ErrorBoundary(props: {
  *   the newer content.
  * - A promise (native or thenable), e.g. produced by `lazy(loader)()` or an
  *   async component called inside the Suspend.
- * - An array of promises and/or plain nodes.
+ * - An array of promises and/or plain nodes, including promises nested inside
+ *   elements/arrays (async component JSX inside an element is collected too;
+ *   each nested promise gets an anchor placeholder replaced in place once all
+ *   promises settle).
  * - A plain node value (renders immediately, no fallback shown).
  *
- * Multiple promises are treated as a single unit via `Promise.all`; the
- * fallback stays on screen until all promises resolve. If any promise rejects,
- * the error is reported via `reportError` and `fallback` stays on screen.
+ * Multiple promises are treated as a single unit; the fallback stays on screen
+ * until all promises settle. Settled results are cached per promise so a
+ * resolved async component is not run again (and can be swapped in
+ * synchronously on reuse); rejected lazy promises drop their cache so retry
+ * re-executes the component. If any promise rejects, the error goes to the
+ * nearest active `ErrorBoundary` (onError / errorSignal / fallback); without
+ * one it is reported via `reportError` and `fallback` stays on screen.
  *
  * `fallback` may be:
  * - a **static** value, cached and retained across pendings (its watchers and
@@ -475,9 +614,11 @@ export function Suspend(props: { fallback?: unknown; children: unknown }): Docum
   // 每一代异步 children 的 owner：resolve 后的节点可能由晚到的组件体产出，
   // 代际 owner 让这些 effect 随挂起边界释放，而不是永久留在信号图里。
   let activeOwner: ComponentOwner | null = null
+  // 本代已物化但尚未换入 DOM 的节点（挂起中或待解析）：换出/清理时回收
+  let pendingNodes: Node[] | null = null
 
-  const render = (value: unknown, dispose?: () => void): void => {
-    branches.swap(toNodes(value), currentIsFallback, dispose)
+  const render = (nodes: Node[], dispose?: () => void): void => {
+    branches.swap(nodes, currentIsFallback, dispose)
     currentIsFallback = false
   }
 
@@ -494,47 +635,120 @@ export function Suspend(props: { fallback?: unknown; children: unknown }): Docum
     }
   }
 
-  // 被 supersede / 清理时丢弃的已解析节点：清理其内部 watcher，避免泄漏
-  const discard = (value: unknown): void => {
-    for (const n of toNodes(value)) cleanupWatchers(n)
+  const discardNodes = (nodes: Node[] | null): void => {
+    if (!nodes) return
+    for (const n of nodes) cleanupWatchers(n)
   }
 
-  const handleError = (error: unknown): void => {
-    reportError(error)
-  }
-
-  // 读取并物化 children:纯函数是渲染 thunk(每次 render 调用一次,在代际
-  // owner 内求值);带 reactive-node brand 的可调用值仍是响应式源,不能当
-  // thunk 调用。
-  const readChildren = (): unknown => {
-    const source = props.children
-    return isRenderThunk(source) ? source() : unwrap(source as MaybeSignal<unknown>)
-  }
-
-  // 收集 children 中的 promise(单个/数组,见 settleChildren):挂起则先渲染
-  // fallback,settle 后换入结果;代际 seq 令迟到结果失效(supersede → discard)
+  /**
+   * 求值一代 children：顶层/数组里的 promise、元素/数组内嵌套的 promise
+   * （jsx-runtime / lazy-node 在收集窗口内登记并返回占位锚点）都进入同一
+   * 收集窗口。挂起时渲染 fallback；全部 settle 后把每个锚点原位替换为解析
+   * 内容（解析内容中的嵌套 promise 递归处理），再整批换入。代际 seq 令迟到
+   * 结果失效并回收已物化节点；reject 沿 owner 链交给最近的 ErrorBoundary，
+   * 没有边界时才 reportError 并保持 fallback。
+   */
   const renderValue = (): void => {
     const mySeq = ++seq
     activeOwner?.dispose()
     activeOwner = null
+    discardNodes(pendingNodes)
+    pendingNodes = null
     const owner = createOwner()
-    let realized: unknown
+    const boundary = getOwnerErrorBoundary(owner)
+    const readChildren = (): unknown => {
+      const source = props.children
+      return isRenderThunk(source) ? source() : unwrap(source as MaybeSignal<unknown>)
+    }
+    let built: { value: Node[]; collection: AsyncCollection }
     try {
-      // thunk 在 owner 内调用:它创建的组件/effect 归本代挂起分支所有
-      realized = runInOwner(owner, () => realizeLazy(readChildren()))
+      // thunk / 组件体在 owner 内调用:它创建的组件/effect 归本代挂起分支所有
+      built = runInOwner(owner, () =>
+        withAsyncCollection(
+          collection => toNodes(prepareSuspendValue(readChildren(), collection)),
+          { createAnchor: () => document.createComment("") },
+        ),
+      )
     } catch (err) {
       owner.dispose()
       throw err
     }
     activeOwner = owner
-    settleChildren(realized, {
-      isStale: () => mySeq !== seq,
-      onPending: () => runInOwner(owner, renderFallback),
-      // 解析出的内容归本代 owner；换出/宿主清理时释放其中组件体副作用
-      onResolved: resolved => runInOwner(owner, () => render(resolved, owner.dispose)),
-      onRejected: handleError,
-      onSuperseded: resolved => runInOwner(owner, () => discard(resolved)),
-    })
+    let nodes = built.value
+    let collection = built.collection
+    pendingNodes = nodes
+    let fallbackShown = false
+
+    const isStale = (): boolean => mySeq !== seq
+    const cleanupCurrentGeneration = (): void => {
+      if (pendingNodes === nodes) pendingNodes = null
+      activeOwner = null
+      owner.dispose()
+      discardNodes(nodes)
+    }
+    const rejectGeneration = (err: unknown): void => {
+      if (isStale()) return
+      cleanupCurrentGeneration()
+      if (boundary?.handle(err)) return
+      reportError(err)
+    }
+
+    // 全程回调驱动（不引入额外 await 微任务）：单 promise 在其 then 反应里
+    // 直接继续解析/换入；已缓存/同步值同步换入；真正 pending 时先渲染 fallback。
+    const resolve = (): void => {
+      try {
+        while (true) {
+          if (isStale()) return
+          if (collection.pendingCount > 0) {
+            if (!fallbackShown) {
+              fallbackShown = true
+              runInOwner(owner, renderFallback)
+            }
+            // 回调在 promise 落地反应里同步触发；reject 立即走 rejectGeneration
+            collection.onSettled(
+              () => resolve(),
+              err => rejectGeneration(err),
+            )
+            return
+          }
+          if (isStale()) return
+          const rejection = collection.firstRejection()
+          if (rejection) {
+            if (!fallbackShown) {
+              fallbackShown = true
+              runInOwner(owner, renderFallback)
+            }
+            rejectGeneration(rejection.error)
+            return
+          }
+          if (collection.entries.length === 0) break
+          // 解析出的内容归本代 owner；其中的组件体 effect 随挂起边界释放。
+          // 解析值里可能再含 promise：用新的收集窗口递归处理下一轮。
+          const nested = withAsyncCollection(
+            nextCollection => {
+              const replacements = new Map<AsyncEntry, Node[]>()
+              for (const entry of collection.entries) {
+                const replacement = runInOwner(owner, () =>
+                  toNodes(prepareSuspendValue(entry.value, nextCollection)),
+                )
+                replacements.set(entry, replacement)
+              }
+              nodes = applyAnchorReplacements(nodes, collection.entries, replacements)
+              pendingNodes = nodes
+              return replacements
+            },
+            { createAnchor: () => document.createComment("") },
+          )
+          collection = nested.collection
+        }
+        if (isStale()) return
+        pendingNodes = null
+        runInOwner(owner, () => render(nodes, owner.dispose))
+      } catch (err) {
+        rejectGeneration(err)
+      }
+    }
+    resolve()
   }
 
   renderValue()
@@ -550,6 +764,8 @@ export function Suspend(props: { fallback?: unknown; children: unknown }): Docum
     seq++ // 使在途 promise 的结果失效
     activeOwner?.dispose()
     activeOwner = null
+    discardNodes(pendingNodes)
+    pendingNodes = null
     branches.cleanup()
     fallbackNodes = null
   })

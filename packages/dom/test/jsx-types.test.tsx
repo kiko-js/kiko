@@ -163,4 +163,134 @@ describe("JSX types", () => {
     const el: JSX.Element = <Loaded />
     expect(el).toBeDefined()
   })
+
+  it("types class arrays/objects and completed form/input/select/textarea/option/button/img/global props", () => {
+    const form = (
+      <form
+        action="/submit"
+        method="post"
+        encType="multipart/form-data"
+        noValidate
+        target="_blank"
+        autoComplete="off"
+        acceptCharset="utf-8"
+      >
+        <input
+          name="email"
+          type="email"
+          accept="text/plain"
+          src="avatar.png"
+          alt="avatar"
+          list="ids"
+          step="0.1"
+          min={0}
+          max={10}
+          pattern="[a-z]+"
+          formAction="/x"
+          formMethod="post"
+          formNoValidate
+          formTarget="_blank"
+          required
+          readOnly
+          placeholder="email"
+          class={["field", ["wide"], { active: true, hidden: false }]}
+        />
+        <textarea
+          name="bio"
+          value="hi"
+          rows={4}
+          cols={20}
+          placeholder="bio"
+          disabled
+          readOnly
+          required
+          maxLength={100}
+          wrap="soft"
+          autoComplete="off"
+        />
+        <select name="role" value="admin" multiple required disabled size={3}>
+          <option value="admin" selected label="Admin">
+            Admin
+          </option>
+        </select>
+        <button type="submit" formAction="/go" formMethod="post" formNoValidate formTarget="_blank">
+          go
+        </button>
+        <img
+          src="a.png"
+          alt="a"
+          srcSet="a.png 1x, b.png 2x"
+          sizes="100vw"
+          crossOrigin="anonymous"
+          decoding="async"
+          loading="lazy"
+          referrerPolicy="no-referrer"
+        />
+        <div
+          className={["card", { selected: true }]}
+          inert
+          slot="main"
+          part="surface"
+          accessKey="k"
+          autoCapitalize="off"
+          enterKeyHint="done"
+          inputMode="text"
+          translate="no"
+          spellCheck={false}
+          itemScope
+          itemProp="thing"
+        />
+      </form>
+    ) as HTMLFormElement
+    expect(form.tagName).toBe("FORM")
+    expect(form.querySelector("input")!.getAttribute("class")).toBe("field wide active")
+    expect(form.querySelector("textarea")!.getAttribute("rows")).toBe("4")
+    expect(form.querySelector("select")!.hasAttribute("multiple")).toBe(true)
+    expect(form.querySelector("option")!.getAttribute("value")).toBe("admin")
+    expect(form.querySelector("button")!.getAttribute("formaction")).toBe("/go")
+    expect(form.querySelector("img")!.getAttribute("srcset")).toBe("a.png 1x, b.png 2x")
+    expect(form.querySelector("div")!.hasAttribute("inert")).toBe(true)
+  })
+
+  it("accepts custom onMyEvent handlers (bivariant/Event-typed) while rejecting bad handlers and key", () => {
+    let fired = 0
+    const button = (
+      <button
+        onMyEvent={(e: CustomEvent) => {
+          void e
+          fired++
+        }}
+        onMyEventCapture={(e: Event) => {
+          void e
+        }}
+      >
+        go
+      </button>
+    ) as HTMLButtonElement
+    button.dispatchEvent(new window.CustomEvent("MyEvent", { bubbles: true }))
+    expect(fired).toBe(1)
+
+    // @ts-expect-error custom event handlers must still be functions
+    const badCustom: JSX.IntrinsicElements["div"] = { onMyEvent: 123 }
+    void badCustom
+
+    // @ts-expect-error arbitrary props are rejected (no broad string index signature)
+    const bad = <div madeUpProp="x" />
+    void bad
+  })
+
+  it("allows components to return iterable children (Set / generator)", () => {
+    const SetComp: Component = () => new Set(["a", "b"])
+    const GenComp: Component = () =>
+      (function* () {
+        yield "x"
+        yield jsx("b", { children: "y" })
+      })()
+    const container = document.createElement("div")
+    render(jsx("div", { children: jsx(SetComp, null) }), container)
+    expect(container.textContent).toBe("ab")
+    const container2 = document.createElement("div")
+    render(jsx("div", { children: jsx(GenComp, null) }), container2)
+    expect(container2.textContent).toBe("xy")
+  })
 })

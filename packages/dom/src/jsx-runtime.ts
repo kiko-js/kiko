@@ -1,6 +1,20 @@
-import { KikoLazy, isLazy, realizeLazy } from "./lazy-node"
+import {
+  KikoLazy,
+  adoptOrRejectPendingAnchors,
+  createPendingAnchor,
+  isLazy,
+  isLazyPromise,
+  propagatePendingAnchors,
+  realizeLazy,
+} from "./lazy-node"
+import { assertRenderableChild, isIterableChild } from "./children"
 import type { Renderable } from "./jsx-types"
-import { assertRenderableValue } from "./reactive"
+import {
+  hasInnerHTMLProp,
+  innerHTMLContent,
+  normalizeClassValue,
+  resolveEventHandler,
+} from "./props"
 import { isSignal, watchSignal, watchSignals } from "./signal"
 import type { WatchableSignal } from "./signal"
 import { cleanupWatchers, trackCleanup, trackWatcher } from "./cleanup-registry"
@@ -15,6 +29,7 @@ import {
 } from "./style"
 import {
   attrNameFor,
+  collectAsyncAnchor,
   datasetObjectEntries,
   extractCssText,
   isPromiseLike,
@@ -310,9 +325,14 @@ function takeRebuild(value: unknown): (() => unknown) | null {
 }
 
 export function toNodes(value: unknown): Node[] {
+  // 节点/数组里可能还有由急切 JSX 构建出的、待 Suspend 接管的 lazy promise
+  // 占位锚点：在收集窗口内迁入当前集合；在 Suspend 之外消费则保持原报错。
+  adoptOrRejectPendingAnchors(value)
   if (isLazy(value)) return toNodes(realizeLazy(value))
   if (value == null || value === false || value === true) return []
   if (isPromiseLike(value)) {
+    const anchor = collectAsyncAnchor(value)
+    if (anchor !== null) return [anchor as Node]
     throw new Error("Promise rendered outside <Suspend> — wrap async components in <Suspend>")
   }
   if (isSignal(value)) return materializeSignal(value as WatchableSignal<unknown>)
@@ -333,9 +353,14 @@ export function toNodes(value: unknown): Node[] {
     for (const c of value) out.push(...toNodes(c))
     return out
   }
+  if (isIterableChild(value)) {
+    const out: Node[] = []
+    for (const c of value) out.push(...toNodes(c))
+    return out
+  }
   const rebuildValue = takeRebuild(value)
   if (rebuildValue) return toNodes(rebuildValue())
-  assertRenderableValue(value)
+  assertRenderableChild(value)
   return [document.createTextNode(String(value))]
 }
 
@@ -618,6 +643,17 @@ function appendChild(parent: Node, child: unknown): void {
   }
   if (child == null || child === false || child === true) return
   if (isPromiseLike(child)) {
+    const anchor = collectAsyncAnchor(child)
+    if (anchor !== null) {
+      parent.appendChild(anchor as Node)
+      return
+    }
+    // 嵌套的 async 组件 promise 由急切 JSX 在 Suspend 求值前构建：先挂占位
+    // 锚点，等外层 Suspend 接管；原始 promise 仍保持立即报错。
+    if (isLazyPromise(child)) {
+      parent.appendChild(createPendingAnchor(parent, child))
+      return
+    }
     throw new Error("Promise rendered outside <Suspend> — wrap async components in <Suspend>")
   }
 
@@ -656,9 +692,14 @@ function appendChild(parent: Node, child: unknown): void {
     for (const c of child) appendChild(parent, c)
     return
   }
+  if (isIterableChild(child)) {
+    for (const c of child) appendChild(parent, c)
+    return
+  }
   if (child instanceof Node) {
     applyScopeRoots(child, parent)
     parent.appendChild(child)
+    propagatePendingAnchors(parent, child)
     return
   }
   const rebuildChild = takeRebuild(child)
@@ -666,7 +707,7 @@ function appendChild(parent: Node, child: unknown): void {
     appendChild(parent, rebuildChild())
     return
   }
-  assertRenderableValue(child)
+  assertRenderableChild(child)
   parent.appendChild(document.createTextNode(String(child)))
 }
 
@@ -686,6 +727,7 @@ const BOOLEAN_ATTRS = new Set([
   "disabled",
   "formnovalidate",
   "hidden",
+  "inert",
   "ismap",
   "itemscope",
   "loop",
@@ -742,6 +784,20 @@ function applyBooleanIDL(el: StyledElement, key: "checked" | "selected", value: 
 // Apply a concrete (non-signal) value for one prop key.
 function applyProp(el: StyledElement, key: string, value: unknown): void {
   key = normalizeAttrKey(key)
+  // class/className normalize strings, nested arrays and truthy-key objects
+  // to one space-separated string — identical to SSR serializeAttr.
+  if (key === "class") {
+    const cls = normalizeClassValue(value)
+    if (cls === "") el.removeAttribute("class")
+    else el.setAttribute("class", cls)
+    return
+  }
+  // raw HTML slot: client assigns the IDL innerHTML property (never an
+  // attribute); jsx() skips children when the prop is declared.
+  if (key === "innerHTML") {
+    el.innerHTML = innerHTMLContent(value)
+    return
+  }
   if (key === "style") {
     applyStyle(el, value)
     return
@@ -766,12 +822,15 @@ function applyProp(el: StyledElement, key: string, value: unknown): void {
   // to the attribute path and emit a bogus `on-click` attribute.
   if (key.startsWith("on")) {
     if (typeof value !== "function") return
+    const info = resolveEventHandler(key)
+    if (!info) return
     // `onClickCapture` → type "click", capture phase. Capture handlers stay
     // direct native listeners: they are rare, and delegation cannot reproduce
     // exact capture semantics (top-down order + stopPropagation cutting the
     // walk before target) without a second listener set per root.
-    const capture = key.endsWith("Capture")
-    const type = key.slice(2, capture ? -7 : undefined).toLowerCase()
+    // Custom events keep their casing (`onMyEvent` → "MyEvent") and never
+    // enter the delegation table; only known built-in events delegate.
+    const { type, capture } = info
     if (!capture && DELEGATED_EVENTS[type]) {
       setDelegatedHandler(el, type, value as EventListener)
     } else {
@@ -913,15 +972,17 @@ export function setProp(el: StyledElement, key: string, value: unknown): void {
         return
       }
       if (key.startsWith("on")) {
-        const capture = key.endsWith("Capture")
-        const type = key.slice(2, capture ? -7 : undefined).toLowerCase()
-        if (typeof v !== "function") {
+        const info = resolveEventHandler(key)
+        if (typeof v !== "function" || !info) {
           // Clearing a handler: remove both delegated and direct registrations
           // so the old listener does not stay active after `set(null)`.
-          if (!capture && DELEGATED_EVENTS[type]) deleteDelegatedHandler(el, type)
+          if (info && !info.capture && DELEGATED_EVENTS[info.type]) {
+            deleteDelegatedHandler(el, info.type)
+          }
           removeCurrentHandler()
           return
         }
+        const { type, capture } = info
         if (!capture && DELEGATED_EVENTS[type]) {
           removeCurrentHandler()
           // Delegated handlers replace by WeakMap entry — no listener churn.
@@ -986,6 +1047,7 @@ export function jsx(
   }
 
   const el = SVG_TAGS.has(tag) ? document.createElementNS(SVG_NS, tag) : document.createElement(tag)
+  const skipChildren = hasInnerHTMLProp(p)
   for (const key of Object.keys(p)) {
     // `ref` runs after the children are appended (below) so it observes the
     // completed subtree; still synchronous during construction, before the
@@ -993,7 +1055,10 @@ export function jsx(
     if (key === "ref") continue
     setProp(el, key, p[key])
   }
-  appendChild(el, p.children)
+  // innerHTML owns the content slot: declared → ignore children (SSR does the
+  // same). This keeps client and SSR output aligned instead of appending
+  // children after the raw HTML.
+  if (!skipChildren) appendChild(el, p.children)
   if ("ref" in p) setRef(el, p.ref)
   return el
 }

@@ -21,6 +21,15 @@ export interface ComponentOwner {
   dispose(): void
 }
 
+/**
+ * 异步错误边界句柄：Suspend 等异步边界在 promise reject 时沿 owner 链找到
+ * 最近的 ErrorBoundary，并交给它处理（设置 errorSignal / onError / fallback）。
+ */
+export interface AsyncErrorHandler {
+  /** 尝试接管异步错误；边界已卸载或已处于错误态时返回 false（调用方退回 reportError）。 */
+  handle(error: unknown): boolean
+}
+
 interface OwnerRegistry {
   /** 当前嵌套组件创建链上的 owner 栈。 */
   stack: ComponentOwner[]
@@ -29,6 +38,10 @@ interface OwnerRegistry {
 }
 
 const KIKO_OWNER: unique symbol = Symbol.for("kiko:owner")
+// owner 创建时的父 owner（用于沿嵌套链查找最近的异步错误边界）。
+const ownerParents = new WeakMap<ComponentOwner, ComponentOwner | null>()
+// 直接绑定到某个 owner 上的异步错误边界（ErrorBoundary 的 children 求值 owner）。
+const ownerBoundaries = new WeakMap<ComponentOwner, AsyncErrorHandler>()
 
 function ownerRegistry(): OwnerRegistry {
   const g = globalThis as Record<symbol, unknown>
@@ -41,9 +54,10 @@ function ownerRegistry(): OwnerRegistry {
 }
 
 export function createOwner(): ComponentOwner {
+  const parent = getCurrentOwner()
   const cleanups: Array<() => void> = []
   let disposed = false
-  return {
+  const owner: ComponentOwner = {
     add(cleanup) {
       if (disposed) {
         // owner 已经结束（例如迟到微任务里才创建 effect）：立即释放，
@@ -70,11 +84,35 @@ export function createOwner(): ComponentOwner {
       }
     },
   }
+  ownerParents.set(owner, parent)
+  return owner
 }
 
 /** 当前活跃 owner；没有组件求值在上层时为 null。 */
 export function getCurrentOwner(): ComponentOwner | null {
   return ownerRegistry().current
+}
+
+/** 当前活跃 owner（或指定 owner）沿父链找到的最近异步错误边界。 */
+export function getOwnerErrorBoundary(
+  owner: ComponentOwner | null = getCurrentOwner(),
+): AsyncErrorHandler | null {
+  let current = owner
+  while (current) {
+    const boundary = ownerBoundaries.get(current)
+    if (boundary) return boundary
+    current = ownerParents.get(current) ?? null
+  }
+  return null
+}
+
+/** 把异步错误边界绑定到某个 owner（其子孙 owner / 后续物化的组件沿链可见）。 */
+export function setOwnerErrorBoundary(
+  owner: ComponentOwner,
+  boundary: AsyncErrorHandler | null,
+): void {
+  if (boundary) ownerBoundaries.set(owner, boundary)
+  else ownerBoundaries.delete(owner)
 }
 
 /**
@@ -107,6 +145,27 @@ export function runInOwner<T>(owner: ComponentOwner, fn: () => T): T {
     registry.stack.pop()
     registry.current = registry.stack.length > 0 ? registry.stack[registry.stack.length - 1]! : null
   }
+}
+
+/**
+ * 捕获当前同步渲染的 owner，返回一个可在稍后（如 async 组件 await 之后）
+ * 重新进入该 owner 的执行器。浏览器没有 async context：await 之后创建的
+ * effect / onCleanup 不会自动归属任何 owner，显式写法：
+ *
+ * const AsyncCard = async () => {
+ *   const inOwner = captureOwner()
+ *   const data = await load()
+ *   inOwner(() => effect(() => render(data)))
+ *   return jsx('div', null)
+ * }
+ *
+ * 没有活跃 owner（顶层模块代码）时返回的执行器直接调用 fn。owner 已释放时
+ * 重新进入创建的资源会被立即回收（与 owner.add 的已释放语义一致）。
+ */
+export function captureOwner(): <T>(fn: () => T) => T {
+  const owner = getCurrentOwner()
+  if (!owner) return fn => fn()
+  return fn => runInOwner(owner, fn)
 }
 
 function topLevelNodes(value: unknown): Node[] {
