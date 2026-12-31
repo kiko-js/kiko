@@ -1,0 +1,21 @@
+{
+  "name": "fullstack",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "kiko dev",
+    "build": "kiko build",
+    "start": "kiko start",
+    "generate": "kiko build && kiko generate",
+    "preview": "kiko preview",
+    "check": "kiko check"
+  },
+  "dependencies": {
+    "@kikojs/app": "workspace:*",
+    "@kikojs/cli": "workspace:*",
+    "@kikojs/dom": "workspace:*",
+    "@kikojs/router": "workspace:*",
+    "@kikojs/signal": "workspace:*"
+  }
+}
