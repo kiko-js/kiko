@@ -1,0 +1,49 @@
+{
+  "name": "@kikojs/check",
+  "version": "0.1.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kiko-js/kiko.git"
+  },
+  "bin": {
+    "kiko-check": "./dist/cli.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "scripts": {
+    "build": "bun build.ts",
+    "test": "bun test --isolate",
+    "prepublishOnly": "bun ../../scripts/check-publish.ts && bun ../../scripts/prebuild-deps.ts && bun run build && bun run test",
+    "prepack": "bun ../../scripts/prebuild-deps.ts && bun run build"
+  },
+  "dependencies": {
+    "oxc-parser": "^0.148.0"
+  },
+  "peerDependencies": {
+    "typescript": ">=5.0"
+  },
+  "peerDependenciesMeta": {
+    "typescript": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "bun": ">=1.0",
+    "node": ">=18"
+  }
+}

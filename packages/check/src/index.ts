@@ -1,0 +1,5 @@
+export type { CheckDiagnostic, CheckOptions, CheckResult, CheckSeverity } from "./types"
+export { checkSource } from "./rules"
+export { checkProject } from "./project"
+export { formatDiagnostics } from "./format"
+export { runCli, type CliIo } from "./cli-run"
