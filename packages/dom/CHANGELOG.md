@@ -1,5 +1,12 @@
 # @kikojs/dom
 
+## 0.8.0
+
+### Minor Changes
+
+- - **signal,dom**: add keyed SSR signal restore for async and reordered signals (7113b04)
+  - **dom**: align client/SSR semantics and async Suspense/ErrorBoundary (4d4a443)
+
 ## 0.7.0
 
 ### Patch Changes

@@ -1,5 +1,12 @@
 # @kikojs/signal
 
+## 0.4.0
+
+### Minor Changes
+
+- - **signal,dom**: add keyed SSR signal restore for async and reordered signals (7113b04)
+  - **signal**: fail fast on unsupported store terminal access and delete (5f7e8f5)
+
 ## 0.3.0
 
 ### Minor Changes
