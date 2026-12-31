@@ -71,6 +71,13 @@ export async function buildPackage(opts: BuildOptions): Promise<void> {
       // esbuild emits proper re-export facades, so this is single-instance.
       splitting: opts.splitting ?? true,
       minify: true,
+      // Ship external source maps so runtime stack traces (including the
+      // component/error paths surfaced by @kikojs/devtools) can be mapped back
+      // to source in consumers. Kept external so the JS payload is unchanged.
+      sourcemap: "external",
+      // Preserve function/class names through minification: component and error
+      // diagnostics rely on readable names, and it costs little in a DOM lib.
+      keepNames: true,
       external: opts.external,
       // Library builds must NOT bake in a NODE_ENV value. esbuild's browser
       // platform defines `process.env.NODE_ENV` to "production" whenever
