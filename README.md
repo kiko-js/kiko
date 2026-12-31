@@ -249,6 +249,7 @@ bun run typecheck       # 全部包 tsconfig typecheck（含 examples）
 bun run docs:typecheck  # 文档站页面与 snippets 类型检查
 bun run test            # 全量测试（先 `bun run build`）
 bun run lint            # oxlint
+bun run check           # kiko 静态检查（kiko-check 规则，诊断 React 惯用写法/静默失效）
 bun run fmt             # oxfmt 格式化
 bun run site:build      # 构建文档站（会先自动构建）
 ```

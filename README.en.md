@@ -249,6 +249,7 @@ bun run typecheck       # typecheck every package tsconfig (including examples)
 bun run docs:typecheck  # typecheck docs site pages and snippets
 bun run test            # run all tests (build first)
 bun run lint            # oxlint
+bun run check           # kiko static diagnostics (kiko-check rules for silent-failure patterns)
 bun run fmt             # format with oxfmt
 bun run site:build      # build the docs site (auto-builds first)
 ```

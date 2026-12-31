@@ -66,6 +66,9 @@ jobs:
       - name: Typecheck docs
         run: bun run docs:typecheck
 
+      - name: Check kiko rules
+        run: bun run check
+
       - name: Run tests
         run: bun run test
 
