@@ -14,9 +14,9 @@
   "dependencies": {
     "@kikojs/app": "^0.1.0",
     "@kikojs/cli": "^0.1.0",
-    "@kikojs/dom": "^0.7.0",
-    "@kikojs/router": "^0.6.1",
-    "@kikojs/signal": "^0.3.0",
+    "@kikojs/dom": "^0.8.0",
+    "@kikojs/router": "^0.7.0",
+    "@kikojs/signal": "^0.4.0",
     "signal-polyfill": "^0.2.0"
   }
 }

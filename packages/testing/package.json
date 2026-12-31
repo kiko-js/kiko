@@ -37,15 +37,15 @@
     "prepack": "bun ../../scripts/prebuild-deps.ts && bun run build"
   },
   "dependencies": {
-    "@kikojs/dom": "^0.7.0",
-    "@kikojs/signal": "^0.3.0",
+    "@kikojs/dom": "^0.7.0 || ^0.8.0",
+    "@kikojs/signal": "^0.3.0 || ^0.4.0",
     "happy-dom": "^20.14.0"
   },
   "devDependencies": {
-    "@kikojs/router": "^0.6.1"
+    "@kikojs/router": "^0.6.1 || ^0.7.0"
   },
   "peerDependencies": {
-    "@kikojs/router": "^0.6.1",
+    "@kikojs/router": "^0.6.1 || ^0.7.0",
     "signal-polyfill": "^0.2.0"
   },
   "peerDependenciesMeta": {
