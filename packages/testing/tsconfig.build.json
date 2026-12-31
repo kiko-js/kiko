@@ -1,0 +1,23 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "emitDeclarationOnly": true,
+    "declaration": true,
+    "rootDir": "src",
+    "outDir": "dist",
+    // .d.ts emit keeps `rootDir: src`: workspace deps must resolve to already
+    // built declarations (exempt from rootDir), not to sources via the root
+    // `paths`. Root build order (signal -> dom -> testing) guarantees those
+    // dists exist.
+    "paths": {
+      "@kikojs/testing": ["./src/index.ts"],
+      "@kikojs/testing/*": ["./src/*"],
+      "@kikojs/dom": ["../dom/dist/index.d.ts"],
+      "@kikojs/dom/*": ["../dom/dist/*"],
+      "@kikojs/signal": ["../signal/dist/index.d.ts"],
+      "@kikojs/signal/*": ["../signal/dist/*"]
+    }
+  },
+  "include": ["src"]
+}

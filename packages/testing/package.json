@@ -1,0 +1,59 @@
+{
+  "name": "@kikojs/testing",
+  "version": "0.1.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kiko-js/kiko.git"
+  },
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "sideEffects": [
+    "./dist/setup.js",
+    "./dist/index.js"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./setup": {
+      "types": "./dist/setup.d.ts",
+      "import": "./dist/setup.js",
+      "default": "./dist/setup.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "scripts": {
+    "build": "bun build.ts",
+    "test": "bun test --isolate",
+    "prepublishOnly": "bun ../../scripts/check-publish.ts && bun ../../scripts/prebuild-deps.ts && bun run build && bun run test",
+    "prepack": "bun ../../scripts/prebuild-deps.ts && bun run build"
+  },
+  "dependencies": {
+    "@kikojs/dom": "^0.7.0",
+    "@kikojs/signal": "^0.3.0",
+    "happy-dom": "^20.14.0"
+  },
+  "devDependencies": {
+    "@kikojs/router": "^0.6.1"
+  },
+  "peerDependencies": {
+    "@kikojs/router": "^0.6.1",
+    "signal-polyfill": "^0.2.0"
+  },
+  "peerDependenciesMeta": {
+    "@kikojs/router": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "bun": ">=1.2.4"
+  }
+}
