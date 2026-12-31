@@ -2,7 +2,8 @@
 name: kiko/dom-rendering
 description: >-
   @kikojs/dom 的渲染层：JSX 工厂（jsx/jsxs/jsxDEV/Fragment）、信号与响应式节点绑定规则、
-  render / hydrate 挂载与 dispose、onMount 生命周期、惰性物化（realize 按占位缓存、
+  class 数组/对象归一化、可迭代 children、innerHTML 内容槽契约、自定义事件、JSX 类型扩展、
+  render / hydrate 挂载与 dispose、onMount / captureOwner 生命周期、惰性物化（realize 按占位缓存、
   children 检查 childrenToArray/childTag/childProps）、createPortal、ReactPortal、
   Style（<style> 作用域 CSS）、类型（Renderable / Component / MaybeSignal / ReactiveAccessor）。
   讲解信号如何绑到文本/属性/事件/结构。
@@ -62,6 +63,14 @@ const view = createSignal(<span>a</span>)
 - **`key` 已从 JSX 类型移除**：kiko 不做 reconciliation，运行时同样忽略 `key`（不会落到 DOM）。列表复用请用 `For` 的 `getKey`。
 - `children` 仍是保留键，不会落到 DOM。
 
+### Props / children / 事件 / 类型补充
+
+- **class / className**：接受字符串、数字、嵌套数组、以 truthy 值为准的对象（`{ active: true, off: false }`）以及 `null` / `undefined` / `false`；归一化为单个空格分隔字符串并折叠空白，空结果省略/移除 `class` 属性。客户端、字符串 SSR、SVG、流式 SSR 与 signal 绑定输出一致。
+- **children 与可迭代对象**：除数组外，`Set`、Generator 及其他可迭代对象（字符串除外）递归展开为子节点/值，客户端与 SSR 一致；`null` / `undefined` / 布尔值跳过；**普通对象 child 抛 `TypeError`**（不再输出 `[object Object]`），带自定义 `toString()` 的对象仍按文本渲染；控制流 thunk 只由 `Show`/`For`/`ErrorBoundary`/`NoSSR`/`Suspend` 接受。`childrenToArray` 同样展平数组与可迭代对象，信号/占位保持不透明。
+- **innerHTML 契约**：`innerHTML` 是**原始 HTML 内容槽**而不是属性——SSR 不输出属性、把值原样作为元素内容；客户端用 IDL `innerHTML` 赋值。只要声明了该 prop（即使值为 `null` / `undefined` / `false`，此时内容为空），元素就由它接管内容槽并**忽略 `children`**。signal 形式客户端响应式重写、SSR 取当前快照且不加 marker；raw-text 元素（`script` 等）仍按 raw text 处理并防 `</script` 注入；水合时声明了 `innerHTML` 的元素跳过 children 采纳与多余节点判定。**XSS 边界**：内容不转义（等同 `el.innerHTML = value`），绝不传未净化用户输入；普通 children 文本仍自动转义。
+- **自定义事件**：内置事件名归一化为小写并可走委托（`onClick` → `click`、`onDblClick` → `dblclick`）；其余 `on*` 保留大小写并始终直连监听（`onMyEvent` 监听 `"MyEvent"`，可用 `CustomEvent` 触发，裸 `jsx` 元素也生效）；`onMyEventCapture` 保留大小写并走捕获阶段。
+- **JSX 类型扩展**：`form` / `input` / `textarea` / `select` / `option` / `button` / `img` 与常见全局属性（`inert` / `slot` / `part` / `accessKey` / `autoCapitalize` / `enterKeyHint` / `inputMode` / `translate` / `spellCheck` 等）已补全；**没有**宽泛 `[key: string]: unknown` 索引签名（`key` 仍被拒绝）。自定义标签/属性用模块声明合并扩展 `HTMLAttributes` / `HTMLIntrinsicElements`；自定义 `onMyEvent` 由受约束的 `on*` 索引接受，已知事件签名保持严格；`Renderable` 包含可迭代对象。
+
 ## ref
 
 函数式 ref（可返回 cleanup）或对象 `{ current }` 形式：
@@ -110,6 +119,26 @@ function Chart() {
 - 回调会重新进入所属 owner，因此其中创建的 `effect` / `createResource` / `onCleanup` 与返回的清理函数都随 owner 释放。
 - 错误经 `reportError` 上报；SSR 渲染窗口内是 no-op；没有 owner 上下文时仍运行，但返回的清理没有归属。
 
+### captureOwner（await 后回到原 owner）
+
+浏览器没有 async context：`await` 之后创建的 `effect` / `createResource` / `onCleanup` 不会自动归属组件。用 `captureOwner()` 捕获当前 owner，返回的执行器可在异步续体里重新进入该 owner：
+
+```tsx
+import { captureOwner } from "@kikojs/dom"
+import { effect } from "@kikojs/signal"
+
+async function AsyncCard() {
+  const inOwner = captureOwner()
+  const data = await load()
+  inOwner(() => effect(() => render(data))) // effect 随组件 / 分支 owner 释放
+  return <div>{data.title}</div>
+}
+```
+
+- 没有活跃 owner（模块顶层）时返回的执行器直接调用 `fn`。
+- owner 已释放后重新进入创建的资源会被立即回收（与 `owner.add` 的已释放语义一致）。
+- 仅解决副作用归属，不改变信号恢复契约（`Suspend` 内 `await` 之后创建的 signal 仍不会被同步恢复窗口捕获）。
+
 ## 惰性物化与 children 检查
 
 ```tsx
@@ -141,7 +170,7 @@ function Tabs(props: { active: string; children: unknown }) {
 }
 ```
 
-- `childrenToArray` 展平数组并丢弃 null/undefined/boolean，信号与占位保持不透明（不求值）。
+- `childrenToArray` 展平数组与可迭代对象（字符串除外）并丢弃 null/undefined/boolean，信号与占位保持不透明（不求值）。
 
 ## 父组件按数据选分支 / 费时属性
 

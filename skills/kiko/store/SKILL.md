@@ -61,6 +61,8 @@ const decade = computed(() => Math.floor(store.user.age.get() / 10))
 
 - `createStore` 会对初始输入的普通对象 / 数组做**深克隆**（循环引用重建为循环），因此 `.get()` 的 deepFreeze 不会冻结调用方传入的对象；`ref()` 与不透明终结点（类实例、Date、Map…）按引用保留。
 - 数组写入：索引与 `store.items.length.set(n)` 都受支持（截断/扩展并联动 `length` 与受影响的索引信号）；非索引 key 写入抛 `TypeError`；`push()` / `splice()` 等原生 mutator 明确抛错，请用 `store.items.set([...])`。
+- 不透明终结点（`Map` / `Set` / `Date` / 类实例）与 `ref` 下的值不能按 store 路径下钻：`store.map.get()` 返回整体快照；`store.map.get(key)`、`store.map.set(key, value)` 多参形式会抛 `TypeError`（提示先 `get()` 再调用集合方法，或整体 `set(new Map(...))`）。
+- `delete store.o.x` 不再静默：store 不可变，`delete` 一律抛 `TypeError`；请用 `store.o.set({ ...store.o.get() })` 等整体替换。没有 `produce` / 批量写 API。
 - 旧代理在其路径被裁剪失效后（例如动态 key 被删除、数组缩短）会拒绝读写（`get()` 返回 `undefined`，`set()` 抛错）。
 
 ## 显式桥接：.signal / .get() / .set()

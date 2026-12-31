@@ -28,6 +28,10 @@ const FEATURES = [
     title: "无构建可用",
     text: "配合 htm 与一段胶水代码在运行时翻译 JSX，纯浏览器环境直接使用；React 组件也能通过 ReactPortal 嵌入。",
   },
+  {
+    title: "全栈工具链",
+    text: "@kikojs/app 提供请求级 SSR 与 SSG；kiko CLI 负责 dev/build/start/generate/preview/check；@kikojs/devtools 提供自省与 MCP，@kikojs/testing 提供无头测试，@kikojs/check 做静态检查。",
+  },
 ]
 
 const DOCS = [
@@ -55,6 +59,11 @@ const DOCS = [
     href: "./router.html",
     title: "@kikojs/router",
     text: "声明式路由：路由表、Router / Link / Outlet、hooks、loader / head、守卫、SSR 与水合。",
+  },
+  {
+    href: "./tooling.html",
+    title: "工具链",
+    text: "全栈项目：@kikojs/app（SSR/SSG）、kiko CLI、create-kiko、devtools/MCP、testing 与 check。",
   },
   {
     href: "./examples.html",

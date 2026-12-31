@@ -13,13 +13,14 @@ docs/
 ├── dom.html        @kikojs/dom API 参考
 ├── router.html     @kikojs/router API 参考（组件 / hooks / loader / head / SSR）
 ├── hmr.html        @kikojs/hmr API 参考（独立端点 / 传输 / 状态保留 / Bun、Vite、Node 接入）
+├── tooling.html    全栈工具链：@kikojs/app / CLI / create-kiko / devtools(MCP) / testing / check
 ├── examples.html   示例：实时 demo + 代码 + 本地示例项目
 ├── api.html        旧链接重定向（→ guide.html）
 ├── build.ts        构建脚本
 ├── tsconfig.json   type-check 代码片段与页面（assets/**、src/**）
 ├── package.json    workspace 成员（依赖各 @kikojs/* 包，用于片段类型检查）
 ├── src/
-│   ├── pages/      各页面（guide / tutorial / signal / dom / router / hmr / examples）客户端组件
+│   ├── pages/      各页面（guide / tutorial / signal / dom / router / hmr / tooling / examples）客户端组件
 │   └── ...         共享组件（Layout / Toc / Code / 实时 demo）
 ├── design/         设计记录（见下方「设计记录」）
 └── assets/
@@ -56,14 +57,16 @@ docs/
 - [`design/i18next-integration.md`](./design/i18next-integration.md)：i18next SSR 接入
 - [`design/signal-restore-async.md`](./design/signal-restore-async.md)：异步边界后的信号恢复
 - [`design/signal-state-json-contract.md`](./design/signal-state-json-contract.md)：信号状态 JSON 契约
+- [`design/productivity-loop.md`](./design/productivity-loop.md)：生产力闭环（全栈工具链、check / devtools / testing、路由数据闭环、异步正确性与文档 / skills 同步）
+- [`design/async-suspense-error-boundary.md`](./design/async-suspense-error-boundary.md)：嵌套 Suspense、异步错误边界与 SSR / 水合异步语义
 
 ## 给 AI Agent 的 Skills
 
 仓库根目录的 [`skills/kiko/`](../skills/kiko/) 提供 Agent Skills 格式的 kiko 使用技能。
 修改 kiko 代码或编写 kiko 示例前，先读取入口
 [`skills/kiko/SKILL.md`](../skills/kiko/SKILL.md)，再按任务进入对应子技能
-（`signals` / `store` / `async` / `dom-rendering` / `control-flow` / `ssr` / `router` / `hmr`）。
-行为、API 或文档变更时，同步更新受影响的 skill。
+（`signals` / `store` / `async` / `dom-rendering` / `control-flow` / `ssr` / `router` / `hmr` /
+`testing` / `app` / `check`）。行为、API 或文档变更时，同步更新受影响的 skill。
 
 ## 本地开发
 

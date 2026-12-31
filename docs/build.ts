@@ -23,6 +23,7 @@ const htmlEntries = [
   "dom.html",
   "router.html",
   "hmr.html",
+  "tooling.html",
   "api.html",
   "examples.html",
 ]

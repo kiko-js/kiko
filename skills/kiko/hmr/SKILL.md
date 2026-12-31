@@ -16,6 +16,8 @@ requires:
 
 把 HMR 拆成**通用核心** + **接入方式**。核心 Hub 不解析请求路径、不认传输、不依赖框架，只依赖 Fetch API（`Request` / `Response` / `ReadableStream`）；更新事件由宿主 `publish()` 推入。浏览器连到 `/hmr`（路径可配），SSE 或 WebSocket 接收更新；组件被改写为注册表包装，原地热替换且状态保留。
 
+> **与 `kiko dev` 的区别**：`@kikojs/cli` 的 `kiko dev` 目前只做 **SSE 整页 reload**（`/__kiko/hmr` 由 CLI 自己拦截，并通过 `@kikojs/hmr/watcher` 监听文件；HTML 注入 devtools overlay，失配上报到 `/__kiko/mismatches`），**不是**组件级状态保留 HMR。需要组件原位热替换时使用本技能的 Bun 插件 / `createBunHmr`、Vite 插件或 Node 接入；`kiko start` 默认不暴露 `/__kiko/*`（`--devtools` / `KIKO_DEVTOOLS=1` 才开启）。全栈项目约定见 `kiko/app`。
+
 ## 入口
 
 | 入口                    | 内容                                                                                                |
@@ -158,6 +160,7 @@ client.close()
 
 - `examples/hmr-spa`（`bun run dev`，默认 `http://localhost:3003`）：纯前端 SPA，编辑组件文件热替换且计数保留、编辑模块信号文件身份保留、编辑顶层组件子实例按创建序认领。
 - `examples/hmr-fullstack`（`bun run dev` → `bun --hot server.tsx`，默认 `http://localhost:3004`）：客户端热替换保留状态 + 服务端模块软重载，服务端文件变化经独立 `/hmr` 端点广播 `reload` 触发整页刷新。
+- `examples/fullstack`（`kiko dev` → 默认 `http://localhost:3000`）：CLI 驱动的全栈项目（SSR / loader / action / 水合 / SSG / devtools），开发期只有整页 reload；可作为与上述组件级 HMR 方案的对照。
 - Vite 接入示例片段见 `docs/assets/snippets/hmr-vite.ts`；Tailwind 指南见 `docs/src/pages/guide.tsx` 的 Tailwind CSS 章节。
 
 API 参考见 `docs/src/pages/hmr.tsx`。

@@ -25,6 +25,7 @@ const TOC: TocItem[] = [
       { id: "renderapi", label: "render" },
       { id: "ref", label: "ref 清理" },
       { id: "onmount", label: "onMount" },
+      { id: "captureowner", label: "captureOwner" },
       { id: "realize", label: "realize 显式物化" },
       { id: "portal", label: "createPortal" },
     ],
@@ -189,9 +190,15 @@ render(
             </tr>
             <tr>
               <td>
-                <code>children</code> 为 <code>Array</code>
+                <code>children</code> 为 <code>Array</code> 或可迭代对象（<code>Set</code> /
+                Generator 等）
               </td>
-              <td>递归处理。</td>
+              <td>
+                与数组一样递归展开（字符串仍按文本）；<code>null</code> / <code>undefined</code> /
+                布尔值跳过；普通对象 child 抛 <code>TypeError</code>（带自定义{" "}
+                <code>toString()</code>
+                的对象仍按文本）。<code>childrenToArray</code> 与 SSR 行为一致。
+              </td>
             </tr>
             <tr>
               <td>
@@ -227,15 +234,46 @@ render(
                 等）直接 <code>addEventListener</code>；值为 signal
                 时变化自动替换/移除监听器（不泄漏）。委托 handler 的 <code>e.currentTarget</code>{" "}
                 是持有该 handler 的元素（调用期间临时遮蔽、之后恢复）；直接（非委托）监听器在
-                节点清理时一并移除。
+                节点清理时一并移除。自定义事件（<code>onMyEvent</code>）保留大小写并始终直连监听
+                （可用 <code>CustomEvent(&quot;MyEvent&quot;)</code> 触发，裸 <code>jsx</code>{" "}
+                元素也生效）；<code>onMyEventCapture</code> 走捕获阶段。
               </td>
             </tr>
             <tr>
               <td>
-                <code>className</code>
+                <code>class</code> / <code>className</code>
               </td>
               <td>
-                映射到 <code>class</code> 属性。
+                接受字符串、数字、嵌套数组、以 truthy 值为准的对象（
+                <code>{"{ active: true, off: false }"}</code>） 与 <code>null</code> /{" "}
+                <code>undefined</code> / 布尔；统一归一化为单个空格分隔字符串
+                （折叠空白），空结果省略/移除属性。客户端、SVG、字符串 SSR、流式 SSR 与 signal
+                绑定输出一致。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>innerHTML</code>
+              </td>
+              <td>
+                <strong>原始 HTML 内容槽</strong>（不是属性）：SSR
+                不输出属性、把值原样作为元素内容； 客户端用 IDL <code>innerHTML</code>{" "}
+                赋值。声明即接管内容槽（即使值为 <code>null</code> / <code>undefined</code> /{" "}
+                <code>false</code>）并忽略 <code>children</code>；signal 形式客户端响应式重写、SSR
+                取当前快照；raw-text 元素 （<code>script</code> 等）防结束标签注入；水合时跳过
+                children 对齐与多余节点判定。 内容不转义（等同 <code>el.innerHTML = value</code>
+                ）——绝不传未净化用户输入， 普通 children 文本仍自动转义。
+              </td>
+            </tr>
+            <tr>
+              <td>JSX 类型扩展</td>
+              <td>
+                <code>form</code> / <code>input</code> / <code>textarea</code> / <code>select</code>{" "}
+                /<code>option</code> / <code>button</code> / <code>img</code>{" "}
+                与常见全局属性已补全；没有宽泛 的 <code>[key: string]: unknown</code> 索引签名（
+                <code>key</code> 仍被拒绝）。自定义标签 / 属性用模块声明合并扩展{" "}
+                <code>HTMLAttributes</code> / <code>HTMLIntrinsicElements</code>；自定义{" "}
+                <code>on*</code> 由受约束的索引接受，已知 事件签名保持严格。
               </td>
             </tr>
             <tr>
@@ -359,6 +397,25 @@ render(
           直接调用）时仍会运行，但返回的清理没有归属，需要自行处理。
         </p>
         <CodeBlock src="./assets/snippets/dom-onmount.tsx" lang="tsx" />
+        <h3 id="captureowner">captureOwner — await 后回到原 owner</h3>
+        <p>
+          浏览器没有 async context：<code>await</code> 之后创建的 <code>effect</code> /{" "}
+          <code>createResource</code> / <code>onCleanup</code> 不会自动归属组件。
+          <code>captureOwner()</code> 捕获当前 owner 并返回一个执行器，在异步续体中通过它运行即可
+          重新进入原 owner（owner 已释放时创建的资源立即回收；模块顶层无 owner 时直接调用）：
+        </p>
+        <Code
+          lang="tsx"
+          code={`import { captureOwner } from "@kikojs/dom"
+import { effect } from "@kikojs/signal"
+
+async function AsyncCard() {
+  const inOwner = captureOwner()
+  const data = await load()
+  inOwner(() => effect(() => render(data))) // 随组件 / 分支 owner 释放
+  return <div>{data.title}</div>
+}`}
+        />
         <h3 id="realize">realize — 显式物化</h3>
         <p>
           组件的 JSX 在放进页面时才真正创建。需要节点对象本身时用
@@ -570,8 +627,11 @@ render(<Card ref={node => console.log(node)} />, container)`}
           </tbody>
         </table>
         <p class="note">
-          只捕获渲染路径中的同步错误；事件处理器等异步回调中的错误通过宿主 <code>reportError</code>{" "}
-          上报，不会被捕获。
+          捕获渲染路径的同步错误与异步路径错误：<code>Suspend</code> / 嵌套异步组件 promise reject、
+          解析内容求值抛错，都会沿 owner 链交给最近的 <code>ErrorBoundary</code>，并可{" "}
+          <code>reset</code> 重试。事件处理器 / 普通异步回调中抛出的错误仍不捕获，通过宿主{" "}
+          <code>reportError</code> 上报； 边界已卸载或已处于错误态时不再接管异步错误（调用方退回{" "}
+          <code>reportError</code> 并保持 fallback）。
         </p>
         <p class="note">
           JSX 写法传入的是惰性组件占位：组件体在 computed 之外物化并缓存，组件体内读取的 signal
@@ -618,10 +678,12 @@ render(<Card ref={node => console.log(node)} />, container)`}
         </table>
         <p>
           当 <code>children</code> 为 Promise（或包含 Promise 的数组）时，先渲染{" "}
-          <code>fallback</code>
-          ，全部 resolve 后切换到实际内容；多个 Promise 通过
-          <code>Promise.all</code> 等待，任一 reject 时通过 <code>reportError</code> 上报并保持
-          fallback。
+          <code>fallback</code>，全部 resolve 后切换到实际内容。<strong>嵌套异步组件</strong>（元素
+          / 数组 / 嵌套数组里的异步组件或 <code>lazy</code>）同样被收集：每个未决 promise 先在原位放
+          注释占位锚点，全部 settle 后原位替换并整批换入（期间保留 fallback）；旧代际的节点与 effect
+          随代际 owner 释放；已 resolve 的异步组件按占位缓存复用。任一 promise reject
+          时：若存在未失效的 <code>ErrorBoundary</code> 则由它接管（fallback / onError / reset），
+          否则 <code>reportError</code> 并保持 fallback。
         </p>
         <p>
           <code>children</code> 也可以是<strong>信号</strong>
@@ -865,10 +927,20 @@ render(<Card ref={node => console.log(node)} />, container)`}
             与信号一样可作为绑定与 <code>Show</code> / <code>For</code> 的源。
           </li>
           <li>
-            <strong>Suspend / lazy：</strong>模块内容在客户端构建后整体换入，内部绑定随之
-            生效；未加载完前保留 SSR 内容（无闪烁）。流式 SSR 落在 fallback 区段时，
-            水合剥离区段标记并忽略流式传输的 <code>&lt;template data-kiko-suspend&gt;</code> /
-            替换脚本，再按同样的客户端逻辑换入内容。
+            <strong>Suspend / lazy：</strong>水合端用异步探针按 SSR 文档序执行惰性组件（不消费游标、
+            不建 DOM）收集 promise；全部已 resolve 时直接采纳，未决时先保留 SSR / fallback 内容，
+            settle 后换入；嵌套异步组件同样原位对齐。流式 SSR 落在 fallback 区段时，水合剥离区段
+            标记并忽略流式传输的 <code>&lt;template data-kiko-suspend&gt;</code> /
+            替换脚本，再按同样 的客户端逻辑换入内容。
+          </li>
+          <li>
+            <strong>ErrorBoundary：</strong>同步渲染错误与异步路径（Suspend reject）由最近边界接管，
+            <code>reset</code> 可重试异步 children。
+          </li>
+          <li>
+            <strong>innerHTML / 可迭代 children / class：</strong>声明了 <code>innerHTML</code>{" "}
+            的元素 由该 prop 接管内容槽（跳过 children 采纳与多余节点判定）；可迭代 children、class
+            数组 / 对象与自定义事件客户端与 SSR 输出一致。
           </li>
           <li>
             <strong>Style：</strong>保留 SSR 输出的 <code>&lt;style&gt;</code> 元素与 祖先上的 scope

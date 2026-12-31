@@ -4,7 +4,26 @@
     "lib": ["ESNext", "DOM"],
     "jsx": "react-jsx",
     "jsxImportSource": "@kikojs/dom",
-    "noEmit": true
+    "noEmit": true,
+    // Same source-level workspace resolution as the root tsconfig, plus the
+    // new tool-chain packages so docs snippets can import them directly.
+    "paths": {
+      "@kikojs/app": ["../packages/app/src/index.ts"],
+      "@kikojs/check": ["../packages/check/src/index.ts"],
+      "@kikojs/cli": ["../packages/cli/src/index.ts"],
+      "@kikojs/devtools": ["../packages/devtools/src/index.ts"],
+      "@kikojs/dom": ["../packages/dom/src/index.ts"],
+      "@kikojs/dom/jsx-dev-runtime": ["../packages/dom/src/jsx-runtime.ts"],
+      "@kikojs/dom/*": ["../packages/dom/src/*"],
+      "@kikojs/hmr": ["../packages/hmr/src/index.ts"],
+      "@kikojs/hmr/*": ["../packages/hmr/src/*"],
+      "@kikojs/router": ["../packages/router/src/index.ts"],
+      "@kikojs/router/*": ["../packages/router/src/*"],
+      "@kikojs/signal": ["../packages/signal/src/index.ts"],
+      "@kikojs/signal/*": ["../packages/signal/src/*"],
+      "@kikojs/testing": ["../packages/testing/src/index.ts"],
+      "@kikojs/testing/*": ["../packages/testing/src/*"]
+    }
   },
   "include": ["assets/**/*.ts", "assets/**/*.tsx", "src/**/*.ts", "src/**/*.tsx"]
 }

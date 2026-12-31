@@ -137,6 +137,17 @@ render(
               <code>bun run dev</code>
             </td>
           </tr>
+          <tr>
+            <td>
+              <code>examples/fullstack</code>
+            </td>
+            <td>
+              全栈应用：kiko CLI + @kikojs/app（loader / action / SSR / 水合 / SSG / devtools）
+            </td>
+            <td>
+              <code>bun run dev</code> / <code>bun run generate</code>
+            </td>
+          </tr>
         </tbody>
       </table>
     </section>

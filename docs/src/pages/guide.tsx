@@ -68,7 +68,7 @@ render(
 
       <section id="install" class="api-section">
         <h2>安装</h2>
-        <p>kiko 由两个核心包组成，按需安装：</p>
+        <p>kiko 的核心是两个包，按需安装；全栈与工具链包按项目需要添加：</p>
         <CodeBlock src="./assets/snippets/install.sh" lang="shell" />
         <ul style="color: var(--muted)">
           <li>
@@ -78,6 +78,27 @@ render(
           <li>
             <code>@kikojs/dom</code> — JSX 工厂、render、Show / For / Style / htm 等 DOM 能力。
             <strong>不依赖</strong> @kikojs/signal，自包含。
+          </li>
+          <li>
+            <code>@kikojs/router</code> — 声明式路由与 loader / action / head / 错误态。
+          </li>
+        </ul>
+        <p>
+          要搭全栈应用或使用工具链，再安装对应的包（详见 <a href="./tooling.html">工具链页</a>）：
+        </p>
+        <CodeBlock src="./assets/snippets/tooling-install.sh" lang="shell" />
+        <ul style="color: var(--muted)">
+          <li>
+            <code>@kikojs/app</code> + <code>@kikojs/cli</code> — 请求级 SSR / SSG 与
+            <code>kiko dev/build/start/generate/preview/check</code>；<code>create-kiko</code>{" "}
+            可生成模板。
+          </li>
+          <li>
+            <code>@kikojs/devtools</code> — 开发期自省端点与 MCP；<code>kiko dev</code> 自动接入。
+          </li>
+          <li>
+            <code>@kikojs/check</code> — 静态检查 React 习惯反例；<code>@kikojs/testing</code> —
+            无头测试（mount / renderHTML / hydrateStrict）。
           </li>
         </ul>
         <p class="note">
@@ -535,9 +556,20 @@ render(
         <h3>路由</h3>
         <p>
           <a href="./router.html">@kikojs/router</a> 是基于 signal 的声明式路由：路由表 + Router /
-          Link / Outlet 组件，支持嵌套、动态参数、loader / head / 状态码、守卫、重定向、SSR 与水合。
+          Link / Outlet 组件，支持嵌套、动态参数、loader / action / head / 状态码、errorComponent
+          错误态、invalidate / prefetch、守卫、重定向、SSR 与水合。
         </p>
         <CodeBlock src="./assets/snippets/router-basic.tsx" lang="tsx" />
+        <h3>全栈与工具链</h3>
+        <p>
+          <a href="./tooling.html">@kikojs/app + kiko CLI</a> 把路由数据层 / head / 状态码与
+          <code>@kikojs/dom/server</code> 串成请求级 SSR handler，并用同一 handler 做 SSG 预渲染；
+          <code>create-kiko</code> 可生成 <code>ssr</code> / <code>spa</code> 模板。开发期用
+          <code>kiko dev</code>（整页 reload + <code>/__kiko/*</code> 自省 / MCP），测试用
+          <code>@kikojs/testing</code>，静态检查用 <code>kiko-check</code>。完整说明见
+          <a href="./tooling.html">工具链页</a>。
+        </p>
+        <CodeBlock src="./assets/snippets/tooling-fullstack.sh" lang="shell" />
         <h3>热更新</h3>
         <p>
           <a href="./hmr.html">@kikojs/hmr</a> 提供 React Fast Refresh 语义的 HMR：Bun（打包插件 +{" "}
@@ -589,6 +621,10 @@ render(
           <li>
             <code>examples/react-portal</code> — React 桥接
           </li>
+          <li>
+            <code>examples/fullstack</code> — 全栈应用：kiko CLI + app（loader / action / SSR / 水合
+            / SSG / devtools）
+          </li>
         </ul>
       </section>
 
@@ -607,6 +643,10 @@ render(
           </li>
           <li>
             <a href="./hmr.html">@kikojs/hmr API 参考</a> — 独立端点、传输与状态保留
+          </li>
+          <li>
+            <a href="./tooling.html">工具链</a> — @kikojs/app、kiko CLI、devtools/MCP、testing 与
+            check
           </li>
           <li>
             <a href="./examples.html">示例页</a> — 可运行代码与实时 demo

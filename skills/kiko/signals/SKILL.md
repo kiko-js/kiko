@@ -23,7 +23,7 @@ import { createSignal, isSignal } from "@kikojs/signal"
 const count = createSignal(0) // Signal.State<number>
 count.get() // 0
 count.set(1)
-count.set(v => v + 1) // 函数式写：基于当前值
+count.set(count.get() + 1) // Signal.State 不支持函数式更新：set(v => ...) 会把函数当值存进去
 
 isSignal(count) // true；同时识别 State、Computed 与 kiko 响应式节点
 ```

@@ -21,7 +21,11 @@ const TOC: TocItem[] = [
     ],
   },
   { id: "hooks", label: "Hooks" },
-  { id: "data", label: "数据加载与 head" },
+  {
+    id: "data",
+    label: "数据加载、action 与错误态",
+    children: [{ id: "actions", label: "action / submit / navigation" }],
+  },
   { id: "guards", label: "守卫" },
   { id: "history", label: "History" },
   { id: "ssr", label: "SSR 与水合" },
@@ -212,12 +216,25 @@ render(
             </tr>
             <tr>
               <td>
-                <code>loaderData / head</code>
+                <code>loaderData / head / actionData / actionError / errors</code>
               </td>
               <td>signal</td>
               <td>
-                当前匹配链的 loader 数据（按匹配深度下标）与合并后的 head 描述（
-                <code>Signal.State</code>）。
+                当前匹配链的 loader 数据（按匹配深度下标）、合并后的 head 描述、最近一次 action 数据
+                / 错误，以及按匹配深度记录的错误数组（无错为 <code>null</code>）；均为{""}
+                <code>Signal.State</code>。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>navigation</code>
+              </td>
+              <td>signal</td>
+              <td>
+                <code>Signal.Computed&lt;'idle' | 'loading' | 'submitting'&gt;</code>
+                ：初始加载与普通导航 为 <code>loading</code>，表单提交全程为 <code>submitting</code>
+                ，空闲为
+                <code>idle</code>。
               </td>
             </tr>
             <tr>
@@ -246,6 +263,29 @@ render(
               </td>
               <td>方法</td>
               <td>编程式导航。</td>
+            </tr>
+            <tr>
+              <td>
+                <code>submit(to, options?)</code>
+              </td>
+              <td>方法</td>
+              <td>
+                表单提交：<code>submitting</code> → 守卫 → leaf action → redirect/notFound →
+                重跑目标链 loader → 提交 URL / location / afterEach → <code>idle</code>；返回{" "}
+                <code>SubmitResult</code>（
+                <code>{"{ status, location, actionData, actionError }"}</code>）。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>invalidate() / prefetch(to)</code>
+              </td>
+              <td>方法</td>
+              <td>
+                <code>invalidate()</code> 原地重跑当前匹配链 loader（不重建组件、不跑守卫 /
+                afterEach）；
+                <code>prefetch(to)</code> 预取目标链 loader（fullPath 消耗式缓存，失败不抛出）。
+              </td>
             </tr>
             <tr>
               <td>
@@ -606,6 +646,57 @@ render(
             </tr>
             <tr>
               <td>
+                <code>useNavigation()</code>
+              </td>
+              <td>
+                <code>ReactiveSnapshot&lt;{"'idle' | 'loading' | 'submitting'"}&gt;</code>
+              </td>
+              <td>
+                当前导航状态（表单提交全程为 <code>submitting</code>）。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>useSubmit()</code>
+              </td>
+              <td>
+                <code>{"(to, options?) => Promise<SubmitResult>"}</code>
+              </td>
+              <td>绑定当前 router 的表单提交函数。</td>
+            </tr>
+            <tr>
+              <td>
+                <code>useActionData&lt;T&gt;()</code>
+              </td>
+              <td>
+                <code>{"ReactiveSnapshot<T | undefined>"}</code>
+              </td>
+              <td>
+                最近一次 action 成功返回的数据（普通导航后为 <code>undefined</code>）。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>useActionError&lt;T&gt;()</code>
+              </td>
+              <td>
+                <code>{"ReactiveSnapshot<T | null>"}</code>
+              </td>
+              <td>
+                最近一次 action 抛出的非控制流错误（无错为 <code>null</code>）。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>useRouteError(index?)</code>
+              </td>
+              <td>
+                <code>{"ReactiveSnapshot<T | null>"}</code>
+              </td>
+              <td>当前 / 指定匹配深度的 loader / action 错误。</td>
+            </tr>
+            <tr>
+              <td>
                 <code>useIsActive(to, {"{ exact? }"})</code>
               </td>
               <td>
@@ -644,11 +735,12 @@ render(
       </section>
 
       <section id="data" class="api-section">
-        <h2>数据加载与 head</h2>
+        <h2>数据加载、action 与错误态</h2>
         <p>
-          路由记录提供 <code>loader</code>、<code>head</code> 与 <code>status</code>，把数据获取、
-          文档 head 与 HTTP 状态纳入路由生命周期。loader 在导航提交前并行执行并阻塞本次导航（旧页面
-          保持可见）；参数 / query 变化会重新执行 loader 并原地更新快照，而组件函数只执行一次。
+          路由记录提供 <code>loader</code> / <code>action</code> / <code>errorComponent</code> /{" "}
+          <code>head</code> 与 <code>status</code>，把数据获取、表单提交、错误态、文档 head 与 HTTP
+          状态纳入路由生命周期。loader 在导航提交前并行执行并阻塞本次导航（旧页面保持可见）；参数 /
+          query 变化会重新执行 loader 并原地更新快照，而组件函数只执行一次。
         </p>
         <CodeBlock src="./assets/snippets/router-data.tsx" lang="tsx" />
         <table>
@@ -669,6 +761,34 @@ render(
                 abort；可抛出或返回 <code>redirect()</code> / <code>redirectReplace()</code> /{" "}
                 <code>notFound(data?)</code>。 结果按匹配深度存入 <code>router.loaderData</code>
                 ，通过 <code>useLoaderData()</code> 读取。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>action</code>
+              </td>
+              <td>
+                接收 <code>{"{ request, params, query, location, route, router, signal }"}</code>
+                ；在 <code>router.submit</code> / <code>useSubmit</code> 时由目标匹配链
+                <strong>最深层（leaf）</strong>路由执行， 之后重跑目标链 loader。{""}
+                <code>request</code> 由 router 按目标 URL 构造（<code>origin</code> +{" "}
+                <code>base</code> +<code>fullPath</code>；SSR 默认 <code>http://localhost</code>
+                ），支持 <code>await ctx.request.formData()</code>。返回值写入{" "}
+                <code>router.actionData</code>； <code>redirect()</code> / <code>notFound()</code>{" "}
+                只有作为 helper 描述符（返回值或抛出）才走控制流。
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>errorComponent</code>
+              </td>
+              <td>
+                该匹配深度存在 loader / action 错误时由 <code>{"<Outlet>"}</code> 渲染，{""}
+                <code>ctx = {"{ error, route, params, query, location, router, reset }"}</code>（
+                <code>error</code> /<code>params</code> / <code>query</code> / <code>location</code>{" "}
+                为响应式快照）；<code>reset()</code> 清除本层及更深错误并重跑 loader。未定义{" "}
+                <code>errorComponent</code> 时仍渲染路由组件（错误可在 <code>router.errors</code> /
+                <code>useRouteError()</code> 中读取）。
               </td>
             </tr>
             <tr>
@@ -699,8 +819,49 @@ render(
           <code>.get()</code>， 字段读取仍是时点快照。初始路由带 loader 时，
           <code>{"<Outlet>"}</code> 会等数据落定后再执行路由组件。loader 抛出{" "}
           <code>notFound()</code> 时以 404 落定并渲染 catch-all，同时保留布局前缀的 loader 数据；
-          <code>redirect()</code> 会作废其它 loader 并重新完整跑守卫链。
+          <code>redirect()</code> 会作废其它 loader 并重新完整跑守卫链。loader 抛出非控制流错误会
+          记录到 <code>router.errors[index]</code> 并 <code>reportError</code>，导航仍提交
+          location。
         </div>
+        <h3 id="actions">action / submit / navigation</h3>
+        <p>
+          表单提交用 <code>useSubmit()</code>（或 <code>router.submit(to, options?)</code>）：流程为{" "}
+          <code>navigation = submitting</code> → 守卫 → 目标 leaf 路由的 <code>action</code>（leaf
+          无 action 跳过）→ redirect / notFound 处理 → 重跑目标链 loader → 提交 URL / location /
+          afterEach → <code>idle</code>。options 支持 <code>method</code>（默认 POST）、
+          <code>formData</code>（<code>FormData</code> 或普通对象：数组重复 append、
+          <code>undefined</code> 跳过）、
+          <code>headers</code>、<code>replace</code>、<code>state</code>；返回{" "}
+          <code>SubmitResult</code>（<code>status: "committed" | "blocked" | "stale"</code>）。同
+          URL 提交且未 <code>replace</code> 不新增历史条目。
+        </p>
+        <CodeBlock src="./assets/snippets/router-actions.tsx" lang="tsx" />
+        <p class="note">
+          <strong>控制流区别</strong>：action <strong>返回值</strong>中只有 <code>redirect()</code>{" "}
+          /<code>redirectReplace()</code> / <code>notFound()</code> helper 描述符才算控制流——恰好含{" "}
+          <code>path</code> 字段的普通对象仍是 <code>actionData</code>；<strong>抛出</strong>
+          的结构同形对象按控制流处理。
+          <code>action</code> 非控制流抛错写入 <code>router.actionError</code> 与{" "}
+          <code>router.errors[leafIndex]</code>； 普通导航与提交会清除 action 状态，
+          <code>invalidate()</code> 保留。SSR 可在 <code>await router.ready</code>
+          后直接 <code>await router.submit(...)</code> 再渲染。
+        </p>
+        <p>
+          <strong>invalidate / prefetch</strong>：<code>await router.invalidate()</code>{" "}
+          重新执行当前 URL 匹配链 loader 并提交新数据（保留 location / state 与组件实例、不跑守卫 /
+          afterEach；更新 loaderData / head / errors / notFound；期间{" "}
+          <code>navigation = loading</code>；清空 prefetch 缓存）。
+          <code>await router.prefetch(to)</code> 预取目标链 loader：缓存键为含 query / hash 的{" "}
+          <code>fullPath</code>（不含 state），结果缓存整条 data phase
+          供下一次同路径导航复用一次（消耗后删除； 不执行 loader / 函数 head）；并发去重、在途
+          prefetch 会被同路径导航等待复用；失败不抛出并丢弃缓存； 带 action 的 submit
+          不使用并作废目标缓存；SSR 下为无操作。
+        </p>
+        <p>
+          <strong>hash 自动滚动</strong>：未配置 <code>scrollBehavior</code> 且导航目标带{" "}
+          <code>#id</code> 时， 提交后下一帧查找 <code>#id</code> 并 <code>scrollIntoView</code>
+          （找不到忽略；SSR 无操作）；配置了 <code>scrollBehavior</code> 时完全由钩子接管。
+        </p>
         <p class="note">
           SSR 时用 <code>serializeRouterData(router)</code> 生成 <code>RouterHydrationData</code>，
           <code>renderRouterDataScript(router)</code>（或{" "}
@@ -818,14 +979,26 @@ render(
           输出为空。并发请求不要使用模块级 <code>setActiveRouter</code>。
         </p>
         <CodeBlock src="./assets/snippets/router-ssr.tsx" lang="tsx" />
+        <ul style="color: var(--muted); margin-bottom: 22px">
+          <li>
+            <strong>错误 / action 状态：</strong>
+            <code>await router.ready</code> 后 <code>{"<Outlet>"}</code>
+            会在 loader / action 错误深度渲染 <code>errorComponent</code>；loader 抛{" "}
+            <code>notFound()</code> 仍走 catch-all 且 <code>ready.status === 404</code>。服务端可在
+            ready 后直接 <code>await router.submit(...)</code> 执行 action 再渲染，
+            <code>useActionData()</code>
+            可取到数据；<code>serializeRouterData</code> 在存在错误 / action
+            状态时输出可选字段供客户端水合采用。
+          </li>
+        </ul>
         <div class="note">
           客户端用 <code>hydrate</code> 直接采纳 SSR 产物：<code>{"<Router>"}</code>{" "}
           在渲染帧内解析自身，<code>Outlet</code> 采纳当前路由内容并建立后续导航锚点。客户端按真实
           URL 重建 router，路由表需与服务端一致；<code>#kiko-router-data</code> 或{" "}
-          <code>hydrationData</code> 提供 loader 数据 / head / status，匹配链一致时跳过重复
-          loader。SSR 显式传 <code>{"<Outlet router={router} />"}</code>{" "}
-          也可（嵌套布局自动向子级传递），但 <code>Link</code> 与 hooks 建议统一走{" "}
-          <code>withSSRRouter</code>。
+          <code>hydrationData</code> 提供 loader 数据 / head / status（以及存在时的 errors /
+          actionData / actionError），匹配链一致时跳过重复 loader。SSR 显式传{" "}
+          <code>{"<Outlet router={router} />"}</code> 也可（嵌套布局自动向子级传递），但{" "}
+          <code>Link</code> 与 hooks 建议统一走 <code>withSSRRouter</code>。
         </div>
       </section>
 
@@ -941,7 +1114,7 @@ render(
               </td>
               <td>
                 生成 <code>RouterHydrationData</code>（location / matched / loader 数据 / status /
-                head / notFound）。
+                head / notFound；存在时附带 errors / actionData / actionError）。
               </td>
             </tr>
             <tr>
