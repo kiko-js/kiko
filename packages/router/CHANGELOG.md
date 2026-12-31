@@ -1,5 +1,18 @@
 # @kikojs/router
 
+## 0.7.0
+
+### Minor Changes
+
+- - **router**: add actions, navigation state, error components, invalidation and prefetch (0b56dd4)
+
+### Patch Changes
+
+- Updated dependencies
+- Updated dependencies
+  - @kikojs/dom@0.8.0
+  - @kikojs/signal@0.4.0
+
 ## 0.6.1
 
 ### Patch Changes
