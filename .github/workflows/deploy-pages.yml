@@ -26,7 +26,7 @@ jobs:
         with:
           # Pinned to match packageManager; floating "1.x" cache keys can
           # restore a stale binary.
-          bun-version: 1.4.1
+          bun-version: 1.5.0
           cache: true
 
       - name: Install dependencies
