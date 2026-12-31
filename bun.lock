@@ -39,6 +39,17 @@
         "@kikojs/signal": "workspace:*",
       },
     },
+    "examples/fullstack": {
+      "name": "fullstack",
+      "version": "0.0.0",
+      "dependencies": {
+        "@kikojs/app": "workspace:*",
+        "@kikojs/cli": "workspace:*",
+        "@kikojs/dom": "workspace:*",
+        "@kikojs/router": "workspace:*",
+        "@kikojs/signal": "workspace:*",
+      },
+    },
     "examples/hmr-fullstack": {
       "name": "hmr-fullstack",
       "dependencies": {
@@ -97,6 +108,18 @@
         "@kikojs/signal": "workspace:*",
       },
     },
+    "packages/app": {
+      "name": "@kikojs/app",
+      "version": "0.1.0",
+      "dependencies": {
+        "@kikojs/dom": "^0.7.0",
+        "@kikojs/router": "^0.6.1",
+        "@kikojs/signal": "^0.3.0",
+      },
+      "peerDependencies": {
+        "signal-polyfill": "^0.2.0",
+      },
+    },
     "packages/benchmark": {
       "name": "@kikojs/benchmark",
       "version": "0.1.0",
@@ -104,6 +127,67 @@
         "@kikojs/signal": "workspace:*",
         "immer": "^11.1.15",
       },
+    },
+    "packages/check": {
+      "name": "@kikojs/check",
+      "version": "0.1.0",
+      "bin": {
+        "kiko-check": "./dist/cli.js",
+      },
+      "dependencies": {
+        "oxc-parser": "^0.148.0",
+      },
+      "peerDependencies": {
+        "typescript": ">=5.0",
+      },
+      "optionalPeers": [
+        "typescript",
+      ],
+    },
+    "packages/cli": {
+      "name": "@kikojs/cli",
+      "version": "0.1.0",
+      "bin": {
+        "kiko": "./dist/cli.js",
+      },
+      "dependencies": {
+        "@kikojs/app": "^0.1.0",
+        "@kikojs/check": "^0.1.0",
+        "@kikojs/devtools": "^0.1.0",
+        "@kikojs/dom": "^0.7.0",
+        "@kikojs/hmr": "^0.5.0",
+        "@kikojs/router": "^0.6.1",
+        "@kikojs/signal": "^0.3.0",
+      },
+      "peerDependencies": {
+        "signal-polyfill": "^0.2.0",
+      },
+    },
+    "packages/create-kiko": {
+      "name": "create-kiko",
+      "version": "0.1.0",
+      "bin": {
+        "create-kiko": "./dist/cli.js",
+      },
+    },
+    "packages/devtools": {
+      "name": "@kikojs/devtools",
+      "version": "0.1.0",
+      "devDependencies": {
+        "@kikojs/dom": "^0.7.0",
+        "@kikojs/router": "^0.6.1",
+        "@kikojs/signal": "^0.3.0",
+      },
+      "peerDependencies": {
+        "@kikojs/dom": "^0.7.0",
+        "@kikojs/router": "^0.6.1",
+        "@kikojs/signal": "^0.3.0",
+      },
+      "optionalPeers": [
+        "@kikojs/dom",
+        "@kikojs/router",
+        "@kikojs/signal",
+      ],
     },
     "packages/dom": {
       "name": "@kikojs/dom",
@@ -147,7 +231,7 @@
       "name": "@kikojs/router",
       "version": "0.6.1",
       "dependencies": {
-        "@kikojs/dom": "^0.6.0",
+        "@kikojs/dom": "^0.7.0",
         "@kikojs/signal": "^0.3.0",
       },
       "peerDependencies": {
@@ -160,6 +244,25 @@
       "peerDependencies": {
         "signal-polyfill": "^0.2.0",
       },
+    },
+    "packages/testing": {
+      "name": "@kikojs/testing",
+      "version": "0.1.0",
+      "dependencies": {
+        "@kikojs/dom": "^0.7.0",
+        "@kikojs/signal": "^0.3.0",
+        "happy-dom": "^20.14.0",
+      },
+      "devDependencies": {
+        "@kikojs/router": "^0.6.1",
+      },
+      "peerDependencies": {
+        "@kikojs/router": "^0.6.1",
+        "signal-polyfill": "^0.2.0",
+      },
+      "optionalPeers": [
+        "@kikojs/router",
+      ],
     },
   },
   "packages": {
@@ -263,7 +366,15 @@
 
     "@jridgewell/trace-mapping": ["@jridgewell/trace-mapping@0.3.31", "", { "dependencies": { "@jridgewell/resolve-uri": "^3.1.0", "@jridgewell/sourcemap-codec": "^1.4.14" } }, "sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw=="],
 
+    "@kikojs/app": ["@kikojs/app@workspace:packages/app"],
+
     "@kikojs/benchmark": ["@kikojs/benchmark@workspace:packages/benchmark"],
+
+    "@kikojs/check": ["@kikojs/check@workspace:packages/check"],
+
+    "@kikojs/cli": ["@kikojs/cli@workspace:packages/cli"],
+
+    "@kikojs/devtools": ["@kikojs/devtools@workspace:packages/devtools"],
 
     "@kikojs/dom": ["@kikojs/dom@workspace:packages/dom"],
 
@@ -272,6 +383,8 @@
     "@kikojs/router": ["@kikojs/router@workspace:packages/router"],
 
     "@kikojs/signal": ["@kikojs/signal@workspace:packages/signal"],
+
+    "@kikojs/testing": ["@kikojs/testing@workspace:packages/testing"],
 
     "@manypkg/find-root": ["@manypkg/find-root@1.1.0", "", { "dependencies": { "@babel/runtime": "^7.5.5", "@types/node": "^12.7.1", "find-up": "^4.1.0", "fs-extra": "^8.1.0" } }, "sha512-mki5uBvhHzO8kYYix/WRy2WX8S3B5wdVSc9D6KcU5lQNglP2yt58/VfLuAK49glRXChosY8ap2oJ1qgma3GUVA=="],
 
@@ -535,6 +648,8 @@
 
     "chardet": ["chardet@2.2.0", "", {}, "sha512-rddelWYNPRrXq6PtNEN2S3f6t9ILzvqaN5pVgi4kqt9jHQaXIial9PznB5iSPVlQSLNaaH22ItWz3EJtQ10+OA=="],
 
+    "create-kiko": ["create-kiko@workspace:packages/create-kiko"],
+
     "cross-spawn": ["cross-spawn@7.0.6", "", { "dependencies": { "path-key": "^3.1.0", "shebang-command": "^2.0.0", "which": "^2.0.1" } }, "sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA=="],
 
     "csstype": ["csstype@3.2.3", "", {}, "sha512-z1HGKcYy2xA8AGQfwrn0PAy+PB7X/GSj3UVJW9qKyn43xWa+gl5nXmU4qqLMRzWVLFC8KusUX8T/0kCiOYpAIQ=="],
@@ -570,6 +685,8 @@
     "fs-extra": ["fs-extra@7.0.1", "", { "dependencies": { "graceful-fs": "^4.1.2", "jsonfile": "^4.0.0", "universalify": "^0.1.0" } }, "sha512-YJDaCJZEnBmcbw13fvdAM9AwNOJwOzrE4pqMqBq5nFiEqXUqHwlK4B+3pUw6JNvfSPtX05xFHtYy/1ni01eGCw=="],
 
     "fsevents": ["fsevents@2.3.3", "", { "os": "darwin" }, "sha512-5xoDfX+fL7faATnagmWPpbFtwh/R77WmMMqqHGS65C3vvB0YHrgF+B1YmZ3441tMj5n63k0212XNoJwzlhffQw=="],
+
+    "fullstack": ["fullstack@workspace:examples/fullstack"],
 
     "glob-parent": ["glob-parent@5.1.2", "", { "dependencies": { "is-glob": "^4.0.1" } }, "sha512-AOIgSQCepiJYwP3ARnGx+5VnTu2HBYdzbGP45eLw1vr3zB3vZLeyed1sC9hnbcOc9/SrMyM5RPQrkGz4aS9Zow=="],
 
