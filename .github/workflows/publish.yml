@@ -13,6 +13,7 @@ on:
   pull_request:
     types: [closed]
     branches: [main]
+  workflow_dispatch:
 
 concurrency:
   group: publish
@@ -26,9 +27,11 @@ jobs:
   publish:
     # 只响应版本 PR 的合并；普通 PR 合并进来什么都不做。
     if: >
-      github.event.pull_request.merged == true && (
-        startsWith(github.event.pull_request.title, 'chore: release') ||
-        startsWith(github.event.pull_request.head.ref, 'changeset-release/')
+      github.event_name == 'workflow_dispatch' || (
+        github.event.pull_request.merged == true && (
+          startsWith(github.event.pull_request.title, 'chore: release') ||
+          startsWith(github.event.pull_request.head.ref, 'changeset-release/')
+        )
       )
     name: Publish to npm
     runs-on: ubuntu-latest
@@ -57,6 +60,21 @@ jobs:
           node-version: 24
           registry-url: https://registry.npmjs.org/
 
+      # `changeset publish` publishes packages in parallel. Each package's
+      # prepublishOnly/prepack calls prebuild-deps, so concurrent publishes
+      # rebuild shared in-repo dist/ directories at the same time and can
+      # corrupt an emitting dependency (observed as a router prebuild failure
+      # after dom/signal were already published). `bun run release` builds once
+      # sequentially first; then publish with lifecycle scripts disabled. Tests
+      # are gated by CI on the release PR; the manifest guard runs separately.
+      - name: Check publish manifests
+        run: |
+          for dir in packages/*; do
+            if [ -f "$dir/package.json" ]; then
+              (cd "$dir" && bun ../../scripts/check-publish.ts)
+            fi
+          done
+
       - name: Publish to npm
         uses: changesets/action@v1
         with:
@@ -65,3 +83,4 @@ jobs:
           NPM_CONFIG_FETCH_TIMEOUT: "60000" # fail fast on stalled publish requests instead of hanging until the job timeout
           NPM_CONFIG_FETCH_RETRIES: "3"
           NPM_CONFIG_PROVENANCE: "true" # OIDC trusted publishing; no NPM_TOKEN secret needed
+          NPM_CONFIG_IGNORE_SCRIPTS: "true" # release already built everything once; avoid parallel prepack/prepublishOnly rebuild races
