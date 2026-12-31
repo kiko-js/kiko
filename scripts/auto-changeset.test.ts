@@ -88,6 +88,32 @@ const SIGNAL_DOCS: CommitSpec = {
   message: "docs(signal): explain store",
   files: { "packages/signal/src/store.ts": "export const store = 1\n" },
 }
+const NEW_PACKAGES: CommitSpec[] = [
+  {
+    message: "feat(check): add static checker",
+    files: { "packages/check/src/rules.ts": "export const rules = 1\n" },
+  },
+  {
+    message: "feat(app): add request handler",
+    files: { "packages/app/src/request-handler.ts": "export const handler = 1\n" },
+  },
+  {
+    message: "feat(cli): add dev command",
+    files: { "packages/cli/src/commands/dev.ts": "export const dev = 1\n" },
+  },
+  {
+    message: "feat(devtools): add mcp endpoint",
+    files: { "packages/devtools/src/mcp.ts": "export const mcp = 1\n" },
+  },
+  {
+    message: "feat(testing): add mount helper",
+    files: { "packages/testing/src/mount.ts": "export const mount = 1\n" },
+  },
+  {
+    message: "feat(create-kiko): add templates",
+    files: { "packages/create-kiko/templates/ssr/package.json": "{}\n" },
+  },
+]
 
 describe("auto-changeset (temp git repos)", () => {
   it("groups conventional commits by package and picks the highest bump", async () => {
@@ -129,6 +155,26 @@ describe("auto-changeset (temp git repos)", () => {
     }
   })
 
+  it("maps every publishable package introduced by the productivity toolchain", async () => {
+    const { root, hashes } = await createRepo(NEW_PACKAGES)
+    try {
+      const result = runChangeset(root, ["--since", hashes[0]!, "--dry-run"])
+      expect(result.status, result.stderr).toBe(0)
+      for (const pkg of [
+        "@kikojs/check",
+        "@kikojs/app",
+        "@kikojs/cli",
+        "@kikojs/devtools",
+        "@kikojs/testing",
+        "create-kiko",
+      ]) {
+        expect(result.stdout).toContain(`"${pkg}": minor`)
+      }
+    } finally {
+      await removeTempDir(root)
+    }
+  })
+
   it("keeps the highest bump when one package has both feat and fix commits", async () => {
     const { root, hashes } = await createRepo([
       {
@@ -156,6 +202,31 @@ describe("auto-changeset (temp git repos)", () => {
     }
   })
 
+  it("uses a package's latest release tag as its own baseline", async () => {
+    const { root, hashes } = await createRepo([
+      NEW_PACKAGES[0]!,
+      NEW_PACKAGES[5]!,
+      {
+        message: "fix(check): fix a false positive",
+        files: { "packages/check/src/rules.ts": "export const rules = 2\n" },
+      },
+    ])
+    try {
+      // Both new packages shipped at 0.1.0: check at the first commit, create-kiko
+      // at the second. Only the later check fix should produce a changeset.
+      git(root, ["tag", "@kikojs/check@0.1.0", hashes[1]!])
+      git(root, ["tag", "create-kiko@0.1.0", hashes[2]!])
+      const result = runChangeset(root, ["--since", hashes[0]!, "--dry-run"])
+      expect(result.status, result.stderr).toBe(0)
+      expect(result.stdout).toContain('"@kikojs/check": patch')
+      expect(result.stdout).toContain("fix a false positive")
+      expect(result.stdout).not.toContain("add static checker")
+      expect(result.stdout).not.toContain("create-kiko")
+    } finally {
+      await removeTempDir(root)
+    }
+  })
+
   it("skips unknown commit types, non-conventional subjects and root-only changes", async () => {
     const { root, hashes } = await createRepo([
       {
@@ -176,6 +247,35 @@ describe("auto-changeset (temp git repos)", () => {
       expect(result.stdout).not.toContain("@kikojs/hmr")
       expect(result.stdout).not.toContain("unknown prefix")
       expect(result.stdout).not.toContain("plain commit message")
+    } finally {
+      await removeTempDir(root)
+    }
+  })
+
+  it("ignores changelog-only commits so release artifacts do not trigger a release", async () => {
+    const { root, hashes } = await createRepo([
+      {
+        message: "fix(changelog): split auto-generated changesets per package",
+        files: {
+          "packages/dom/CHANGELOG.md": "# Changelog\n",
+          "packages/hmr/CHANGELOG.md": "# Changelog\n",
+        },
+      },
+      {
+        message: "fix(dom): real source change",
+        files: {
+          "packages/dom/CHANGELOG.md": "# Changelog\n",
+          "packages/dom/src/flow.ts": "export const flow = 1\n",
+        },
+      },
+    ])
+    try {
+      const result = runChangeset(root, ["--since", hashes[0]!, "--dry-run"])
+      expect(result.status, result.stderr).toBe(0)
+      expect(result.stdout).toContain('"@kikojs/dom": patch')
+      expect(result.stdout).toContain("real source change")
+      expect(result.stdout).not.toContain("@kikojs/hmr")
+      expect(result.stdout).not.toContain("split auto-generated changesets")
     } finally {
       await removeTempDir(root)
     }

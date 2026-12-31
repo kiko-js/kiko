@@ -13,7 +13,7 @@
  * 一个包一个 changeset 可以保证每个 CHANGELOG 只包含自己的条目。
  */
 
-import { execSync } from "node:child_process"
+import { execFileSync, execSync } from "node:child_process"
 import { writeFileSync } from "node:fs"
 import { join } from "node:path"
 
@@ -25,6 +25,12 @@ const PACKAGE_PATHS: Record<string, string> = {
   "packages/dom": "@kikojs/dom",
   "packages/router": "@kikojs/router",
   "packages/hmr": "@kikojs/hmr",
+  "packages/check": "@kikojs/check",
+  "packages/devtools": "@kikojs/devtools",
+  "packages/testing": "@kikojs/testing",
+  "packages/app": "@kikojs/app",
+  "packages/cli": "@kikojs/cli",
+  "packages/create-kiko": "create-kiko",
 }
 
 // conventional commit 类型 → changeset bump 级别
@@ -120,7 +126,11 @@ function getChangedFiles(hash: string): string[] {
   const out = execSync(`git diff-tree --root --no-commit-id --name-only -r ${hash}`)
     .toString()
     .trim()
-  return out ? out.split("\n") : []
+  // CHANGELOG.md is a release artifact (the previous release's generated
+  // entry), not a package change. A standalone `fix(changelog): ...` commit
+  // must not trigger a new patch release for every package whose changelog
+  // happened to be rewritten.
+  return out ? out.split("\n").filter(file => !file.endsWith("/CHANGELOG.md")) : []
 }
 
 function detectPackage(file: string): string | null {
@@ -128,6 +138,28 @@ function detectPackage(file: string): string | null {
     if (file.startsWith(pkgPath + "/")) return pkgName
   }
   return null
+}
+
+/**
+ * Latest release tag (`<pkg>@<version>`) for a package that is reachable from
+ * HEAD. Changesets creates these tags when it publishes, so they mark the
+ * package's last shipped code even when it was first published manually.
+ */
+function latestReleaseTag(pkg: string): string | null {
+  const out = execSync(`git tag --list "${pkg}@*" --merged HEAD --sort=-creatordate`)
+    .toString()
+    .trim()
+  return out ? out.split("\n")[0]! : null
+}
+
+/** True when `hash` is reachable from `ref` (the ref is that commit or later). */
+function isAncestor(hash: string, ref: string): boolean {
+  try {
+    execFileSync("git", ["merge-base", "--is-ancestor", hash, ref], { stdio: "ignore" })
+    return true
+  } catch {
+    return false
+  }
 }
 
 function bumpLevel(commit: Commit): "major" | "minor" | "patch" {
@@ -151,12 +183,21 @@ function generateChangesets(commits: Commit[]): PackageChangeset[] {
   // 按包分组，取最高 bump 级别
   const pkgBumps = new Map<string, "major" | "minor" | "patch">()
   const pkgCommits = new Map<string, Commit[]>()
+  // 每个包以自己最近的发布 tag 为基线：新包首发（手动 npm publish + tag）后，
+  // 其创建提交不应在下一个 release PR 里再次触发版本提升。
+  const pkgTags = new Map<string, string | null>()
+  function tagFor(pkg: string): string | null {
+    if (!pkgTags.has(pkg)) pkgTags.set(pkg, latestReleaseTag(pkg))
+    return pkgTags.get(pkg)!
+  }
 
   for (const commit of commits) {
     const files = getChangedFiles(commit.hash)
     const pkgs = new Set(files.map(detectPackage).filter((p): p is string => p !== null))
 
     for (const pkg of pkgs) {
+      const tag = tagFor(pkg)
+      if (tag && isAncestor(commit.hash, tag)) continue
       const current = pkgBumps.get(pkg)
       const newLevel = bumpLevel(commit)
       if (!current || levelRank(newLevel) > levelRank(current)) {

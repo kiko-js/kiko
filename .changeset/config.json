@@ -7,8 +7,14 @@
   "access": "public",
   "baseBranch": "main",
   "changedFilePatterns": ["**"],
-  "privatePackages": { "version": false, "tag": false },
+  "privatePackages": {
+    "version": false,
+    "tag": false
+  },
   "updateInternalDependencies": "patch",
   "ignore": ["htm-example", "kiko-docs", "basic", "ssr", "react-portal"],
-  "bumpVersionsWithWorkspaceProtocolOnly": false
+  "bumpVersionsWithWorkspaceProtocolOnly": false,
+  "___experimentalUnsafeOptions_WILL_CHANGE_IN_PATCH": {
+    "onlyUpdatePeerDependentsWhenOutOfRange": true
+  }
 }
