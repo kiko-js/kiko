@@ -149,7 +149,6 @@ describe("auto-changeset (temp git repos)", () => {
       expect(result.status, result.stderr).toBe(0)
       const domLines = result.stdout.split("\n").filter(line => line.includes('"@kikojs/dom"'))
       expect(domLines).toEqual(['"@kikojs/dom": minor'])
-      expect(result.stdout).toContain("### @kikojs/dom (minor)")
       expect(result.stdout).toContain("patch a bug")
       expect(result.stdout).toContain("add a feature")
     } finally {
@@ -189,7 +188,7 @@ describe("auto-changeset (temp git repos)", () => {
       expect(result.status, result.stderr).toBe(0)
       const files = await changesetFiles(root)
       expect(files.length).toBe(1)
-      expect(files[0]).toMatch(/^auto-\d+\.md$/)
+      expect(files[0]).toMatch(/^auto-dom-\d+\.md$/)
       const text = await readFile(join(root, ".changeset", files[0]!), "utf8")
       expect(text).toContain('"@kikojs/dom": minor')
       expect(text).toContain("add cache busting")
@@ -197,6 +196,36 @@ describe("auto-changeset (temp git repos)", () => {
       const parts = text.split("---")
       expect(parts.length).toBeGreaterThanOrEqual(3)
       expect(parts[1]).toContain('"@kikojs/dom": minor')
+    } finally {
+      await removeTempDir(root)
+    }
+  })
+
+  it("writes one changeset per package so changelogs stay package-specific", async () => {
+    const { root, hashes } = await createRepo([DOM_FEAT, ROUTER_FIX, SIGNAL_DOCS])
+    try {
+      const result = runChangeset(root, ["--since", hashes[0]!])
+      expect(result.status, result.stderr).toBe(0)
+      const files = await changesetFiles(root)
+      expect(files.length).toBe(3)
+      expect(files.some(f => /^auto-dom-\d+\.md$/.test(f))).toBe(true)
+      expect(files.some(f => /^auto-router-\d+\.md$/.test(f))).toBe(true)
+      expect(files.some(f => /^auto-signal-\d+\.md$/.test(f))).toBe(true)
+
+      const dom = await readFile(
+        join(
+          root,
+          ".changeset",
+          files.find(f => f.includes("-dom-"))!,
+        ),
+        "utf8",
+      )
+      expect(dom).toContain('"@kikojs/dom": minor')
+      expect(dom).toContain("add cache busting")
+      expect(dom).not.toContain("@kikojs/router")
+      expect(dom).not.toContain("@kikojs/signal")
+      expect(dom).not.toContain("loader rejection")
+      expect(dom).not.toContain("explain store")
     } finally {
       await removeTempDir(root)
     }

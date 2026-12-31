@@ -5,7 +5,12 @@
  *
  * 锚点：最近一次 "chore: release" 发布提交之后的提交才参与生成（无发布
  * 历史时退回最新 tag / 根提交）。解析 conventional commits (feat/fix/...)
- * 并按包路径分组，生成一个 changeset 文件；未识别的 type 会被跳过。
+ * 并按包路径分组，为每个受影响的包生成一个独立的 changeset 文件；未识别的
+ * type 会被跳过。
+ *
+ * changesets 会把一个 changeset 的正文原样写进其中每个包的 CHANGELOG，
+ * 所以"所有包共用一个 changeset"会让每个包的日志都出现其他包的改动。
+ * 一个包一个 changeset 可以保证每个 CHANGELOG 只包含自己的条目。
  */
 
 import { execSync } from "node:child_process"
@@ -136,7 +141,13 @@ function bumpLevel(commit: Commit): "major" | "minor" | "patch" {
   return BUMP_LEVELS[commit.type] ?? "patch"
 }
 
-function generateChangeset(commits: Commit[]): string {
+interface PackageChangeset {
+  pkg: string
+  level: "major" | "minor" | "patch"
+  content: string
+}
+
+function generateChangesets(commits: Commit[]): PackageChangeset[] {
   // 按包分组，取最高 bump 级别
   const pkgBumps = new Map<string, "major" | "minor" | "patch">()
   const pkgCommits = new Map<string, Commit[]>()
@@ -157,26 +168,25 @@ function generateChangeset(commits: Commit[]): string {
     }
   }
 
-  if (pkgBumps.size === 0) return ""
+  if (pkgBumps.size === 0) return []
 
-  // 生成 changeset 内容
-  const frontmatter: string[] = []
-  for (const [pkg, level] of pkgBumps) {
-    frontmatter.push(`"${pkg}": ${level}`)
-  }
-
-  const lines: string[] = []
+  // 每个包一个独立 changeset，正文只写该包自己的提交，避免 changesets 把
+  // 其他包的条目复制进这个包的 CHANGELOG。
+  const changesets: PackageChangeset[] = []
   for (const [pkg, level] of pkgBumps) {
     const commitsForPkg = pkgCommits.get(pkg) ?? []
-    lines.push(`### ${pkg} (${level})`)
+    const lines: string[] = []
     for (const c of commitsForPkg) {
       const scope = c.scope ? `**${c.scope}**: ` : ""
       lines.push(`- ${scope}${c.subject} (${c.hash.slice(0, 7)})`)
     }
-    lines.push("")
+    changesets.push({
+      pkg,
+      level,
+      content: `---\n"${pkg}": ${level}\n---\n\n${lines.join("\n")}\n`,
+    })
   }
-
-  return `---\n${frontmatter.join("\n")}\n---\n\n${lines.join("\n")}\n`
+  return changesets
 }
 
 function levelRank(level: "major" | "minor" | "patch"): number {
@@ -205,23 +215,29 @@ function main() {
     return
   }
 
-  const changeset = generateChangeset(parsed)
-  if (!changeset) {
+  const changesets = generateChangesets(parsed)
+  if (changesets.length === 0) {
     console.log("No package changes detected.")
     return
   }
 
   if (dryRun) {
     console.log("--- DRY RUN ---")
-    console.log(changeset)
+    for (const { pkg, content } of changesets) {
+      console.log(`# ${pkg}\n${content}`)
+    }
     return
   }
 
-  // 写入 changeset 文件
-  const filename = `auto-${Date.now()}.md`
-  const filepath = join(ROOT, ".changeset", filename)
-  writeFileSync(filepath, changeset, "utf8")
-  console.log(`Changeset written to: .changeset/${filename}`)
+  // 每个包写一个 changeset 文件
+  const timestamp = Date.now()
+  for (const { pkg, content } of changesets) {
+    const slug = pkg.replace(/^@[^/]+\//, "")
+    const filename = `auto-${slug}-${timestamp}.md`
+    const filepath = join(ROOT, ".changeset", filename)
+    writeFileSync(filepath, content, "utf8")
+    console.log(`Changeset written to: .changeset/${filename}`)
+  }
 }
 
 main()

@@ -10,7 +10,11 @@ Changesets are **automatically generated** from conventional commits. The `bun r
 2. Parses [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `refactor:`, etc.)
 3. Maps changed files to packages (`packages/signal` → `@kikojs/signal`, etc.)
 4. Determines bump level (`feat` → minor, `fix` → patch; `BREAKING CHANGE` is clamped to minor while packages are 0.x)
-5. Generates a `.changeset/auto-*.md` file
+5. Generates one `.changeset/auto-<pkg>-*.md` file per affected package
+
+Each package gets its own changeset containing only its own commit entries,
+so `changeset version` writes each package's own changes into its
+`CHANGELOG.md` instead of copying every package's entries into every log.
 
 ### Commit message format
 
